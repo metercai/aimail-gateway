@@ -71,6 +71,17 @@ Once an Agent holds a globally unique mail address, its identity is globally ide
 
 ---
 
+## 2.1 Branches and releases
+
+| branch | what it is | releases from it |
+| --- | --- | --- |
+| `main` | the release line: everything that ships lives here | **yes — only this branch** |
+| `did` | development of the DID / DID-Signature work, unfinished by definition | never |
+
+A `v*` tag is only accepted when its commit is on `main` (the release gate checks
+`git merge-base --is-ancestor` and fails the run otherwise). Cut releases from `main`; feature work
+lands there first.
+
 ## 3. Quick Start
 
 aimail-gateway must interconnect with the external mail system. Prepare a VPS and open the configured smtp and http ports in the firewall.
