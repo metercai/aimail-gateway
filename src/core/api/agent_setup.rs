@@ -838,7 +838,7 @@ fn render_powershell(recipe: Option<&Recipe>, gateway: &str) -> String {
         .replace("@@HOST@@", recipe.map(|r| r.host).unwrap_or(""))
         .replace("@@HOSTLIST@@", &host_list())
         .replace("@@KINDS@@", &kinds)
-        .replace("@@PSDETECT@@", &ps_detect_block().trim_end())
+        .replace("@@PSDETECT@@", ps_detect_block().trim_end())
         .replace("@@PKG@@", "agent-aimail")
 }
 
