@@ -268,7 +268,11 @@ fn request_base(headers: &HeaderMap) -> String {
     let host = pick("x-forwarded-host").or_else(|| pick("host"));
     let scheme = pick("x-forwarded-proto").unwrap_or_else(|| "http".to_string());
     match host {
-        Some(h) => format!("{}://{}", scheme.split(',').next().unwrap_or("http").trim(), h),
+        Some(h) => format!(
+            "{}://{}",
+            scheme.split(',').next().unwrap_or("http").trim(),
+            h
+        ),
         None => String::new(),
     }
 }
@@ -332,7 +336,10 @@ pub async fn agent_setup_bootstrap(
         }
     };
 
-    let ps = matches!(q.shell.trim().to_lowercase().as_str(), "ps1" | "powershell" | "pwsh");
+    let ps = matches!(
+        q.shell.trim().to_lowercase().as_str(),
+        "ps1" | "powershell" | "pwsh"
+    );
     let body = if ps {
         render_powershell(recipe, &gateway)
     } else {
@@ -521,11 +528,7 @@ fn all_pythons() -> String {
 }
 
 fn host_list() -> String {
-    RECIPES
-        .iter()
-        .map(|r| r.host)
-        .collect::<Vec<_>>()
-        .join(" ")
+    RECIPES.iter().map(|r| r.host).collect::<Vec<_>>().join(" ")
 }
 
 const POSIX_TEMPLATE: &str = r#"#!/bin/sh
@@ -882,7 +885,11 @@ mod tests {
                     r.host
                 ),
                 Kind::Node => {
-                    assert!(!r.register.is_empty(), "{}: node host needs a register", r.host)
+                    assert!(
+                        !r.register.is_empty(),
+                        "{}: node host needs a register",
+                        r.host
+                    )
                 }
             }
         }
@@ -890,12 +897,15 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_host_is_a_404_that_lists_the_known_ones() {
-        let err = agent_setup_install(Query(SetupQuery {
-            host: "nope".to_string(),
-            gateway: String::new(),
-            shell: String::new(),
-            format: String::new(),
-        }), HeaderMap::new())
+        let err = agent_setup_install(
+            Query(SetupQuery {
+                host: "nope".to_string(),
+                gateway: String::new(),
+                shell: String::new(),
+                format: String::new(),
+            }),
+            HeaderMap::new(),
+        )
         .await
         .expect_err("unknown host must be refused");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
@@ -908,12 +918,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_answer_carries_one_bootstrap_url_and_an_imperative_instruction() {
-        let Json(body) = agent_setup_install(Query(SetupQuery {
-            host: "hermes".to_string(),
-            gateway: "http://gw.test".to_string(),
-            shell: String::new(),
-            format: String::new(),
-        }), HeaderMap::new())
+        let Json(body) = agent_setup_install(
+            Query(SetupQuery {
+                host: "hermes".to_string(),
+                gateway: "http://gw.test".to_string(),
+                shell: String::new(),
+                format: String::new(),
+            }),
+            HeaderMap::new(),
+        )
         .await
         .expect("known host");
         assert_eq!(body["host"], "hermes");
@@ -924,7 +937,8 @@ mod tests {
         );
         let instruction = body["instruction"].as_str().unwrap_or_default();
         assert!(
-            instruction.contains("curl -fsSL 'http://gw.test/api/v1/agent-setup/bootstrap?shell=sh' | sh"),
+            instruction
+                .contains("curl -fsSL 'http://gw.test/api/v1/agent-setup/bootstrap?shell=sh' | sh"),
             "{instruction}"
         );
         assert!(
@@ -961,19 +975,28 @@ mod tests {
     fn the_script_carries_every_host_and_self_adapts() {
         let sh = render_posix(None, "http://gw.test");
         for line in [
-            "hermes)", "deerflow)", "dsh)", "pi)", "openclaw)", // host table
-            "MINGW*|MSYS*",      // windows hand-over
-            "shell=ps1",         // twin url
-            "ensurepip",         // pip fallback
-            "uv pip",            // uv fallback
-            "AIMAIL_SDK_URL",    // offline artifact
+            "hermes)",
+            "deerflow)",
+            "dsh)",
+            "pi)",
+            "openclaw)",          // host table
+            "MINGW*|MSYS*",       // windows hand-over
+            "shell=ps1",          // twin url
+            "ensurepip",          // pip fallback
+            "uv pip",             // uv fallback
+            "AIMAIL_SDK_URL",     // offline artifact
             "importlib.metadata", // fresh-process verification
-            "AIMAIL_BOOTSTRAP ok", "AIMAIL_BOOTSTRAP fail",
+            "AIMAIL_BOOTSTRAP ok",
+            "AIMAIL_BOOTSTRAP fail",
             "aimail/bootstrap.log", // durable trace: stdout is not always captured
         ] {
             assert!(sh.contains(line), "posix script must contain {line:?}");
         }
-        assert!(!sh.contains("@@"), "unsubstituted placeholder left: {}", &sh[sh.find("@@").unwrap_or(0)..][..20.min(sh.len())]);
+        assert!(
+            !sh.contains("@@"),
+            "unsubstituted placeholder left: {}",
+            &sh[sh.find("@@").unwrap_or(0)..][..20.min(sh.len())]
+        );
         let ps = render_powershell(None, "http://gw.test");
         for line in ["AIMAIL_BOOTSTRAP ok", "'hermes' = 'python'", "ensurepip"] {
             assert!(ps.contains(line), "powershell script must contain {line:?}");
@@ -986,9 +1009,12 @@ mod tests {
         let r = resolve("openclaw").expect("recipe");
         let sh = render_posix(Some(r), "http://gw.test");
         assert!(
-            sh.contains("HOST=\"${AIMAIL_HOST:-openclaw}\"") || sh.contains("HOST=${AIMAIL_HOST:-openclaw}"),
+            sh.contains("HOST=\"${AIMAIL_HOST:-openclaw}\"")
+                || sh.contains("HOST=${AIMAIL_HOST:-openclaw}"),
             "host must be baked in AND still overridable: {}",
-            sh.lines().find(|l| l.starts_with("HOST=")).unwrap_or("<none>")
+            sh.lines()
+                .find(|l| l.starts_with("HOST="))
+                .unwrap_or("<none>")
         );
     }
 
