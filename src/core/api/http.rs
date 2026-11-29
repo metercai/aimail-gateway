@@ -3323,6 +3323,12 @@ async fn enforce_anchor_binding(
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let claimed = parse_anchor_claims(headers);
     if claimed.is_empty() {
+        tracing::warn!(
+            operation = "anchor_refused",
+            reason = "anchor_required",
+            agent_system_id = %agent_system_id,
+            "aggregate pull without X-Aimail-Anchor"
+        );
         return Err(anchor_refusal(
             "anchor_required",
             "this pull carries no X-Aimail-Anchor claim. Every aggregate pull MUST present \
@@ -3378,6 +3384,13 @@ async fn enforce_anchor_binding(
     }
     if !unregistered.is_empty() {
         unregistered.sort();
+        tracing::warn!(
+            operation = "anchor_refused",
+            reason = "anchor_unregistered",
+            agent_system_id = %agent_system_id,
+            addresses = %unregistered.join(","),
+            "addresses without a registered anchor cannot be pulled"
+        );
         return Err(anchor_refusal(
             "anchor_unregistered",
             format!(
@@ -3392,6 +3405,26 @@ async fn enforce_anchor_binding(
         return Ok(());
     }
     bad.sort();
+    // The foreign anchor is part of the record: contract §9.3 asks for the edge that was refused and
+    // what arrived in its place, and neither was recoverable from a 4xx body alone.
+    let foreign: Vec<String> = bad
+        .iter()
+        .map(|a| {
+            let k = a.to_ascii_lowercase();
+            format!(
+                "{}<-{}",
+                a,
+                claimed.get(&k).map(|v| v.as_str()).unwrap_or("<none>")
+            )
+        })
+        .collect();
+    tracing::warn!(
+        operation = "anchor_refused",
+        reason = "anchor_mismatch",
+        agent_system_id = %agent_system_id,
+        mismatched = %foreign.join(","),
+        "anchor claim does not match the anchor registered at activation"
+    );
     Err(anchor_refusal(
         "anchor_mismatch",
         format!(
@@ -3509,6 +3542,23 @@ async fn ack_agent_system_pending(
                 }),
             )
         })?;
+    // Audit: the ack is the event that proves delivery reached a host session, and it used to leave
+    // no trace at all (the test fixtures had to poll pending_deliveries for it, which misses the
+    // window when the ack lands in the same poll interval). requested vs acked are separate on
+    // purpose: ids that were not yours are silently dropped by the storage layer.
+    tracing::info!(
+        operation = "pending_acked",
+        agent_system_id = %agent_system_id,
+        requested = req.ids.len(),
+        acked = count,
+        "Agent-system pending acknowledged"
+    );
+    tracing::debug!(
+        operation = "pending_acked_ids",
+        agent_system_id = %agent_system_id,
+        ids = ?req.ids,
+        "ack ids"
+    );
     Ok(Json(serde_json::json!({ "acked": count })))
 }
 
@@ -3844,7 +3894,42 @@ async fn sse_response_scoped(
         agent_system_id: Some(agent_system_id),
         guard: SlotGuard::new(state.delivery_slot.clone(), slot_key, client_id.as_str()),
     };
-    let stream = unfold(st, |st| async move { sse_stream_step(st).await });
+    // Audit: "is the agent connected?" used to be answerable only from the SDK's stderr line, which
+    // the host may swallow. Opened/closed is what the L2 arming stage needs; the batch size goes to
+    // debug because it repeats on every wake.
+    let initial_count = st.queue.len();
+    tracing::info!(
+        operation = "stream_opened",
+        agent_system_id = %st.agent_system_id.clone().unwrap_or_default(),
+        client = %client_id,
+        queued = initial_count,
+        heartbeat_s = heartbeat.as_secs(),
+        life_s = life.as_secs(),
+        "aggregate SSE stream opened"
+    );
+    let stream = unfold(st, |st| async move {
+        let item = sse_stream_step(st).await;
+        match &item {
+            Some((Ok(frame), _)) => {
+                if frame.starts_with(": ping") {
+                    tracing::debug!(operation = "stream_ping", "heartbeat");
+                } else {
+                    tracing::debug!(
+                        operation = "stream_frame",
+                        bytes = frame.len(),
+                        "mail frame emitted"
+                    );
+                }
+            }
+            Some((_, _)) => {}
+            None => tracing::info!(
+                operation = "stream_closed",
+                reason = "max_life_or_rotation",
+                "aggregate SSE stream closed"
+            ),
+        }
+        item
+    });
     let resp = Response::builder()
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache")

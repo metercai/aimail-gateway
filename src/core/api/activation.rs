@@ -574,6 +574,17 @@ pub async fn activate_address_handler(
                     "activation succeeded but AgentSystemId ownership bind failed"
                 )
             })
+            .map(|_| {
+                // Counterpart of the warn above: until now "did the address actually join the
+                // AgentSystemId?" could only be inferred from the api_keys table.
+                tracing::info!(
+                    operation = "agent_system_bound",
+                    agent_system_id = %agent_system_id,
+                    email = %email,
+                    system_id = %system_id,
+                    "address bound to an AgentSystemId"
+                )
+            })
             .ok();
     }
 
@@ -939,6 +950,15 @@ pub async fn activate_address_code_compat_handler(
                     agent_system_id = %agent_system_id,
                     %e,
                     "activation succeeded but AgentSystemId ownership bind failed"
+                )
+            })
+            .map(|_| {
+                tracing::info!(
+                    operation = "agent_system_bound",
+                    agent_system_id = %agent_system_id,
+                    email = %email,
+                    system_id = %sid,
+                    "address bound to an AgentSystemId"
                 )
             })
             .ok();
