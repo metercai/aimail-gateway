@@ -4358,7 +4358,7 @@ mod tests {
         let mut headers = anchor_header(&[("a@x.com", &"a".repeat(64))]);
         headers.insert("x-agent-system-id", "as-agg".parse().unwrap());
 
-        super::list_agent_system_pending(
+        let _ = super::list_agent_system_pending(
             State(state.clone()),
             Extension(key.clone()),
             headers.clone(),
@@ -4379,7 +4379,7 @@ mod tests {
         .expect_err("a stranger must be refused while the poll lease is live (C1.5)");
         assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
 
-        super::list_agent_system_pending(
+        let _ = super::list_agent_system_pending(
             State(state.clone()),
             Extension(key),
             headers,
