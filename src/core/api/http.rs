@@ -3491,11 +3491,14 @@ async fn list_agent_system_pending(
             "another client holds this AgentSystemId; retry later".to_string(),
         ));
     }
-    let _guard = SlotGuard::new(
-        state.delivery_slot.clone(),
-        slot_key,
-        client_id_of(&client_id),
-    );
+    // NO SlotGuard here on purpose (L2 measured 2026-12-01, 附 C.1 C1.4/C1.5): the guard's Drop
+    // releases the slot with zero grace the moment this handler returns, so the single slot was a
+    // no-op for polls — two concurrent polls were both served, and a stranger could take the slot
+    // right after the holder's own fallback poll. The poll lease is TIME-based instead: it lives
+    // for SLOT_POLL_LEASE_SECS after the last poll of this client and every further poll of the
+    // same client refreshes it (try_acquire never shortens an existing deadline, so a long stream
+    // lease held by the same client is untouched). A poll-only host that dies therefore frees the
+    // slot in SLOT_POLL_LEASE_SECS rather than never.
     let records = db
         .list_pending_for_agent_system(&agent_system_id, req.limit)
         .await
@@ -4330,6 +4333,61 @@ mod tests {
             1,
             "another AgentSystemId keeps its mail"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aggregate_poll_keeps_the_slot_after_its_response() {
+        // Regression for 附 C.1 C1.4/C1.5 (L2 measured 2026-12-01): the pending handler used to
+        // drop a SlotGuard when it returned, releasing the slot with zero grace. Consequences were
+        // measured against a published gateway: a stranger's SSE was accepted right after the
+        // holder's own fallback poll, and two concurrent polls were both served the same delivery.
+        use axum::extract::{Extension, State};
+        let (db, state, _rx, dir) = probe_fixture("agg-poll-slot").await;
+        db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
+            .await
+            .unwrap();
+        db.bind_agent_system_address("as-agg", "a@x.com", "sys1")
+            .await
+            .unwrap();
+        db.set_address_anchor("a@x.com", &"a".repeat(64))
+            .await
+            .unwrap();
+        seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-slot").await;
+        let key = db.get_api_key_by_email("a@x.com").await.unwrap().unwrap();
+        let mut headers = anchor_header(&[("a@x.com", &"a".repeat(64))]);
+        headers.insert("x-agent-system-id", "as-agg".parse().unwrap());
+
+        super::list_agent_system_pending(
+            State(state.clone()),
+            Extension(key.clone()),
+            headers.clone(),
+            super::ClientId("poll-a".to_string()),
+            axum::Json(super::PendingPollRequest { limit: 20 }),
+        )
+        .await
+        .expect("the holder's first poll takes the slot");
+
+        let err = super::list_agent_system_pending(
+            State(state.clone()),
+            Extension(key.clone()),
+            headers.clone(),
+            super::ClientId("poll-b".to_string()),
+            axum::Json(super::PendingPollRequest { limit: 20 }),
+        )
+        .await
+        .expect_err("a stranger must be refused while the poll lease is live (C1.5)");
+        assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+
+        super::list_agent_system_pending(
+            State(state.clone()),
+            Extension(key),
+            headers,
+            super::ClientId("poll-a".to_string()),
+            axum::Json(super::PendingPollRequest { limit: 20 }),
+        )
+        .await
+        .expect("the holder continues to poll (C1.3)");
         std::fs::remove_dir_all(dir).ok();
     }
 

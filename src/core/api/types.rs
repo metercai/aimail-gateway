@@ -56,10 +56,24 @@ pub const SLOT_GRACE_SECS: u64 = 60;
 
 /// Long-poll slot lease: a poll holder's claim auto-expires this long after
 /// its last acquire (holder crash ⇒ the slot frees without any release).
+///
+/// This is 附 C.1 C1.7's **poll** TTL, and it is also what makes C1.4/C1.5
+/// hold: the pending handler deliberately does NOT release the slot when its
+/// response is built, so the lease is the only thing that ends a poll claim.
+/// Liveness signal = "keeps polling"; the client's own poll cycle is one
+/// long-poll hold (≤ 50 s) plus immediate re-poll, so 120 s is > 2× the
+/// renewal interval and a live client can never look dead.
 pub const SLOT_POLL_LEASE_SECS: u64 = 120;
 
 /// Stream slot lease: longer than the max stream life, so a live stream can
 /// never expire mid-stream; release happens via the guard (drop / rotation).
+///
+/// This is 附 C.1 C1.7's **stream** TTL. Liveness signal = the socket: a
+/// healthy stream rotates at SSE_MAX_LIFE_SECS (300 s) and re-acquires, so
+/// 600 s is 2× the renewal interval. A frozen holder (SIGSTOP, black-holed
+/// link) keeps its socket open and cannot be detected, so this lease is the
+/// only bound on how long it can lock others out — measured takeover time for
+/// a half-open holder is exactly this constant.
 pub const SLOT_STREAM_LEASE_SECS: u64 = 600;
 
 /// One key's slot: which client holds it and until when.
@@ -662,6 +676,27 @@ mod slot_tests {
             let _guard = SlotGuard::new(lock.clone(), 5, "a");
         } // drop ⇒ release with zero grace
         assert!(lock.try_acquire(5, "b", Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn poll_lease_outlives_the_response() {
+        // Regression for the L2 finding (附 C.1 C1.4/C1.5, 2026-12-01): the pending handler used
+        // to wrap its acquire in a SlotGuard, whose Drop released the slot with zero grace as soon
+        // as the JSON response was built. Measured consequences: two concurrent polls with
+        // different client ids were both served (same delivery ids on both), and a stranger could
+        // open an SSE stream immediately after the holder's own fallback poll.
+        let lock = SingleSlotLock::new();
+        let lease = Duration::from_secs(SLOT_POLL_LEASE_SECS);
+        assert!(lock.try_acquire(7, "a", lease));
+        // The next poll of the SAME client renews and is never refused.
+        assert!(lock.try_acquire(7, "a", lease));
+        // A stranger is refused while that lease is live — this is the assertion the guard made
+        // impossible, because the slot was already free again.
+        assert!(
+            !lock.try_acquire(7, "b", lease),
+            "a live poll lease must keep strangers out (C1.4/C1.5)"
+        );
+        assert_eq!(lock.holder_id(7).as_deref(), Some("a"));
     }
 
     #[test]
