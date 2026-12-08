@@ -25,7 +25,7 @@ use crate::core::storage::{ApiKeyParams, ApiKeyRecord};
 /// it instead of carrying a second copy of the wording.
 pub fn address_activation_prompt(address: &str, gateway_url: &str, code: &str) -> String {
     format!(
-        "Use `aimail_address` to activate and bind the dedicated AIMail mailbox {address} for this agent (gateway: {gateway_url}; activation code: {code}). If `aimail_address` is unavailable or unregistered, install the AIMail SDK (if this session has no shell tool of its own, hand the command to the execution tool or sub-agent you do have and report its output): if `uname -s` can be executed in the current shell, run `curl -fsSL '{gateway_url}/api/v1/agent-setup/bootstrap?shell=sh' | sh`; otherwise run `powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -Uri '{gateway_url}/api/v1/agent-setup/bootstrap?shell=ps1' -UseBasicParsing | iex\"`. Then try `aimail_address` again for activation and binding. If it is still unavailable, stop and tell the user to restart the agent runtime to load the plugin and retry activation and binding afterward; no reinstallation is needed."
+        "Use `aimail_address` to activate and bind the dedicated AIMail mailbox {address} for this agent (gateway: {gateway_url}; activation code: {code}).\n\nIf the tool is not available, install it first. If `uname -s` can be executed in your shell:\n  curl -fsSL '{gateway_url}/api/v1/agent-setup/bootstrap?shell=sh' | sh\notherwise:\n  powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -Uri '{gateway_url}/api/v1/agent-setup/bootstrap?shell=ps1' -UseBasicParsing | iex\"\n\nThen call `aimail_address` again with the same values. If it is still unavailable, stop and tell the user that the host needs one restart before this request is run again."
     )
 }
 
@@ -1843,7 +1843,15 @@ mod activation_status_tests {
             addr.contains("\"iwr -Uri") && addr.contains("-UseBasicParsing"),
             "the no-POSIX branch must carry a runnable PowerShell 5.1 command: {addr}"
         );
-        assert!(addr.contains("no reinstallation is needed"));
+        assert!(
+            addr.contains("needs one restart"),
+            "the restart is the user's action and must be stated plainly: {addr}"
+        );
+        assert!(
+            !addr.contains("hand the command"),
+            "the prompt must not tell the agent to hand the command to another tool: {addr}"
+        );
+        assert!(!addr.contains("no reinstallation is needed"));
         assert!(!addr.contains("agent_aimail"));
         assert!(!addr.contains("My safety officer"));
         assert!(
