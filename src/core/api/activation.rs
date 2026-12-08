@@ -25,7 +25,7 @@ use crate::core::storage::{ApiKeyParams, ApiKeyRecord};
 /// it instead of carrying a second copy of the wording.
 pub fn address_activation_prompt(address: &str, gateway_url: &str, code: &str) -> String {
     format!(
-        "Use `aimail_address` to activate and bind the dedicated AIMail mailbox {address} for this agent (gateway: {gateway_url}; activation code: {code}).\n\nIf the tool is not available, install it first. If `uname -s` can be executed in your shell:\n  curl -fsSL '{gateway_url}/api/v1/agent-setup/bootstrap?shell=sh' | sh\notherwise:\n  powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -Uri '{gateway_url}/api/v1/agent-setup/bootstrap?shell=ps1' -UseBasicParsing | iex\"\n\nThen call `aimail_address` again with the same values. If it is still unavailable, stop and tell the user that the host needs one restart before this request is run again."
+        "Use `aimail_address` to activate and bind the dedicated AIMail mailbox {address} for this agent (gateway: {gateway_url}; activation code: {code}).\n\nIf the tool is not available, install it first. If `uname -s` can be executed in your shell:\n  curl -fsSL '{gateway_url}/api/v1/agent-setup/bootstrap?shell=sh' | sh\notherwise:\n  powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -Uri '{gateway_url}/api/v1/agent-setup/bootstrap?shell=ps1' -UseBasicParsing | iex\"\n\nLoad the `agentmail-activation` skill and call `aimail_address` again with the same values. If it is still unavailable, stop and tell the user that the host needs one restart before this request is run again."
     )
 }
 
