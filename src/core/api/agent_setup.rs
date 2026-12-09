@@ -303,6 +303,14 @@ pub async fn agent_setup_install(
     Query(q): Query<SetupQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+    // Gateway-side evidence that the agent actually asked for the installer. Without it a
+    // harness can only read the agent's own words, which is exactly the guess this line removes.
+    tracing::info!(
+        operation = "agent_setup_bootstrap",
+        host = %q.host,
+        shell = %q.shell,
+        "agent requested the AIMail installer"
+    );
     let gateway = if q.gateway.trim().is_empty() {
         request_base(&headers)
     } else {
