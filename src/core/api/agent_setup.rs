@@ -303,8 +303,11 @@ pub async fn agent_setup_install(
     Query(q): Query<SetupQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    // Gateway-side evidence that the agent actually asked for the installer. Without it a
-    // harness can only read the agent's own words, which is exactly the guess this line removes.
+    // Gateway-side evidence that the agent FETCHED the installer — nothing more. Host detection
+    // happens inside this script, on the host, when it runs (markers, PATH, CLI, package dir);
+    // a cloud process cannot know which host called it, so `host` here is only what the caller
+    // passed (often empty ⇒ the script self-detects). The authoritative detected host is the
+    // script's own `AIMAIL_BOOTSTRAP ok host=… kind=…` line and its $HOME/.aimail/bootstrap.log.
     tracing::info!(
         operation = "agent_setup_bootstrap",
         host = %q.host,
