@@ -1042,9 +1042,15 @@ pub async fn activate_address_code_compat_handler(
             Some(anchor) => anchor,
             None => {
                 let anchor = crate::core::did::new_anchor_id();
-                let payload_hash = crate::core::did::payload_hash(
-                    &crate::core::did::email_binding_preimage(&did, &email, &issuer),
-                );
+                let preimage = crate::core::did::email_binding_preimage(&did, &email, &issuer)
+                    .map_err(|error| {
+                        activation_error(
+                            StatusCode::BAD_REQUEST,
+                            "the DID/email could not be canonicalized",
+                            Some(error),
+                        )
+                    })?;
+                let payload_hash = crate::core::did::payload_hash(&preimage);
                 let now = chrono::Utc::now().timestamp();
                 db.insert_did_anchor(&crate::core::storage::DidAnchorRow {
                     anchor_id: anchor.clone(),

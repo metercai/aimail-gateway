@@ -85,8 +85,9 @@ aes-gcm = "0.10"
 base64 = "0.22"
 # M2 DID: verify the bind proof and hash the EmailBinding preimage.
 ed25519-dalek = { version = "2", features = ["fast"] }
+# The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
+aimail-protocol = { path = "../aimail/rust/crates/aimail-protocol" }
 bs58 = "0.5"
-blake2 = "0.10"
 hex = "0.4"
 sha2 = "0.10"
 hmac = "0.12"

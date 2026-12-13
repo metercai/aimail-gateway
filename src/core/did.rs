@@ -5,16 +5,12 @@
 //! mail and never needs the agent's private key.
 
 use base64::Engine as _;
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest as _};
 use ed25519_dalek::{Signature, VerifyingKey};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 
 /// The bind proof's first line. The SDK signs `code + email + ts + did`, so neither the code nor
 /// the DID can be swapped into another request.
 pub const BIND_PROOF_FIRST_LINE: &str = "AimailBind-v1";
-
-type Blake2b256 = Blake2b<U32>;
 
 /// Decode a `did:key:z…` Ed25519 public key.
 #[must_use]
@@ -27,16 +23,6 @@ pub fn did_key_pubkey(did: &str) -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes[2..]);
     Some(key)
-}
-
-/// The bytes the SDK signs when binding: four lines, every line terminated by `\n`.
-#[must_use]
-pub fn bind_proof_preimage(code: &str, email: &str, ts: i64, did: &str) -> Vec<u8> {
-    format!(
-        "{BIND_PROOF_FIRST_LINE}\n{code}\n{}\n{ts}\n{did}\n",
-        email.trim().to_lowercase()
-    )
-    .into_bytes()
 }
 
 /// Verify `proof_signature` (base64url, no padding) over the bind preimage.
@@ -54,25 +40,22 @@ pub fn verify_bind_proof(code: &str, email: &str, ts: i64, did: &str, proof_b64:
     let Ok(signature) = Signature::from_slice(&signature) else {
         return false;
     };
-    let preimage = bind_proof_preimage(code, email, ts, did);
+    let Ok(preimage) = aimail_protocol::mail::bind_proof_preimage(code, email, ts, did) else {
+        return false;
+    };
     verifying.verify_strict(&preimage, &signature).is_ok()
 }
 
-/// `EmailBinding-v1\n{did}\n{email}\n{issuer_did}\n` (spec §4.2).
-#[must_use]
-pub fn email_binding_preimage(did: &str, email: &str, issuer_did: &str) -> Vec<u8> {
-    format!(
-        "EmailBinding-v1\n{did}\n{}\n{issuer_did}\n",
-        email.trim().to_lowercase()
-    )
-    .into_bytes()
+/// `EmailBinding-v1` preimage, delegated to the one wire implementation.
+pub fn email_binding_preimage(did: &str, email: &str, issuer_did: &str) -> Result<Vec<u8>, String> {
+    aimail_protocol::anchor::email_binding_preimage(did, email, issuer_did)
+        .map_err(|error| error.to_string())
 }
 
-/// `blake2b:<64hex>` over the preimage (spec §4.7).
+/// `blake2b:<64hex>` over the preimage, delegated to the one wire implementation.
 #[must_use]
 pub fn payload_hash(preimage: &[u8]) -> String {
-    let digest = Blake2b256::digest(preimage);
-    format!("blake2b:{}", hex::encode(digest))
+    aimail_protocol::anchor::payload_hash(preimage)
 }
 
 /// A 64-char hex anchor id. Random per issuance; the caller stores it before returning it.
@@ -116,7 +99,8 @@ mod tests {
     fn a_bind_proof_verifies_and_a_changed_field_does_not() {
         let did = did();
         let signing = ed25519_dalek::SigningKey::from_bytes(&SEED);
-        let preimage = bind_proof_preimage("code", "A@Test.Local", 100, &did);
+        let preimage =
+            aimail_protocol::mail::bind_proof_preimage("code", "A@Test.Local", 100, &did).unwrap();
         let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(signing.sign(&preimage).to_bytes());
         assert!(verify_bind_proof("code", "a@test.local", 100, &did, &proof));
@@ -138,7 +122,8 @@ mod tests {
 
     #[test]
     fn the_email_binding_preimage_is_four_lines_and_hashes_with_blake2b() {
-        let bytes = email_binding_preimage("did:key:x", " Alice@Test.Local ", "did:web:gw");
+        let bytes =
+            email_binding_preimage("did:key:x", " Alice@Test.Local ", "did:web:gw").unwrap();
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
             "EmailBinding-v1\ndid:key:x\nalice@test.local\ndid:web:gw\n"
