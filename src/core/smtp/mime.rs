@@ -96,6 +96,40 @@ impl Header for PassthroughHeader {
 
 // ── Helpers ────────────────────────────────────────────────────
 
+/// Carry the SDK's exact `body_signed` bytes as an external MIME part.
+///
+/// The part is `application/vnd.aimail.body-signed`, base64 transfer encoding, inline and without a
+/// filename so the recipient's attachment walker ignores it. The receiving gateway extracts it and
+/// re-inserts the hidden `x-aimail-body-signed` header before building the `did` payload.
+pub(crate) fn with_body_signed(
+    body: MultiPart,
+    record: &crate::core::email::storage::EmailRecord,
+) -> MultiPart {
+    use base64::Engine as _;
+    let headers = record.headers_parsed();
+    let encoded = headers
+        .get("x-aimail-body-signed")
+        .or_else(|| headers.get("X-AIMail-Body-Signed"))
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty());
+    let Some(encoded) = encoded else { return body };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
+        return body;
+    };
+    let content_type = "application/vnd.aimail.body-signed"
+        .parse::<ContentType>()
+        .unwrap_or_else(|_| "application/octet-stream".parse().expect("valid"));
+    let part = SinglePart::builder()
+        .header(content_type)
+        .header(ContentDispositionRaw("inline".to_string()))
+        .header(ContentTransferEncodingRaw("base64".to_string()))
+        .body(
+            Body::new_with_encoding(bytes, ContentTransferEncoding::Base64)
+                .expect("base64 body encoding"),
+        );
+    MultiPart::mixed().multipart(body).singlepart(part)
+}
+
 /// Build a `multipart/mixed` MIME envelope wrapping the text body and
 /// base64-encoded attachment parts.
 pub(crate) fn build_with_attachments(

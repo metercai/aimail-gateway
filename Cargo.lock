@@ -87,6 +87,7 @@ dependencies = [
  "hmac",
  "html-to-markdown-rs",
  "ipnetwork",
+ "keyvault-core",
  "lettre",
  "libc",
  "mailin",

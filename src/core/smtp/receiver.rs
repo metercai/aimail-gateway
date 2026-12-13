@@ -172,6 +172,23 @@ fn get_header_value(part: &mailparse::ParsedMail, name: &str) -> String {
 }
 
 /// Parse a raw bounce/NDR email to extract DSN fields.
+/// Find the `application/vnd.aimail.body-signed` part and return its decoded bytes.
+fn body_signed_part(part: &mailparse::ParsedMail<'_>) -> Option<Vec<u8>> {
+    if part
+        .ctype
+        .mimetype
+        .eq_ignore_ascii_case("application/vnd.aimail.body-signed")
+    {
+        return part.get_body_raw().ok();
+    }
+    for sub in &part.subparts {
+        if let Some(bytes) = body_signed_part(sub) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 fn parse_bounce_dsn(raw: &[u8]) -> Option<BounceDsn> {
     let parsed = mailparse::parse_mail(raw).ok()?;
 
@@ -883,6 +900,18 @@ impl ConnectionHandler {
             );
         }
 
+        // M2.5: the external carrier is a MIME part, not a header (headers are for the
+        // signature; the full signed body is too large and can contain arbitrary bytes).
+        if let Some(bytes) = body_signed_part(&parsed) {
+            use base64::Engine as _;
+            headers_map.insert(
+                "x-aimail-body-signed".to_string(),
+                serde_json::Value::String(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
+                ),
+            );
+        }
+
         // Preserve raw MIME To/Cc/From header values so the preprocessor
         // can extract display names (e.g. "Alice <alice@c.com>").
         // Reuse `parsed` from the MIME parse above — no redundant re-parse.
@@ -891,6 +920,7 @@ impl ConnectionHandler {
             if key.eq_ignore_ascii_case("to")
                 || key.eq_ignore_ascii_case("cc")
                 || key.eq_ignore_ascii_case("from")
+                || key.eq_ignore_ascii_case("did-signature")
                 || key.to_ascii_lowercase().starts_with("x-aimail-")
             {
                 let val = h.get_value();
@@ -1430,5 +1460,23 @@ mod bounce_dsn_format_tests {
         assert_eq!(dsn.orig_message_id, "<orig-1@admin.relay>");
         assert_eq!(dsn.original_from, "admin@admin.relay");
         assert_eq!(dsn.original_subject, "MX Direct E2E Test");
+    }
+
+    #[test]
+    fn body_signed_mime_part_is_extracted() {
+        let raw = concat!(
+            "Content-Type: multipart/mixed; boundary=\"B\"\r\n",
+            "\r\n",
+            "--B\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "hello\r\n",
+            "--B\r\n",
+            "Content-Type: application/vnd.aimail.body-signed\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "aGVsbG8=\r\n",
+            "--B--\r\n",
+        );
+        let parsed = mailparse::parse_mail(raw.as_bytes()).expect("mime");
+        assert_eq!(body_signed_part(&parsed), Some(b"hello".to_vec()));
     }
 }

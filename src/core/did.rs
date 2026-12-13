@@ -5,24 +5,16 @@
 //! mail and never needs the agent's private key.
 
 use base64::Engine as _;
-use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
 /// The bind proof's first line. The SDK signs `code + email + ts + did`, so neither the code nor
 /// the DID can be swapped into another request.
 pub const BIND_PROOF_FIRST_LINE: &str = "AimailBind-v1";
 
-/// Decode a `did:key:z…` Ed25519 public key.
+/// Decode the Ed25519 public key out of a `did:key` (did-sdk/keyvault is the one decoder).
 #[must_use]
 pub fn did_key_pubkey(did: &str) -> Option<[u8; 32]> {
-    let encoded = did.strip_prefix("did:key:z")?;
-    let bytes = bs58::decode(encoded).into_vec().ok()?;
-    if bytes.len() != 34 || bytes[0] != 0xed || bytes[1] != 0x01 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes[2..]);
-    Some(key)
+    keyvault_core::crypto::decode_did_key_pubkey(did).ok()
 }
 
 /// Verify `proof_signature` (base64url, no padding) over the bind preimage.
@@ -31,19 +23,13 @@ pub fn verify_bind_proof(code: &str, email: &str, ts: i64, did: &str, proof_b64:
     let Some(public) = did_key_pubkey(did) else {
         return false;
     };
-    let Ok(verifying) = VerifyingKey::from_bytes(&public) else {
-        return false;
-    };
     let Ok(signature) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(proof_b64) else {
-        return false;
-    };
-    let Ok(signature) = Signature::from_slice(&signature) else {
         return false;
     };
     let Ok(preimage) = aimail_protocol::mail::bind_proof_preimage(code, email, ts, did) else {
         return false;
     };
-    verifying.verify_strict(&preimage, &signature).is_ok()
+    keyvault_core::crypto::ed25519::verify(&public, &preimage, &signature)
 }
 
 /// `EmailBinding-v1` preimage, delegated to the one wire implementation.

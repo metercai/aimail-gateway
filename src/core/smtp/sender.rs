@@ -133,6 +133,7 @@ impl SmtpRelay {
             Some(att) if !att.is_empty() => build_with_attachments(alt_part, att),
             _ => alt_part,
         };
+        let email_body = crate::core::smtp::mime::with_body_signed(email_body, record);
 
         let recipients = record.recipients_parsed();
         // Envelope (RCPT TO) = external recipients only — internal

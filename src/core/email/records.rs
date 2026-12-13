@@ -301,4 +301,41 @@ mod tests {
             "A2: the payload must not carry hashes"
         );
     }
+
+    #[test]
+    fn outbound_mime_contains_the_body_signed_part() {
+        use base64::Engine as _;
+        let bytes = b"body\n\n-- \n-- A";
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let rec = record_with_headers(
+            &serde_json::json!({
+                "x-aimail-body-signed": encoded,
+            })
+            .to_string(),
+        );
+        let body = lettre::message::MultiPart::mixed().singlepart(
+            lettre::message::SinglePart::builder()
+                .header(lettre::message::header::ContentType::TEXT_PLAIN)
+                .body("hello".to_string()),
+        );
+        let wrapped = crate::core::smtp::mime::with_body_signed(body, &rec);
+        let message = lettre::Message::builder()
+            .from("a@x.test".parse().unwrap())
+            .to("b@y.test".parse().unwrap())
+            .multipart(wrapped)
+            .unwrap();
+        let raw = message.formatted();
+        let parsed = mailparse::parse_mail(&raw).unwrap();
+        fn find(part: &mailparse::ParsedMail<'_>) -> Option<Vec<u8>> {
+            if part
+                .ctype
+                .mimetype
+                .eq_ignore_ascii_case("application/vnd.aimail.body-signed")
+            {
+                return part.get_body_raw().ok();
+            }
+            part.subparts.iter().find_map(find)
+        }
+        assert_eq!(find(&parsed), Some(bytes.to_vec()));
+    }
 }
