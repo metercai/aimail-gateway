@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod did;
 pub mod email;
 pub mod errors;
 pub mod factory;

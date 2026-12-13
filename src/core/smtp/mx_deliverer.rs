@@ -28,6 +28,8 @@ pub const OUTBOUND_PASSTHROUGH_HEADERS: &[&str] = &[
     "X-Agentmail-Agent", // legacy name (transition; removed in cleanup)
     "X-Board-Members",
     "X-AIMail-AutoReply",
+    // M2: signed by the client, never rewritten by the gateway.
+    "DID-Signature",
 ];
 
 /// MX direct deliverer — resolves MX per domain and delivers directly.

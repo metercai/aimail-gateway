@@ -43,6 +43,23 @@ pub type AnchorCacheMap = Arc<RwLock<HashMap<String, (u64, AnchorWitnesses)>>>;
 /// that has rotated through thousands of agents.
 pub const ANCHOR_CACHE_MAX: usize = 4096;
 
+/// One row of `did_anchors` (M2 centralized anchor store).
+#[derive(Debug, Clone)]
+pub struct DidAnchorRow {
+    /// 64-char hex anchor id (`chain:<id>` in the mail header).
+    pub anchor_id: String,
+    /// `EmailBinding` / `DomainControl` / `KeyEncryption`.
+    pub anchor_type: String,
+    /// The issuer that signed the claim.
+    pub issuer_did: String,
+    /// `blake2b:<64hex>` of the type-specific preimage.
+    pub payload_hash: String,
+    /// Revocation is immediate (N14).
+    pub revoked: bool,
+    /// Unix seconds, optional.
+    pub valid_until: Option<i64>,
+}
+
 /// Thread-safe, cloneable database handle backed by an `r2d2_sqlite` connection pool.
 #[derive(Clone)]
 pub struct Database {
@@ -447,6 +464,27 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             email_address TEXT PRIMARY KEY,
             anchor_id     TEXT NOT NULL,
             updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        -- M2 DID binding and anchor tables. `address_anchor` above is the AGENT-side binding
+        -- anchor (workspace path hash); these two are the DID facts and are deliberately named
+        -- `did_*` so the two concepts never share a column or a log line.
+        CREATE TABLE IF NOT EXISTS did_bindings (
+            did        TEXT NOT NULL,
+            address    TEXT NOT NULL,
+            purpose    TEXT NOT NULL DEFAULT 'mail-signing',
+            anchor_id  TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (did, address)
+        );
+        CREATE TABLE IF NOT EXISTS did_anchors (
+            anchor_id    TEXT PRIMARY KEY,
+            anchor_type  TEXT NOT NULL,
+            issuer_did   TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            revoked      INTEGER NOT NULL DEFAULT 0,
+            valid_until  INTEGER,
+            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS whitelists (
@@ -1882,6 +1920,93 @@ impl Database {
                 "SELECT anchor_id FROM address_anchor WHERE email_address = ?1",
                 params![email],
                 |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// The anchor id already registered for one `(did, address)` pair (idempotent issuance).
+    pub async fn get_did_binding(&self, did: &str, address: &str) -> AppResult<Option<String>> {
+        let did = did.to_string();
+        let address = address.to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT anchor_id FROM did_bindings WHERE did = ?1 AND address = ?2",
+                params![did, address],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Register one binding. Idempotent: an existing pair keeps its anchor.
+    pub async fn insert_did_binding(
+        &self,
+        did: &str,
+        address: &str,
+        purpose: &str,
+        anchor_id: &str,
+    ) -> AppResult<()> {
+        let did = did.to_string();
+        let address = address.to_lowercase();
+        let purpose = purpose.to_string();
+        let anchor_id = anchor_id.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO did_bindings (did, address, purpose, anchor_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(did, address) DO NOTHING",
+                params![did, address, purpose, anchor_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Insert one anchor record (the centralized M2 store).
+    pub async fn insert_did_anchor(&self, anchor: &DidAnchorRow) -> AppResult<()> {
+        let anchor = anchor.clone();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO did_anchors
+                    (anchor_id, anchor_type, issuer_did, payload_hash, revoked, valid_until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    anchor.anchor_id,
+                    anchor.anchor_type,
+                    anchor.issuer_did,
+                    anchor.payload_hash,
+                    i64::from(anchor.revoked),
+                    anchor.valid_until
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// One anchor record, as the read-only proxy serves it.
+    pub async fn get_did_anchor(&self, anchor_id: &str) -> AppResult<Option<DidAnchorRow>> {
+        let anchor_id = anchor_id.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT anchor_id, anchor_type, issuer_did, payload_hash, revoked, valid_until
+                 FROM did_anchors WHERE anchor_id = ?1",
+                params![anchor_id],
+                |row| {
+                    Ok(DidAnchorRow {
+                        anchor_id: row.get(0)?,
+                        anchor_type: row.get(1)?,
+                        issuer_did: row.get(2)?,
+                        payload_hash: row.get(3)?,
+                        revoked: row.get::<_, i64>(4)? != 0,
+                        valid_until: row.get(5)?,
+                    })
+                },
             )
             .optional()
             .map_err(Into::into)

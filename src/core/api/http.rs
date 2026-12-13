@@ -78,6 +78,11 @@ pub fn create_router(
         .route("/api/v1/system/welcome", post(send_welcome))
         // Whoami
         .route("/api/v1/whoami", get(whoami))
+        // M2: read-only anchor proxy. The SDK recomputes the preimage; this only serves the record.
+        .route(
+            "/api/v1/did/anchor/:anchor_id",
+            get(crate::core::api::did::get_did_anchor),
+        )
         // Attachments
         .route("/api/v1/upload", post(upload_attachment))
         .route("/api/v1/attachments/:id", get(download_attachment))

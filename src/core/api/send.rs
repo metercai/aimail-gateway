@@ -88,20 +88,10 @@ pub async fn send_email_core(
     // Use base address for all subsequent internal matching (whitelist, domain, etc.)
     let sender = sender_base.as_str();
 
-    // ── 2b. Append agent signature if configured ──
-    let mut markdown_body = req.markdown.clone();
-    if let Ok(Some(meta)) = state
-        .factories
-        .email
-        .env_factory
-        .resolve_domain_addr_meta(sender)
-        .await
-    {
-        if !meta.agent_signature.is_empty() {
-            let signature_block = format!("\n\n-- \n{}", meta.agent_signature);
-            markdown_body = format!("{}{}", markdown_body, signature_block);
-        }
-    }
+    // ── 2b. The agent signature belongs to the SDK now (D-3) ──
+    // It arrives already appended to the signed markdown; appending it here would sign one body
+    // and send another. The gateway only transports bytes.
+    let markdown_body = req.markdown.clone();
 
     // ── 2c. Gateway-level duplicate-send suppression (check) ──
     // Identical (sender, to, cc, subject, body) within the configured
@@ -712,6 +702,15 @@ pub async fn send_email_core(
     // entry points cannot drift. The outbound record keeps its own headers
     // (it goes over the wire), hence a copy.
     let mut inbound_headers = merged_headers.clone();
+    // M2: the exact signed bytes travel with the delivery record, not in a mail header (1 MiB).
+    // Internal deliveries read this hidden key; the outbound record keeps only the visible headers.
+    if let Some(body_signed) = req.body_signed.as_deref() {
+        use base64::Engine as _;
+        inbound_headers.insert(
+            "x-aimail-body-signed".to_string(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body_signed.as_bytes()),
+        );
+    }
     if let Some(cmd_name) = crate::board::addr::STRANGER_COMMANDS
         .iter()
         .find(|cmd| subject.to_uppercase().starts_with(**cmd))

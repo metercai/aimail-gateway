@@ -375,6 +375,9 @@ pub struct SendEmailRequest {
     pub attachments: Option<Vec<AttachmentRef>>,
     /// Optional custom headers to include in the outbound email.
     pub headers: Option<HashMap<String, String>>,
+    /// M2: the exact bytes the sender signed. Carried to the receiver inside the `did` payload
+    /// (and, once the external carrier lands, as a MIME part). Never used to rebuild the body.
+    pub body_signed: Option<String>,
 }
 
 /// Response for a successful send request.

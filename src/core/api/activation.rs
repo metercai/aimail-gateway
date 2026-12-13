@@ -880,6 +880,54 @@ pub async fn activate_address_code_compat_handler(
             None,
         ));
     }
+
+    // ── M2 DID issuance inputs ────────────────────────────────────────────────
+    // A caller that brings a DID must prove it controls it, over a preimage that pins the code,
+    // the address and a fresh timestamp. An invalid proof fails the whole bind (fail-closed): a
+    // "bound but never signs" address is harder to diagnose than a failed activation.
+    let did = body
+        .get("did")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let proof_signature = body
+        .get("proof_signature")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let proof_ts = body.get("proof_ts").and_then(|v| v.as_i64()).unwrap_or(0);
+    if !did.is_empty() {
+        if crate::core::did::did_key_pubkey(&did).is_none() {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did must be an Ed25519 did:key",
+                None,
+            ));
+        }
+        if proof_signature.is_empty() || proof_ts == 0 {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did binding requires proof_signature and proof_ts",
+                None,
+            ));
+        }
+        if (chrono::Utc::now().timestamp() - proof_ts).abs() > 300 {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did proof timestamp is outside the window",
+                None,
+            ));
+        }
+        if !crate::core::did::verify_bind_proof(code, &email, proof_ts, &did, &proof_signature) {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did proof signature does not verify",
+                None,
+            ));
+        }
+    }
     let hash = crate::core::api::auth::sha256_hex(code);
     let meta = state
         .factories
@@ -973,6 +1021,69 @@ pub async fn activate_address_code_compat_handler(
         .flatten()
         .map(|r| r.manager_address)
         .unwrap_or_default();
+    // ── M2 DID registration (idempotent) ─────────────────────────────────────
+    let mut did_anchor_id: Option<String> = None;
+    let mut did_issuer: Option<String> = None;
+    if !did.is_empty() {
+        let db = &state.factories.email.env_factory.db;
+        let host = headers
+            .get("host")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("aimail-gateway");
+        let issuer = crate::core::did::issuer_did(host);
+        let existing = db.get_did_binding(&did, &email).await.map_err(|e| {
+            activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(e.to_string()),
+            )
+        })?;
+        let anchor = match existing {
+            Some(anchor) => anchor,
+            None => {
+                let anchor = crate::core::did::new_anchor_id();
+                let payload_hash = crate::core::did::payload_hash(
+                    &crate::core::did::email_binding_preimage(&did, &email, &issuer),
+                );
+                let now = chrono::Utc::now().timestamp();
+                db.insert_did_anchor(&crate::core::storage::DidAnchorRow {
+                    anchor_id: anchor.clone(),
+                    anchor_type: "EmailBinding".to_string(),
+                    issuer_did: issuer.clone(),
+                    payload_hash,
+                    revoked: false,
+                    // One year; revocation (immediate) is the ops lever in M2.
+                    valid_until: Some(now + 365 * 24 * 60 * 60),
+                })
+                .await
+                .map_err(|e| {
+                    activation_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "did anchor registration failed",
+                        Some(e.to_string()),
+                    )
+                })?;
+                db.insert_did_binding(&did, &email, "mail-signing", &anchor)
+                    .await
+                    .map_err(|e| {
+                        activation_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "did binding registration failed",
+                            Some(e.to_string()),
+                        )
+                    })?;
+                // A concurrent redemption may have won; the unique key keeps one anchor.
+                db.get_did_binding(&did, &email)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(anchor)
+            }
+        };
+        did_anchor_id = Some(anchor);
+        did_issuer = Some(issuer);
+    }
+
     if !anchor_id.is_empty() {
         state
             .factories
@@ -1004,6 +1115,10 @@ pub async fn activate_address_code_compat_handler(
             // Echo what the gateway now holds, so a client can confirm the registration instead of
             // assuming it (and so a re-anchor is observable in the response).
             "anchor_id": anchor_id,
+            // M2: the DID side has its own names, deliberately not `anchor_id`.
+            "did_anchor_id": did_anchor_id,
+            "did_state": if did.is_empty() { "absent" } else { "bound" },
+            "issuer_did": did_issuer,
         })),
     ))
 }

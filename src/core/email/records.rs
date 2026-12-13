@@ -123,7 +123,22 @@ impl EmailRecord {
             Some(cached_sig) => (self.body.clone(), Some(cached_sig.to_string())),
         };
 
-        let headers_map = self.headers_parsed();
+        let mut headers_map = self.headers_parsed();
+        let did_signature = headers_map
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("DID-Signature"))
+            .and_then(|(_, value)| value.as_str())
+            .map(str::to_string);
+        let body_signed = headers_map
+            .remove("x-aimail-body-signed")
+            .and_then(|value| value.as_str().map(str::to_string))
+            .and_then(|encoded| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .ok()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         let message_id = headers_map
             .get("message_id")
             .and_then(|v| v.as_str())
@@ -164,6 +179,35 @@ impl EmailRecord {
         if let Some(sig) = signature {
             payload["signature"] = serde_json::Value::String(sig);
         }
+        if let Some(did_signature) = did_signature {
+            let recipients = self.recipients_parsed();
+            let attachments: Vec<serde_json::Value> = self
+                .attachments_parsed()
+                .iter()
+                .map(|attachment| {
+                    serde_json::json!({
+                        "id": attachment
+                            .get("attachment_id")
+                            .or_else(|| attachment.get("id"))
+                            .and_then(|value| value.as_str())
+                            .unwrap_or(""),
+                        "filename": attachment
+                            .get("filename")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or(""),
+                    })
+                })
+                .collect();
+            payload["did"] = serde_json::json!({
+                "signature": did_signature,
+                "body_signed": body_signed,
+                "rcpt_to_raw": recipients.to,
+                "rcpt_cc_raw": recipients.cc,
+                "attachments": attachments,
+                "gateway_time": created_at_unix(&self.created_at),
+                "results": "",
+            });
+        }
         payload
     }
 }
@@ -184,6 +228,14 @@ impl AttachmentMetaRecord {
     pub fn file_extension(&self) -> &str {
         crate::core::email::factory::AttachmentFactory::extension_for(&self.filename)
     }
+}
+
+/// SQLite's `datetime('now')` shape (UTC, no timezone suffix) into unix seconds.
+fn created_at_unix(value: &str) -> Option<i64> {
+    use chrono::TimeZone as _;
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|parsed| chrono::Utc.from_utc_datetime(&parsed).timestamp())
 }
 
 #[cfg(test)]
@@ -222,5 +274,31 @@ mod tests {
         let rec = record_with_headers(r#"{"message_id":"<abc@x.test>"}"#);
         let payload = rec.to_webhook_payload("relay@aimail-relay.local", None);
         assert_eq!(payload["message_id"].as_str(), Some("<abc@x.test>"));
+    }
+
+    #[test]
+    fn webhook_payload_carries_the_did_object_without_the_hidden_carrier() {
+        use base64::Engine as _;
+        let body_signed = "body\n\n-- \n-- A";
+        let encoded =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body_signed.as_bytes());
+        let headers = serde_json::json!({
+            "DID-Signature": "DID-Signature: v=1; did=\"did:key:x\"; t=1; s=c2ln; bh=\"sha256:11\"; rh=\"sha256:22\"",
+            "x-aimail-body-signed": encoded,
+            "message_id": "<m@x.test>",
+        });
+        let rec = record_with_headers(&headers.to_string());
+        let payload = rec.to_webhook_payload("relay@aimail-relay.local", None);
+        assert_eq!(payload["did"]["signature"], headers["DID-Signature"]);
+        assert_eq!(payload["did"]["body_signed"], body_signed);
+        assert_eq!(payload["did"]["rcpt_to_raw"][0], "a@x.test");
+        assert!(
+            payload["headers"].get("x-aimail-body-signed").is_none(),
+            "the carrier is internal, not a mail header"
+        );
+        assert!(
+            payload["did"].get("bh").is_none() && payload["did"].get("rh").is_none(),
+            "A2: the payload must not carry hashes"
+        );
     }
 }
