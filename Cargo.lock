@@ -62,6 +62,7 @@ dependencies = [
 [[package]]
 name = "aimail-contract"
 version = "0.0.0"
+source = "git+https://github.com/metercai/aimail?rev=30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5#30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5"
 dependencies = [
  "serde",
  "serde_json",
@@ -69,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "aimail-gateway"
-version = "1.0.26"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "aimail-protocol",
@@ -116,6 +117,7 @@ dependencies = [
 [[package]]
 name = "aimail-protocol"
 version = "0.0.0"
+source = "git+https://github.com/metercai/aimail?rev=30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5#30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5"
 dependencies = [
  "aimail-contract",
  "aimail-types",
@@ -128,6 +130,7 @@ dependencies = [
 [[package]]
 name = "aimail-types"
 version = "0.0.0"
+source = "git+https://github.com/metercai/aimail?rev=30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5#30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5"
 dependencies = [
  "aimail-contract",
  "serde",
@@ -871,6 +874,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.1.1"
+source = "git+https://github.com/metercai/chain-sdk?rev=d459f90f1d7f32b3cd22bcd949bd4a4a6232a9eb#d459f90f1d7f32b3cd22bcd949bd4a4a6232a9eb"
 dependencies = [
  "async-lock",
  "async-trait",
