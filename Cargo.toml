@@ -87,7 +87,7 @@ base64 = "0.22"
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
 aimail-protocol = { path = "../aimail/rust/crates/aimail-protocol" }
 # Same did-sdk rev as aimail-protocol, so there is one keyvault-core in the graph.
-keyvault-core = { git = "https://github.com/metercai/did-sdk", rev = "c2c69cef10a724e391bafa7260974456f15f1959" }
+chain-sdk = { path = "../chain-sdk" }
 hex = "0.4"
 sha2 = "0.10"
 hmac = "0.12"

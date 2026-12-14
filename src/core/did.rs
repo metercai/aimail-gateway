@@ -14,7 +14,9 @@ pub const BIND_PROOF_FIRST_LINE: &str = "AimailBind-v1";
 /// Decode the Ed25519 public key out of a `did:key` (did-sdk/keyvault is the one decoder).
 #[must_use]
 pub fn did_key_pubkey(did: &str) -> Option<[u8; 32]> {
-    keyvault_core::crypto::decode_did_key_pubkey(did).ok()
+    chain_sdk::resolve_did_key(did)
+        .ok()
+        .map(|key| *key.as_bytes())
 }
 
 /// Verify `proof_signature` (base64url, no padding) over the bind preimage.
@@ -29,7 +31,7 @@ pub fn verify_bind_proof(code: &str, email: &str, ts: i64, did: &str, proof_b64:
     let Ok(preimage) = aimail_protocol::mail::bind_proof_preimage(code, email, ts, did) else {
         return false;
     };
-    keyvault_core::crypto::ed25519::verify(&public, &preimage, &signature)
+    chain_sdk::verify_ed25519(&chain_sdk::Ed25519PublicKey(public), &preimage, &signature)
 }
 
 /// `EmailBinding-v1` preimage, delegated to the one wire implementation.
