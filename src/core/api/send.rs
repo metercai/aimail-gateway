@@ -701,16 +701,18 @@ pub async fn send_email_core(
     // rule as the SMTP entry (receiver.rs), shared command list so the two
     // entry points cannot drift. The outbound record keeps its own headers
     // (it goes over the wire), hence a copy.
-    let mut inbound_headers = merged_headers.clone();
-    // M2: the exact signed bytes travel with the delivery record, not in a mail header (1 MiB).
-    // Internal deliveries read this hidden key; the outbound record keeps only the visible headers.
+    // M2: the exact signed bytes travel with the record, not as a mail header (1 MiB). BOTH the
+    // inbound and the outbound record need it: the outbound MIME builder reads it to attach the
+    // application/vnd.aimail.body-signed part, and the inbound payload exposes it to the verifier.
+    // It is not in OUTBOUND_PASSTHROUGH_HEADERS, so it never appears as a header on the wire.
     if let Some(body_signed) = req.body_signed.as_deref() {
         use base64::Engine as _;
-        inbound_headers.insert(
+        merged_headers.insert(
             "x-aimail-body-signed".to_string(),
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body_signed.as_bytes()),
         );
     }
+    let mut inbound_headers = merged_headers.clone();
     if let Some(cmd_name) = crate::board::addr::STRANGER_COMMANDS
         .iter()
         .find(|cmd| subject.to_uppercase().starts_with(**cmd))
