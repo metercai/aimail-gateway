@@ -78,11 +78,6 @@ pub fn create_router(
         .route("/api/v1/system/welcome", post(send_welcome))
         // Whoami
         .route("/api/v1/whoami", get(whoami))
-        // M2: read-only anchor proxy. The SDK recomputes the preimage; this only serves the record.
-        .route(
-            "/api/v1/did/anchor/:anchor_id",
-            get(crate::core::api::did::get_did_anchor),
-        )
         // Attachments
         .route("/api/v1/upload", post(upload_attachment))
         .route("/api/v1/attachments/:id", get(download_attachment))
@@ -187,6 +182,12 @@ pub fn create_router(
     let base_router = Router::new()
         .merge(health)
         .merge(api)
+        // M2: the anchor record is public trust data (no API key): a peer gateway must be able to
+        // read it when a mail crosses gateways. The SDK still recomputes the binding preimage.
+        .route(
+            "/api/v1/did/anchor/:anchor_id",
+            get(crate::core::api::did::get_did_anchor),
+        )
         // Activation: address code redemption (no auth — code IS the credential)
         .route("/api/v1/activate-address", post(activate_address_handler))
         // Agent setup: per-host install instructions, no auth (documentation-shaped; needed before
