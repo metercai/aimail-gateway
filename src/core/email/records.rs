@@ -233,6 +233,10 @@ impl AttachmentMetaRecord {
 /// SQLite's `datetime('now')` shape (UTC, no timezone suffix) into unix seconds.
 fn created_at_unix(value: &str) -> Option<i64> {
     use chrono::TimeZone as _;
+    // New rows are RFC 3339 (`…T…Z`); older rows are SQLite's `datetime('now')` shape.
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(parsed.timestamp());
+    }
     chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|parsed| chrono::Utc.from_utc_datetime(&parsed).timestamp())
