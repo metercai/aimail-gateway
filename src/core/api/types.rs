@@ -353,8 +353,11 @@ pub struct ApiKeyResponse {
 /// Reference to an uploaded attachment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachmentRef {
+    #[serde(alias = "id")]
     pub attachment_id: String,
+    #[serde(default)]
     pub filename: String,
+    #[serde(default)]
     pub content_type: String,
 }
 
