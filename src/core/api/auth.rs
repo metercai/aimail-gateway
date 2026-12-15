@@ -170,9 +170,6 @@ pub async fn auth_layer(
     caps: BodyCaps,
 ) -> Response {
     let has_did_auth = req.headers().contains_key("X-Aimail-Did");
-    if env_factory.m3_fresh_install() && !has_did_auth {
-        return unauthorized("did_required: M3 fresh install accepts DID-signed requests only");
-    }
     if has_did_auth {
         return did_auth_layer(env_factory, req, next, caps).await;
     }
@@ -340,6 +337,11 @@ pub async fn auth_layer(
             .header("Content-Type", "application/json")
             .body(Body::from(err_body))
             .unwrap();
+    }
+    // M3 fresh install keeps management credentials for the operator surface. Agent-only keys
+    // were rejected above; any other non-management key must not fall back to HMAC either.
+    if env_factory.m3_fresh_install() && !is_admin_scope(&record) {
+        return unauthorized("did_required: M3 fresh install accepts DID-signed agent requests only");
     }
 
     // D9: replay check (optional, `[api] replay_protection`). The nonce key
@@ -1342,6 +1344,18 @@ mod tests {
             db.clone(),
             std::sync::Arc::new(crate::base::strategy::BaseSystemStore),
         );
+        let management_raw = "mgmtkey0001";
+        db.insert_api_key(ApiKeyParams::new(
+            "sys1",
+            "",
+            &super::sha256_hex(management_raw),
+            "mgmt",
+            &["system".to_string()],
+            None,
+            "system",
+        ))
+        .await
+        .unwrap();
         env.set_m3_fresh_install(true);
         let env_state = env.clone();
         let app = axum::Router::new()
@@ -1388,6 +1402,24 @@ mod tests {
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        let ts = now_ms().to_string();
+        let sig = compute_api_signature(
+            &super::sha256_hex("mgmtkey0001"),
+            "GET",
+            "/api/v1/whoami",
+            &ts,
+            b"",
+        );
+        let management = Request::builder()
+            .uri("/api/v1/whoami")
+            .header("X-Api-Identity", "sys1")
+            .header("X-Api-Timestamp", &ts)
+            .header("X-Api-Signature", sig)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(management).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "management HMAC must remain usable");
 
         let hmac = Request::builder()
             .uri("/api/v1/whoami")

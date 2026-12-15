@@ -1900,10 +1900,6 @@ pub fn base_activation_router(state: HttpState) -> Router {
         )
         .route("/api/v1/activate-system", post(activate_system_handler))
         .route(
-            "/api/v1/activate-address-code",
-            post(activate_address_code_compat_handler),
-        )
-        .route(
             "/api/v1/public/email-verify/send",
             post(apply_email_verify_send),
         )

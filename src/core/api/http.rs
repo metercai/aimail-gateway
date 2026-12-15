@@ -4621,6 +4621,19 @@ mod tests {
         create_router(state.clone(), hook, None, None, None, None)
     }
 
+    /// The standalone base activation router is merged onto `create_router` by the server.
+    /// `create_router` already owns `/api/v1/activate-address-code`; duplicating it makes the
+    /// production binary panic at startup ("Overlapping method route"). Keep this composition test.
+    #[tokio::test]
+    async fn base_activation_router_merges_without_a_duplicate_route() {
+        let (_db, state, _rx, dir) = probe_fixture("activation-merge").await;
+        let hook: Arc<dyn RouterHook> = Arc::new(BaseRouterHook(state.clone()));
+        let _router = create_router(state.clone(), hook, None, None, None, None).merge(
+            crate::core::api::activation::base_activation_router(state),
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Insert a key whose raw material is known to the test, so it can sign.
     async fn seed_key(db: &Database, sid: &str, email: &str, scopes: &[&str], raw_key: &str) {
         let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
