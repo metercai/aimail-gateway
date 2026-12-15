@@ -249,6 +249,10 @@ pub struct HttpState {
     /// Concurrent SSE stream cap ([`HttpConfig::max_sse_connections`]): a reconnect storm is
     /// refused with 503 before it allocates anything. `Semaphore::MAX_PERMITS` when uncapped.
     pub sse_slots: Arc<tokio::sync::Semaphore>,
+    /// Optional M3 chain-owner anchor source. When present, anchor reads are proxied through
+    /// chain-sdk and G8 proofs are available via `?nonce=...`; otherwise the M2 local store is
+    /// used for backwards-compatible test wiring.
+    pub anchor_client: Option<std::sync::Arc<dyn crate::core::anchor::AnchorSource>>,
     /// Optional extra `/health` fields (edition-specific, e.g. the
     /// advanced machine-binding derivation report). `None` → omitted.
     pub health_extra: Option<serde_json::Value>,

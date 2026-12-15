@@ -898,6 +898,19 @@ pub async fn activate_address_code_compat_handler(
         .trim()
         .to_string();
     let proof_ts = body.get("proof_ts").and_then(|v| v.as_i64()).unwrap_or(0);
+    let did_api = body
+        .get("did_api")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let api_proof_signature = body
+        .get("api_proof_signature")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let api_proof_ts = body.get("api_proof_ts").and_then(|v| v.as_i64()).unwrap_or(0);
     if !did.is_empty() {
         if crate::core::did::did_key_pubkey(&did).is_none() {
             return Err(activation_error(
@@ -924,6 +937,49 @@ pub async fn activate_address_code_compat_handler(
             return Err(activation_error(
                 StatusCode::BAD_REQUEST,
                 "did proof signature does not verify",
+                None,
+            ));
+        }
+    }
+    if !did_api.is_empty() {
+        if did_api == did {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did_api must be a separate api-access DID",
+                None,
+            ));
+        }
+        if crate::core::did::did_key_pubkey(&did_api).is_none() {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did_api must be an Ed25519 did:key",
+                None,
+            ));
+        }
+        if api_proof_signature.is_empty() || api_proof_ts == 0 {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did_api binding requires api_proof_signature and api_proof_ts",
+                None,
+            ));
+        }
+        if (chrono::Utc::now().timestamp() - api_proof_ts).abs() > 300 {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did_api proof timestamp is outside the window",
+                None,
+            ));
+        }
+        if !crate::core::did::verify_bind_proof(
+            code,
+            &email,
+            api_proof_ts,
+            &did_api,
+            &api_proof_signature,
+        ) {
+            return Err(activation_error(
+                StatusCode::BAD_REQUEST,
+                "did_api proof signature does not verify",
                 None,
             ));
         }
@@ -1023,14 +1079,25 @@ pub async fn activate_address_code_compat_handler(
         .unwrap_or_default();
     // ── M2 DID registration (idempotent) ─────────────────────────────────────
     let mut did_anchor_id: Option<String> = None;
+    let mut did_api_anchor_id: Option<String> = None;
     let mut did_issuer: Option<String> = None;
     if !did.is_empty() {
+        if state.config.m3.fresh_install && state.anchor_client.is_none() {
+            return Err(activation_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "anchor source unavailable",
+                Some("M3 fresh install requires chain_anchor".into()),
+            ));
+        }
         let db = &state.factories.email.env_factory.db;
         let host = headers
             .get("host")
             .and_then(|value| value.to_str().ok())
             .unwrap_or("aimail-gateway");
-        let issuer = crate::core::did::issuer_did(host);
+        let issuer = match &state.anchor_client {
+            Some(client) => client.participant_did().to_string(),
+            None => crate::core::did::issuer_did(host),
+        };
         let existing = db.get_did_binding(&did, &email).await.map_err(|e| {
             activation_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1041,7 +1108,6 @@ pub async fn activate_address_code_compat_handler(
         let anchor = match existing {
             Some(anchor) => anchor,
             None => {
-                let anchor = crate::core::did::new_anchor_id();
                 let preimage = crate::core::did::email_binding_preimage(&did, &email, &issuer)
                     .map_err(|error| {
                         activation_error(
@@ -1052,23 +1118,47 @@ pub async fn activate_address_code_compat_handler(
                     })?;
                 let payload_hash = crate::core::did::payload_hash(&preimage);
                 let now = chrono::Utc::now().timestamp();
-                db.insert_did_anchor(&crate::core::storage::DidAnchorRow {
-                    anchor_id: anchor.clone(),
-                    anchor_type: "EmailBinding".to_string(),
-                    issuer_did: issuer.clone(),
-                    payload_hash,
-                    revoked: false,
-                    // One year; revocation (immediate) is the ops lever in M2.
-                    valid_until: Some(now + 365 * 24 * 60 * 60),
-                })
-                .await
-                .map_err(|e| {
-                    activation_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "did anchor registration failed",
-                        Some(e.to_string()),
-                    )
-                })?;
+                let valid_until = (now + 365 * 24 * 60 * 60).max(0) as u64;
+                let anchor = if let Some(client) = &state.anchor_client {
+                    client
+                        .create_anchor(
+                            chain_sdk::AnchorType::EmailBinding,
+                            &payload_hash,
+                            valid_until,
+                            chain_sdk::AnchorCreateOptions {
+                                subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
+                                public_payload: None,
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            activation_error(
+                                StatusCode::BAD_GATEWAY,
+                                "chain-owner anchor creation failed",
+                                Some(error.to_string()),
+                            )
+                        })?
+                } else {
+                    let anchor = crate::core::did::new_anchor_id();
+                    db.insert_did_anchor(&crate::core::storage::DidAnchorRow {
+                        anchor_id: anchor.clone(),
+                        anchor_type: "EmailBinding".to_string(),
+                        issuer_did: issuer.clone(),
+                        payload_hash,
+                        revoked: false,
+                        // One year; revocation (immediate) is the ops lever in M2.
+                        valid_until: Some(valid_until as i64),
+                    })
+                    .await
+                    .map_err(|e| {
+                        activation_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "did anchor registration failed",
+                            Some(e.to_string()),
+                        )
+                    })?;
+                    anchor
+                };
                 db.insert_did_binding(&did, &email, "mail-signing", &anchor)
                     .await
                     .map_err(|e| {
@@ -1087,6 +1177,86 @@ pub async fn activate_address_code_compat_handler(
             }
         };
         did_anchor_id = Some(anchor);
+        if !did_api.is_empty() {
+            let existing_api = db.get_did_binding(&did_api, &email).await.map_err(|e| {
+                activation_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database error",
+                    Some(e.to_string()),
+                )
+            })?;
+            let api_anchor = match existing_api {
+                Some(anchor) => anchor,
+                None => {
+                    let preimage =
+                        crate::core::did::email_binding_preimage(&did_api, &email, &issuer)
+                            .map_err(|error| {
+                                activation_error(
+                                    StatusCode::BAD_REQUEST,
+                                    "the api-access DID/email could not be canonicalized",
+                                    Some(error),
+                                )
+                            })?;
+                    let payload_hash = crate::core::did::payload_hash(&preimage);
+                    let now = chrono::Utc::now().timestamp();
+                    let valid_until = (now + 365 * 24 * 60 * 60).max(0) as u64;
+                    let anchor = if let Some(client) = &state.anchor_client {
+                        client
+                            .create_anchor(
+                                chain_sdk::AnchorType::EmailBinding,
+                                &payload_hash,
+                                valid_until,
+                                chain_sdk::AnchorCreateOptions {
+                                    subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
+                                    public_payload: None,
+                                },
+                            )
+                            .await
+                            .map_err(|error| {
+                                activation_error(
+                                    StatusCode::BAD_GATEWAY,
+                                    "chain-owner api-access anchor creation failed",
+                                    Some(error.to_string()),
+                                )
+                            })?
+                    } else {
+                        let anchor = crate::core::did::new_anchor_id();
+                        db.insert_did_anchor(&crate::core::storage::DidAnchorRow {
+                            anchor_id: anchor.clone(),
+                            anchor_type: "EmailBinding".to_string(),
+                            issuer_did: issuer.clone(),
+                            payload_hash,
+                            revoked: false,
+                            valid_until: Some(valid_until as i64),
+                        })
+                        .await
+                        .map_err(|e| {
+                            activation_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "api-access did anchor registration failed",
+                                Some(e.to_string()),
+                            )
+                        })?;
+                        anchor
+                    };
+                    db.insert_did_binding(&did_api, &email, "api-access", &anchor)
+                        .await
+                        .map_err(|e| {
+                            activation_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "api-access did binding registration failed",
+                                Some(e.to_string()),
+                            )
+                        })?;
+                    db.get_did_binding(&did_api, &email)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(anchor)
+                }
+            };
+            did_api_anchor_id = Some(api_anchor);
+        }
         did_issuer = Some(issuer);
     }
 
@@ -1123,6 +1293,7 @@ pub async fn activate_address_code_compat_handler(
             "anchor_id": anchor_id,
             // M2: the DID side has its own names, deliberately not `anchor_id`.
             "did_anchor_id": did_anchor_id,
+            "did_api_anchor_id": did_api_anchor_id,
             "did_state": if did.is_empty() { "absent" } else { "bound" },
             "issuer_did": did_issuer,
         })),

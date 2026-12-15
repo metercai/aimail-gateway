@@ -681,6 +681,43 @@ impl ConnectionHandler {
                 }
             };
 
+        // ── M3.1: verified DID address check and the single 550 branch ──
+        // `transparent` skips this. Other failures (signature/not-verifiable/chain-unavailable)
+        // are accepted with flags; only an anchor failure rejects.
+        if let Some(source) = self.email_factory.env_factory.anchor_source().cloned() {
+            let did_header = parsed
+                .headers
+                .iter()
+                .find(|header| header.get_key().eq_ignore_ascii_case("DID-Signature"))
+                .map(|header| header.get_value())
+                .filter(|value| !value.trim().is_empty());
+            if let Some(did_header) = did_header {
+                let payload = serde_json::json!({
+                    "from": sender,
+                    "did": {"signature": did_header},
+                });
+                let results = self.block_on(crate::core::did_auth::evaluate_payload(
+                    &payload,
+                    source.as_ref(),
+                    self.config.did.mode,
+                ));
+                if let Some(results) = results {
+                    if crate::core::did_auth::reject_on_anchor_failure(
+                        &results,
+                        self.config.did.mode,
+                    ) {
+                        tracing::warn!(
+                            operation="did_anchor_550",
+                            from = %sender,
+                            results = %results,
+                            "Inbound DID anchor failed after address attribution; rejecting 550"
+                        );
+                        return perm_fail("DID anchor verification failed");
+                    }
+                }
+            }
+        }
+
         // ── Attachment limit enforcement ───────────────────────────
         // Per-system limits (when provided) override the global config.
         if let Err(e) = EmailFactory::validate_attachments(

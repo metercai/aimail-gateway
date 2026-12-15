@@ -1,6 +1,6 @@
 [package]
 name = "aimail-gateway"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Lightweight SMTP ↔ HTTP bidirectional email gateway for hybrid human–agent group conversations."
 license = "MPL-2.0"
@@ -85,10 +85,11 @@ aes-gcm = "0.10"
 base64 = "0.22"
 # M2 DID: verify the bind proof and hash the EmailBinding preimage.
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
-aimail-protocol = { git = "https://github.com/metercai/aimail", rev = "30d3e8f462c46cf3e43c1fa0bb0c5ed0dfa2dde5", package = "aimail-protocol" }
+aimail-protocol = { path = "../aimail/rust/crates/aimail-protocol" }
 # Same did-sdk rev as aimail-protocol, so there is one keyvault-core in the graph.
-chain-sdk = { git = "https://github.com/metercai/chain-sdk", rev = "d459f90f1d7f32b3cd22bcd949bd4a4a6232a9eb", package = "chain-sdk" }
+chain-sdk = { path = "../chain-sdk" }
 hex = "0.4"
+secrecy = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"
@@ -122,3 +123,8 @@ strip = true
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["fast"] }
 bs58 = "0.5"
+centralized-chain-service = { path = "../chain-owner/services/centralized-chain" }
+aimail-types = { path = "../aimail/rust/crates/aimail-types" }
+axum08 = { package = "axum", version = "0.8", features = ["tokio"] }
+futures-executor = "0.3"
+tempfile = "3"

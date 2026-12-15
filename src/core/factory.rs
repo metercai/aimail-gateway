@@ -32,6 +32,10 @@ pub struct EnvFactory {
     /// D3: `[webhook] allow_private_targets` policy — refused by default;
     /// read at registration (delivery re-checks with the same value).
     webhook_allow_private: bool,
+    /// M3: chain-owner anchor source, when configured.
+    anchor_client: Option<Arc<dyn crate::core::anchor::AnchorSource>>,
+    /// M3 fresh-install: require DID auth and reject legacy API-key/HMAC requests.
+    m3_fresh_install: bool,
 }
 
 impl EnvFactory {
@@ -222,6 +226,8 @@ impl EnvFactory {
             signature_cache: None,
             last_used_tracker: Arc::new(LastUsedTracker::new()),
             webhook_allow_private: false,
+            anchor_client: None,
+            m3_fresh_install: false,
         }
     }
 
@@ -239,6 +245,28 @@ impl EnvFactory {
     pub fn with_webhook_policy(mut self, allow_private: bool) -> Self {
         self.webhook_allow_private = allow_private;
         self
+    }
+
+    /// M3: attach the chain-owner anchor source.
+    pub fn set_anchor_client(&mut self, client: Arc<dyn crate::core::anchor::AnchorSource>) {
+        self.anchor_client = Some(client);
+    }
+
+    /// M3: the configured chain-owner anchor source.
+    #[must_use]
+    pub fn anchor_source(&self) -> Option<&Arc<dyn crate::core::anchor::AnchorSource>> {
+        self.anchor_client.as_ref()
+    }
+
+    /// M3 fresh-install mode: HMAC/API-key authentication is not accepted.
+    #[must_use]
+    pub fn m3_fresh_install(&self) -> bool {
+        self.m3_fresh_install
+    }
+
+    /// Set M3 fresh-install mode.
+    pub fn set_m3_fresh_install(&mut self, fresh: bool) {
+        self.m3_fresh_install = fresh;
     }
 
     /// Access the board registry (RCPT substantive check).

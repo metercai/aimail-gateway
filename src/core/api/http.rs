@@ -188,8 +188,14 @@ pub fn create_router(
             "/api/v1/did/anchor/:anchor_id",
             get(crate::core::api::did::get_did_anchor),
         )
-        // Activation: address code redemption (no auth — code IS the credential)
+        // Activation: address code redemption (no auth — code IS the credential).
+        // The SDK-facing path is `activate-address-code`; `/activate-address` remains the legacy
+        // alias for older hosts.
         .route("/api/v1/activate-address", post(activate_address_handler))
+        .route(
+            "/api/v1/activate-address-code",
+            post(crate::core::api::activation::activate_address_code_compat_handler),
+        )
         // Agent setup: per-host install instructions, no auth (documentation-shaped; needed before
         // the agent owns any key). The activation prompt points here instead of listing commands.
         .route(
@@ -4148,6 +4154,7 @@ mod tests {
             sse_slots: Arc::new(tokio::sync::Semaphore::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
             )),
+            anchor_client: None,
             health_extra: None,
         };
         (db, state, trigger_rx, dir)

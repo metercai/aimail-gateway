@@ -101,3 +101,30 @@ path = "./data"                           # data directory. DB → {path}/aimail
 # command_reply = "read_only_and_errors"  # reply policy for mail commands: off | read_only_and_errors | all (default read_only_and_errors)
 # allow_plaintext_board_tokens = true     # D8 lazy-migration window for legacy plaintext board tokens (default true); set false to hard-reject unmigrated rows (401)
 # archive_retention_days = 90             # archived board retention in days (default unlimited)
+
+# ── Chain-owner anchor client (M3.0b) ───────────────────────────────────
+
+[chain_anchor]
+# enabled = false                          # true makes chain-owner the anchor authority (M3)
+# endpoint = "http://127.0.0.1:18080"     # chain-owner centralized endpoint
+# participant_id = 0                      # gateway Issuer participant id in chain-owner
+# controller_did = "did:web:gw.example.com"
+# key_vault_scheme = "file-keystore"      # or memory-keystore for tests
+# key_vault_path = "./aimail-gateway-chain-keys"
+# password_env = "AIMAILGW_CHAIN_KEYSTORE_PASSWORD"
+# password_file = "./aimail-gateway-chain-keyvault.password"
+# allow_auto_generate_password = true
+# operator_key = "chain-account/..."      # chain-account sr25519 key id
+# participant_did_key = "participant-did/..." # participant-did ed25519 key id
+# vc_storage_path = "./aimail-gateway-chain-vc"
+# attestation_trust_root = "did:key:..."  # pinned chain-owner attestation signer
+
+# ── Inbound DID results (M3.1) ──────────────────────────────────────────
+
+[did]
+# mode = "verified"                       # transparent | verified | trusted (M3.1b)
+
+# ── M3 fresh install ────────────────────────────────────────────────────
+
+[m3]
+# fresh_install = false                   # true requires [chain_anchor] enabled and forbids M2 local anchor fallback

@@ -124,6 +124,8 @@ impl EmailRecord {
         };
 
         let mut headers_map = self.headers_parsed();
+        // External result headers are never trusted or forwarded; the gateway computes its own.
+        headers_map.retain(|key, _| !key.eq_ignore_ascii_case("DID-Auth-Results"));
         let did_signature = headers_map
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("DID-Signature"))

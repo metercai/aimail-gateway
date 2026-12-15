@@ -151,6 +151,19 @@ pub async fn process_email_webhook(
 
     let mut payload =
         build_webhook_payload_from_record(record, forwarder, record.sender_signature.as_deref());
+    if let Some(source) = env_factory.anchor_source() {
+        if let Some(results) = crate::core::did_auth::evaluate_payload(
+            &payload,
+            source.as_ref(),
+            config.did.mode,
+        )
+        .await
+        {
+            if let Some(did) = payload.get_mut("did").and_then(serde_json::Value::as_object_mut) {
+                did.insert("results".to_string(), serde_json::Value::String(results));
+            }
+        }
+    }
 
     // ── Inbound interceptor chain ──
     let interceptors_snapshot = env_factory

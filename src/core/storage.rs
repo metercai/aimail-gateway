@@ -486,6 +486,12 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             valid_until  INTEGER,
             created_at   TEXT NOT NULL DEFAULT (datetime('now'))
         );
+        CREATE TABLE IF NOT EXISTS did_nonces (
+            did        TEXT NOT NULL,
+            nonce      TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (did, nonce)
+        );
 
         CREATE TABLE IF NOT EXISTS whitelists (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1939,6 +1945,49 @@ impl Database {
             )
             .optional()
             .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Binding purpose + anchor id for a DID/address pair.
+    pub async fn get_did_binding_purpose(
+        &self,
+        did: &str,
+        address: &str,
+    ) -> AppResult<Option<(String, String)>> {
+        let did = did.to_string();
+        let address = address.to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT purpose, anchor_id FROM did_bindings WHERE did = ?1 AND address = ?2",
+                params![did, address],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Atomically consume a DID nonce; returns false when it was already present.
+    pub async fn consume_did_nonce(
+        &self,
+        did: &str,
+        nonce: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> AppResult<bool> {
+        let did = did.to_string();
+        let nonce = nonce.to_string();
+        let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let expires_at = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        self.call(move |conn| {
+            conn.execute("DELETE FROM did_nonces WHERE expires_at <= ?1", params![now_ms])?;
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO did_nonces (did, nonce, expires_at) VALUES (?1, ?2, ?3)",
+                params![did, nonce, expires_at],
+            )?;
+            Ok(inserted == 1)
         })
         .await
     }
@@ -5026,4 +5075,43 @@ mod anchor_tests {
         assert_eq!(got[0].0, "a@example.com");
         assert_eq!(got[0].1, "a".repeat(64));
     }
+
+    #[tokio::test]
+    async fn did_nonce_is_single_use_and_ttl_reclaims_it() {
+        let db = temp_db();
+        let now = 1_700_000_000_000u64;
+        assert!(db
+            .consume_did_nonce("did:key:zA", "nonce-1", now, 600_000)
+            .await
+            .unwrap());
+        assert!(!db
+            .consume_did_nonce("did:key:zA", "nonce-1", now + 1, 600_000)
+            .await
+            .unwrap());
+        assert!(db
+            .consume_did_nonce("did:key:zA", "nonce-1", now + 600_001, 600_000)
+            .await
+            .unwrap());
+        assert!(db
+            .consume_did_nonce("did:key:zB", "nonce-1", now, 600_000)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn did_binding_purpose_is_readable() {
+        let db = temp_db();
+        db.insert_did_binding("did:key:zA", "Alice@Example.com", "mail-signing", "anchor-1")
+            .await
+            .unwrap();
+        let binding = db
+            .get_did_binding_purpose("did:key:zA", "alice@example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            binding,
+            Some(("mail-signing".to_string(), "anchor-1".to_string()))
+        );
+    }
+
 }

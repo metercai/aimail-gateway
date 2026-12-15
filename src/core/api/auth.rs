@@ -169,6 +169,13 @@ pub async fn auth_layer(
     next: Next,
     caps: BodyCaps,
 ) -> Response {
+    let has_did_auth = req.headers().contains_key("X-Aimail-Did");
+    if env_factory.m3_fresh_install() && !has_did_auth {
+        return unauthorized("did_required: M3 fresh install accepts DID-signed requests only");
+    }
+    if has_did_auth {
+        return did_auth_layer(env_factory, req, next, caps).await;
+    }
     // `X-Api-Identity` is a routing header, NOT part of the signature base
     // (see `signature_base`). curl drops empty-valued headers on the wire, so a
     // *missing* header is read as an empty one — and an empty identity is a
@@ -347,6 +354,101 @@ pub async fn auth_layer(
     let mut req = Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(record);
 
+    next.run(req).await
+}
+
+/// M3.5 DID request authentication (no API-key/HMAC fallback on this path).
+async fn did_auth_layer(
+    env_factory: EnvFactory,
+    req: Request,
+    next: Next,
+    caps: BodyCaps,
+) -> Response {
+    let method = req.method().to_string();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let cap = caps.for_path(&path);
+    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, cap as usize).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => return unauthorized("payload_too_large_or_unreadable"),
+    };
+    let now = now_ms();
+    let verified = match crate::core::api::did_request::verify_did_request(
+        &method, &path, &bytes, &headers, now,
+    ) {
+        Ok(value) => value,
+        Err(error) => return unauthorized(error.code()),
+    };
+    match env_factory
+        .db
+        .consume_did_nonce(&verified.did, &verified.nonce, now, 600_000)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"error":"replay_detected","detail":"DID nonce already used"}"#,
+                ))
+                .unwrap();
+        }
+        Err(_) => return unauthorized("Authentication error"),
+    }
+    let binding = match env_factory
+        .db
+        .get_did_binding_purpose(&verified.did, &verified.address)
+        .await
+    {
+        Ok(Some((purpose, anchor))) => (purpose, anchor),
+        Ok(None) => return unauthorized("did_unbound"),
+        Err(_) => return unauthorized("Authentication error"),
+    };
+    if binding.0 != "api-access" {
+        return unauthorized("did_unbound: wrong binding purpose");
+    }
+    let system_id = match env_factory
+        .db
+        .get_domain_addr_meta(&verified.address)
+        .await
+    {
+        Ok(Some(meta)) => meta.system_id,
+        _ => env_factory
+            .db
+            .get_api_key_by_email(&verified.address)
+            .await
+            .ok()
+            .flatten()
+            .map(|key| key.system_id)
+            .unwrap_or_default(),
+    };
+    if system_id.is_empty() {
+        return unauthorized("did_unbound: address has no system binding");
+    }
+    let record = ApiKeyRecord {
+        id: 0,
+        system_id,
+        email_address: verified.address.clone(),
+        key_hash: String::new(),
+        key_prefix: "did".to_string(),
+        scopes: vec!["agent".to_string()],
+        is_active: true,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        expires_at: None,
+        last_used_at: None,
+        category: "agent".to_string(),
+        activation_code_hash: None,
+        activation_expires_at: None,
+        claimed_at: None,
+    };
+    let mut req = Request::from_parts(parts, Body::from(bytes));
+    req.extensions_mut().insert(record);
     next.run(req).await
 }
 
@@ -1179,4 +1281,113 @@ mod tests {
         );
         assert_eq!(hit.as_ref().unwrap().id, last.id);
     }
+
+    #[tokio::test]
+    async fn fresh_install_did_auth_accepts_signed_requests_and_rejects_hmac() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::response::Response;
+        use axum::routing::get;
+        use tower::ServiceExt as _;
+        use crate::core::storage::{ApiKeyParams, Database};
+
+        async fn ok_handler(_req: Request<Body>) -> Response {
+            Response::new(Body::from("ok"))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(
+            Database::open(dir.path().join("aimail.db"), 4, None).unwrap(),
+        );
+        let seed = [7u8; 32];
+        let public = chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(&seed);
+        let did = chain_sdk::did_sdk::crypto::encode_did_key(&public);
+        db.insert_did_binding(&did, "agent@test.com", "api-access", "anchor-1")
+            .await
+            .unwrap();
+        db.insert_api_key(ApiKeyParams::new(
+            "sys1",
+            "agent@test.com",
+            &"a".repeat(64),
+            "abcd",
+            &["agent".to_string()],
+            None,
+            "agent",
+        ))
+        .await
+        .unwrap();
+        let mut env = EnvFactory::new(
+            db.clone(),
+            std::sync::Arc::new(crate::base::strategy::BaseSystemStore),
+        );
+        env.set_m3_fresh_install(true);
+        let env_state = env.clone();
+        let app = axum::Router::new()
+            .route("/api/v1/whoami", get(ok_handler))
+            .route_layer(axum::middleware::from_fn(move |req, next| {
+                let env = env_state.clone();
+                async move {
+                    auth_layer(
+                        env,
+                        req,
+                        next,
+                        BodyCaps {
+                            regular: 1024,
+                            attachment: 1024,
+                        },
+                    )
+                    .await
+                }
+            }));
+
+        let timestamp = now_ms();
+        let nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
+        let parts = aimail_protocol::httpsig::HttpSigParts {
+            method: "GET",
+            path_and_query: "/api/v1/whoami",
+            timestamp_ms: timestamp,
+            nonce: &nonce,
+            body: b"",
+            did: &did,
+            address: "agent@test.com",
+        };
+        let signature = aimail_protocol::httpsig::sign_with_seed(&seed, &parts);
+        let request = Request::builder()
+            .uri("/api/v1/whoami")
+            .header(aimail_protocol::httpsig::HEADER_DID, &did)
+            .header(aimail_protocol::httpsig::HEADER_ADDRESS, "agent@test.com")
+            .header(
+                aimail_protocol::httpsig::HEADER_TIMESTAMP,
+                timestamp.to_string(),
+            )
+            .header(aimail_protocol::httpsig::HEADER_NONCE, &nonce)
+            .header(aimail_protocol::httpsig::HEADER_SIGNATURE, &signature)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let hmac = Request::builder()
+            .uri("/api/v1/whoami")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(hmac).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let replay = Request::builder()
+            .uri("/api/v1/whoami")
+            .header(aimail_protocol::httpsig::HEADER_DID, &did)
+            .header(aimail_protocol::httpsig::HEADER_ADDRESS, "agent@test.com")
+            .header(
+                aimail_protocol::httpsig::HEADER_TIMESTAMP,
+                timestamp.to_string(),
+            )
+            .header(aimail_protocol::httpsig::HEADER_NONCE, &nonce)
+            .header(aimail_protocol::httpsig::HEADER_SIGNATURE, &signature)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(replay).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
 }

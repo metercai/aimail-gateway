@@ -143,19 +143,26 @@ impl Server {
             Arc::new(aimail_base::base::strategy::BaseSystemStore);
 
         let dns_resolver = aimail_base::core::server::create_dns_resolver(&config)?;
-        let extensions = Arc::new(aimail_base::core::strategy::ExtensionProviders::base());
-        let http_state = aimail_base::core::api::types::HttpState {
-            // D9: the [api] signature window (default 120 s) and the optional
-            // replay cache are wired into the shared env factory here — the
-            // single production wiring point for API request authentication.
-            factories: aimail_base::core::email::factory::MailFactories::new_with_signature_auth(
+        let anchor_client = aimail_base::core::anchor::from_config(&config.chain_anchor)?;
+        let mut factories =
+            aimail_base::core::email::factory::MailFactories::new_with_signature_auth(
                 db_arc.clone(),
                 &config.storage.path,
                 system_store.clone(),
                 config.api.signature_window_secs,
                 config.api.replay_protection,
                 config.webhook.allow_private_targets,
-            ),
+            );
+        if let Some(client) = &anchor_client {
+            factories = factories.with_anchor_client(client.clone());
+        }
+        factories = factories.with_fresh_install(config.m3.fresh_install);
+        let extensions = Arc::new(aimail_base::core::strategy::ExtensionProviders::base());
+        let http_state = aimail_base::core::api::types::HttpState {
+            // D9: the [api] signature window (default 120 s) and the optional
+            // replay cache are wired into the shared env factory here — the
+            // single production wiring point for API request authentication.
+            factories,
             metrics: metrics.clone(),
             config: config.clone(),
             trigger_tx: trigger_tx.clone(),
@@ -174,6 +181,7 @@ impl Server {
                     max
                 }))
             },
+            anchor_client,
             health_extra: None,
         };
 

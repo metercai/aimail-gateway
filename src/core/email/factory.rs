@@ -669,6 +669,27 @@ pub struct MailFactories {
 }
 
 impl MailFactories {
+    /// Attach a chain-owner anchor source to the shared env factory (server wiring).
+    #[must_use]
+    pub fn with_anchor_client(
+        mut self,
+        client: std::sync::Arc<dyn crate::core::anchor::AnchorSource>,
+    ) -> Self {
+        if let Some(email) = std::sync::Arc::get_mut(&mut self.email) {
+            email.env_factory.set_anchor_client(client);
+        }
+        self
+    }
+
+    /// Apply M3 fresh-install mode to the shared env factory (server wiring).
+    #[must_use]
+    pub fn with_fresh_install(mut self, fresh: bool) -> Self {
+        if let Some(email) = std::sync::Arc::get_mut(&mut self.email) {
+            email.env_factory.set_m3_fresh_install(fresh);
+        }
+        self
+    }
+
     /// Create both factories from shared dependencies.
     /// `storage_path` is the base storage directory; attachments dir is derived internally.
     /// Also loads the board address registry from `a2a_board/` and attaches it

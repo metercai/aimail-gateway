@@ -3,6 +3,7 @@ pub mod agent_setup;
 pub mod auth;
 pub mod dedup;
 pub mod did;
+pub mod did_request;
 pub mod email_verify;
 pub mod files;
 pub mod http;

@@ -28,6 +28,96 @@ pub struct Config {
     pub admin: AdminConfig,
     #[serde(default)]
     pub board: BoardConfig,
+    /// M3.0b: chain-owner anchor source. Disabled keeps the M2 local-table fallback.
+    #[serde(default)]
+    pub chain_anchor: ChainAnchorConfig,
+    /// M3.1: inbound DID result mode.
+    #[serde(default)]
+    pub did: DidConfig,
+    /// M3 fresh-install policy.
+    #[serde(default)]
+    pub m3: M3Config,
+}
+
+/// M3 fresh-install policy.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct M3Config {
+    /// Require chain-owner as the anchor authority; never read or write M2 local anchor rows.
+    pub fresh_install: bool,
+}
+
+/// Inbound DID result mode (M3.1/M3.1b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DidMode {
+    /// Do not compute results; strip external results headers.
+    Transparent,
+    /// Address attribution only; integrity is delegated (M3.1).
+    #[default]
+    Verified,
+    /// Address attribution plus integrity recomputation (M3.1b; currently same as verified).
+    Trusted,
+}
+
+/// `[did]` — inbound DID result policy.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DidConfig {
+    /// Gateway mode.
+    pub mode: DidMode,
+}
+
+/// `[chain_anchor]` — chain-owner anchor client (M3.0b).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct ChainAnchorConfig {
+    /// Enable chain-owner as the anchor authority.
+    pub enabled: bool,
+    /// chain-owner centralized endpoint.
+    pub endpoint: String,
+    /// Gateway Issuer participant id registered in chain-owner.
+    pub participant_id: u32,
+    /// Gateway participant `did:web`.
+    pub controller_did: String,
+    /// KeyVault scheme (`file-keystore` / `memory-keystore`).
+    pub key_vault_scheme: String,
+    /// KeyVault directory.
+    pub key_vault_path: PathBuf,
+    /// Password environment variable.
+    pub password_env: String,
+    /// Password file.
+    pub password_file: PathBuf,
+    /// Allow POC password auto-generation.
+    pub allow_auto_generate_password: bool,
+    /// `chain-account/` operating key id.
+    pub operator_key: String,
+    /// `participant-did/` Ed25519 key id.
+    pub participant_did_key: String,
+    /// chain-sdk VC wallet storage.
+    pub vc_storage_path: PathBuf,
+    /// Pinned chain-owner attestation signer (`did:key`).
+    pub attestation_trust_root: Option<String>,
+}
+
+impl Default for ChainAnchorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "http://127.0.0.1:18080".into(),
+            participant_id: 0,
+            controller_did: String::new(),
+            key_vault_scheme: "file-keystore".into(),
+            key_vault_path: PathBuf::from("./aimail-gateway-chain-keys"),
+            password_env: "AIMAILGW_CHAIN_KEYSTORE_PASSWORD".into(),
+            password_file: PathBuf::from("./aimail-gateway-chain-keyvault.password"),
+            allow_auto_generate_password: true,
+            operator_key: String::new(),
+            participant_did_key: String::new(),
+            vc_storage_path: PathBuf::from("./aimail-gateway-chain-vc"),
+            attestation_trust_root: None,
+        }
+    }
 }
 
 /// [api] — API request-authentication tuning (D9).
@@ -459,6 +549,12 @@ impl Config {
         }
         if self.storage.pool_size == 0 {
             errors.push("storage.pool_size must be > 0".to_string());
+        }
+        if self.m3.fresh_install && !self.chain_anchor.enabled {
+            errors.push(
+                "m3.fresh_install requires [chain_anchor] enabled (no M2 local anchor authority)"
+                    .to_string(),
+            );
         }
         if self.smtp.max_connections == 0 {
             errors.push("smtp.max_connections must be > 0".to_string());
@@ -903,5 +999,22 @@ domains = ["not-a-domain"]
         )
         .expect("Config parse");
         assert!(cfg2.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_install_requires_chain_anchor() {
+        let mut config = Config::default();
+        config.smtp.hostname = Some("gw.example.com".into());
+        config.m3.fresh_install = true;
+        assert!(config.validate().is_err());
+        config.chain_anchor.enabled = true;
+        if let Err(error) = config.validate() {
+            panic!("unexpected config error: {error}");
+        }
     }
 }
