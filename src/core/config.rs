@@ -56,8 +56,21 @@ pub enum DidMode {
     /// Address attribution only; integrity is delegated (M3.1).
     #[default]
     Verified,
-    /// Address attribution plus integrity recomputation (M3.1b; currently same as verified).
+    /// Address attribution plus integrity recomputation (M3.1b).
     Trusted,
+}
+
+/// How the envelope RCPT set is compared with the header To∪Cc set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipientBinding {
+    /// No comparison (default; Bcc/forwarding safe).
+    #[default]
+    Off,
+    /// Record `envelope_mismatch` but do not reject.
+    Signal,
+    /// Closed-domain operation may reject on mismatch.
+    Strict,
 }
 
 /// `[did]` — inbound DID result policy.
@@ -66,6 +79,10 @@ pub enum DidMode {
 pub struct DidConfig {
     /// Gateway mode.
     pub mode: DidMode,
+    /// Reject on integrity failure only when attribution also passed; default off.
+    pub reject_on_integrity_fail: bool,
+    /// Envelope recipient binding policy.
+    pub recipient_binding: RecipientBinding,
 }
 
 /// `[chain_anchor]` — chain-owner anchor client (M3.0b).

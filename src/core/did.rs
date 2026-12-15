@@ -1,11 +1,10 @@
-//! DID bytes for M2: the bind proof, the EmailBinding preimage, and the `did:key` decoder.
+//! DID bytes for the bind proof, the EmailBinding preimage, and the `did:key` decoder.
 //!
 //! The gateway only owns the *issuer* side here: it verifies that the caller controls the DID it
-//! is binding, hashes the four-line `EmailBinding` preimage, and stores the anchor. It never signs
-//! mail and never needs the agent's private key.
+//! is binding and hashes the four-line `EmailBinding` preimage. Anchors live in chain-owner; this
+//! module never signs mail and never needs the agent's private key.
 
 use base64::Engine as _;
-use sha2::{Digest as _, Sha256};
 
 /// The bind proof's first line. The SDK signs `code + email + ts + did`, so neither the code nor
 /// the DID can be swapped into another request.
@@ -44,26 +43,6 @@ pub fn email_binding_preimage(did: &str, email: &str, issuer_did: &str) -> Resul
 #[must_use]
 pub fn payload_hash(preimage: &[u8]) -> String {
     aimail_protocol::anchor::payload_hash(preimage)
-}
-
-/// A 64-char hex anchor id. Random per issuance; the caller stores it before returning it.
-#[must_use]
-pub fn new_anchor_id() -> String {
-    hex::encode(Sha256::digest(uuid::Uuid::new_v4().to_string().as_bytes()))
-}
-
-/// The issuer DID for this gateway: stable per host, and what the receiver rebuilds the preimage
-/// with. The port is stripped so `gw:8080` and `gw` do not mint two issuers.
-#[must_use]
-pub fn issuer_did(host: &str) -> String {
-    let host = host.trim();
-    let bare = host.split(':').next().unwrap_or(host);
-    let bare = if bare.is_empty() {
-        "aimail-gateway"
-    } else {
-        bare
-    };
-    format!("did:web:{bare}")
 }
 
 #[cfg(test)]
@@ -121,11 +100,4 @@ mod tests {
         assert_eq!(hash.len(), "blake2b:".len() + 64);
     }
 
-    #[test]
-    fn the_issuer_strips_the_port_and_the_anchor_id_is_64_hex() {
-        assert_eq!(issuer_did("gw.test:8080"), "did:web:gw.test");
-        let anchor = new_anchor_id();
-        assert_eq!(anchor.len(), 64);
-        assert!(anchor.chars().all(|c| c.is_ascii_hexdigit()));
-    }
 }

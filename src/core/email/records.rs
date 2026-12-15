@@ -100,29 +100,6 @@ impl EmailRecord {
     ) -> serde_json::Value {
         let recipients = self.recipients_parsed();
 
-        // Use the new body processing pipeline:
-        // decomposition → per-layer signature → assembly with quote markers.
-        // If the body looks like HTML (starts with <), run HTML→Markdown conversion.
-        tracing::debug!(operation="body_before_proc", id=%self.id, len=self.body.len(), preview=%self.body.chars().take(80).collect::<String>());
-        let is_html = self.body.trim_start().starts_with('<')
-            || self.body.trim_start().starts_with("<!DOCTYPE")
-            || self.body.trim_start().starts_with("<html");
-        let processed = crate::core::email::bodyproc::process_email_body(&self.body, is_html);
-        tracing::debug!(operation="body_after_proc", id=%self.id, len=processed.body.len(), preview=%processed.body.chars().take(80).collect::<String>());
-        let (body, signature) = match sender_signature_cache {
-            None => {
-                // Only emit sender signature if confidence ≥ 0.65.
-                // Rule 4 (bare name, 0.40) is too noisy for machine use.
-                let sig = processed
-                    .signature
-                    .filter(|s| s.confidence >= 0.65)
-                    .map(|s| s.raw);
-                (processed.body, sig)
-            }
-            Some("") => (self.body.clone(), None),
-            Some(cached_sig) => (self.body.clone(), Some(cached_sig.to_string())),
-        };
-
         let mut headers_map = self.headers_parsed();
         // External result headers are never trusted or forwarded; the gateway computes its own.
         headers_map.retain(|key, _| !key.eq_ignore_ascii_case("DID-Auth-Results"));
@@ -131,6 +108,61 @@ impl EmailRecord {
             .find(|(key, _)| key.eq_ignore_ascii_case("DID-Signature"))
             .and_then(|(_, value)| value.as_str())
             .map(str::to_string);
+        let is_sealed = did_signature
+            .as_deref()
+            .and_then(|raw| aimail_protocol::mail::parse_header(raw).ok())
+            .and_then(|header| header.extra.get("enc").cloned())
+            .is_some_and(|enc| enc == "sealed-v1");
+
+        // Sealed envelopes are opaque bytes: no bodyproc, no HTML conversion, no display preview.
+        let (body, signature) = if is_sealed {
+            (self.body.clone(), None)
+        } else {
+            tracing::debug!(operation="body_before_proc", id=%self.id, len=%self.body.len(), preview=%self.body.chars().take(80).collect::<String>());
+            let is_html = self.body.trim_start().starts_with('<')
+                || self.body.trim_start().starts_with("<!DOCTYPE")
+                || self.body.trim_start().starts_with("<html");
+            let processed = crate::core::email::bodyproc::process_email_body(&self.body, is_html);
+            tracing::debug!(operation="body_after_proc", id=%self.id, len=%processed.body.len(), preview=%processed.body.chars().take(80).collect::<String>());
+            match sender_signature_cache {
+                None => {
+                    // Only emit sender signature if confidence ≥ 0.65.
+                    // Rule 4 (bare name, 0.40) is too noisy for machine use.
+                    let sig = processed
+                        .signature
+                        .filter(|s| s.confidence >= 0.65)
+                        .map(|s| s.raw);
+                    (processed.body, sig)
+                }
+                Some("") => (self.body.clone(), None),
+                Some(cached_sig) => (self.body.clone(), Some(cached_sig.to_string())),
+            }
+        };
+        let sealed_enc = if is_sealed {
+            Some(
+                aimail_protocol::sealed::SealedEnvelope::parse(self.body.as_bytes())
+                    .map(|envelope| {
+                        serde_json::json!({
+                            "v": envelope.v,
+                            "alg": envelope.alg,
+                            "level": envelope.level.as_str(),
+                        })
+                    })
+                    .unwrap_or_else(|_| {
+                        // A sealed signature with a non-envelope body is a downgrade/malformed
+                        // message. Keep the marker so the SDK attempts to open it and reports the
+                        // downgrade instead of silently treating plaintext as an ordinary body.
+                        serde_json::json!({
+                            "v": 1,
+                            "alg": "unknown",
+                            "level": "unknown",
+                        })
+                    }),
+            )
+        } else {
+            None
+        };
+
         let body_signed = headers_map
             .remove("x-aimail-body-signed")
             .and_then(|value| value.as_str().map(str::to_string))
@@ -200,7 +232,7 @@ impl EmailRecord {
                     })
                 })
                 .collect();
-            payload["did"] = serde_json::json!({
+            let mut did = serde_json::json!({
                 "signature": did_signature,
                 "body_signed": body_signed,
                 "rcpt_to_raw": recipients.to,
@@ -209,6 +241,10 @@ impl EmailRecord {
                 "gateway_time": created_at_unix(&self.created_at),
                 "results": "",
             });
+            if let Some(enc) = sealed_enc {
+                did["enc"] = enc;
+            }
+            payload["did"] = did;
         }
         payload
     }
@@ -344,4 +380,45 @@ mod tests {
         }
         assert_eq!(find(&parsed), Some(bytes.to_vec()));
     }
+
+    #[test]
+    fn sealed_envelope_is_kept_verbatim_and_carries_did_enc() {
+        use aimail_protocol::mail::base64url_encode;
+        use aimail_protocol::sealed::{SealedBody, SealedEnvelope, SealedSlot};
+        use aimail_types::SecurityLevel;
+
+        let envelope = SealedEnvelope {
+            v: 1,
+            alg: "x25519-xchacha20poly1305".into(),
+            level: SecurityLevel::Restricted,
+            slots: vec![SealedSlot {
+                to: "a@x.test".into(),
+                kid: "anchor-1".into(),
+                epk: base64url_encode(&[1u8; 32]),
+                n: base64url_encode(&[2u8; 24]),
+                wk: base64url_encode(&[3u8; 80]),
+            }],
+            bodies: vec![SealedBody {
+                to: "*".into(),
+                n: base64url_encode(&[4u8; 24]),
+                ct: base64url_encode(&[5u8; 16]),
+            }],
+            attachments: Vec::new(),
+        };
+        let body = envelope.canonical_json().unwrap();
+        let mut rec = record_with_headers(
+            &serde_json::json!({
+                "DID-Signature": "DID-Signature: v=1; did=\"did:key:x\"; t=1; s=c2ln; bh=\"sha256:11\"; rh=\"sha256:22\"; enc=\"sealed-v1\"",
+            })
+            .to_string(),
+        );
+        rec.body = body.clone();
+        let payload = rec.to_webhook_payload("relay@aimail-relay.local", None);
+        assert_eq!(payload["body"], body, "sealed bytes must not be bodyproced");
+        assert_eq!(payload["did"]["enc"]["v"], 1);
+        assert_eq!(payload["did"]["enc"]["alg"], "x25519-xchacha20poly1305");
+        assert_eq!(payload["did"]["enc"]["level"], "restricted");
+        assert!(payload.get("signature").is_none() || payload["signature"].is_null());
+    }
+
 }

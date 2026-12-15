@@ -681,9 +681,17 @@ impl ConnectionHandler {
                 }
             };
 
-        // ── M3.1: verified DID address check and the single 550 branch ──
-        // `transparent` skips this. Other failures (signature/not-verifiable/chain-unavailable)
-        // are accepted with flags; only an anchor failure rejects.
+        // ── M3.1/M3.1b: DID address attribution, trusted integrity, recipient binding ──
+        // `transparent` skips DID results. Other failures (signature/not-verifiable/chain-unavailable)
+        // are accepted with flags; only an anchor failure, trusted integrity failure with the
+        // explicit switch, or a strict recipient-binding mismatch rejects.
+        let binding = self.config.did.recipient_binding;
+        let binding_mismatch = crate::core::did_auth::recipient_binding_mismatch(
+            &recipients,
+            &to_emails,
+            &cc_emails,
+        );
+        let mut results = None;
         if let Some(source) = self.email_factory.env_factory.anchor_source().cloned() {
             let did_header = parsed
                 .headers
@@ -696,25 +704,57 @@ impl ConnectionHandler {
                     "from": sender,
                     "did": {"signature": did_header},
                 });
-                let results = self.block_on(crate::core::did_auth::evaluate_payload(
+                let digests: Vec<aimail_protocol::mail::AttachmentDigest> = attachments
+                    .iter()
+                    .map(|(filename, _content_type, data, _content_id)| {
+                        aimail_protocol::mail::AttachmentDigest::from_bytes(filename, data)
+                    })
+                    .collect();
+                let evidence = crate::core::did_auth::IntegrityEvidence {
+                    subject: &subject,
+                    body: &body,
+                    attachments: &digests,
+                    to: &to_emails,
+                    cc: &cc_emails,
+                };
+                results = self.block_on(crate::core::did_auth::evaluate_payload_with_evidence(
                     &payload,
                     source.as_ref(),
                     self.config.did.mode,
+                    Some(&evidence),
                 ));
-                if let Some(results) = results {
-                    if crate::core::did_auth::reject_on_anchor_failure(
-                        &results,
-                        self.config.did.mode,
-                    ) {
-                        tracing::warn!(
-                            operation="did_anchor_550",
-                            from = %sender,
-                            results = %results,
-                            "Inbound DID anchor failed after address attribution; rejecting 550"
-                        );
-                        return perm_fail("DID anchor verification failed");
-                    }
-                }
+            }
+        }
+        if binding_mismatch && binding != crate::core::config::RecipientBinding::Off {
+            tracing::warn!(
+                operation="envelope_mismatch",
+                from = %sender,
+                "Envelope RCPT set differs from the header To/Cc set"
+            );
+            if let Some(results) = results.as_mut() {
+                results.push_str("; envelope=mismatch");
+            }
+            if binding == crate::core::config::RecipientBinding::Strict {
+                return perm_fail("Envelope recipients do not match the message headers");
+            }
+        }
+        if let Some(results) = results {
+            let reject = crate::core::did_auth::reject_on_anchor_failure(
+                &results,
+                self.config.did.mode,
+            ) || crate::core::did_auth::reject_on_integrity_failure(
+                &results,
+                self.config.did.mode,
+                self.config.did.reject_on_integrity_fail,
+            );
+            if reject {
+                tracing::warn!(
+                    operation="did_anchor_550",
+                    from = %sender,
+                    results = %results,
+                    "Inbound DID check failed after attribution; rejecting 550"
+                );
+                return perm_fail("DID verification failed");
             }
         }
 

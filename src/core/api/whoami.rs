@@ -50,6 +50,9 @@ pub async fn whoami(
         "manager_address": manager_address,
         "agent_signature": agent_signature,
         "agent_persona": agent_persona,
+        "did_auth": true,
+        "did_mode": format!("{:?}", state.config.did.mode).to_ascii_lowercase(),
+        "sealed": true,
     }));
     let mut resp = body.into_response();
     // Authentication responses must never be cached — a cached 200 would

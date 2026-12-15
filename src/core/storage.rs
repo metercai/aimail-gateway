@@ -43,22 +43,6 @@ pub type AnchorCacheMap = Arc<RwLock<HashMap<String, (u64, AnchorWitnesses)>>>;
 /// that has rotated through thousands of agents.
 pub const ANCHOR_CACHE_MAX: usize = 4096;
 
-/// One row of `did_anchors` (M2 centralized anchor store).
-#[derive(Debug, Clone)]
-pub struct DidAnchorRow {
-    /// 64-char hex anchor id (`chain:<id>` in the mail header).
-    pub anchor_id: String,
-    /// `EmailBinding` / `DomainControl` / `KeyEncryption`.
-    pub anchor_type: String,
-    /// The issuer that signed the claim.
-    pub issuer_did: String,
-    /// `blake2b:<64hex>` of the type-specific preimage.
-    pub payload_hash: String,
-    /// Revocation is immediate (N14).
-    pub revoked: bool,
-    /// Unix seconds, optional.
-    pub valid_until: Option<i64>,
-}
 
 /// Thread-safe, cloneable database handle backed by an `r2d2_sqlite` connection pool.
 #[derive(Clone)]
@@ -474,17 +458,34 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             address    TEXT NOT NULL,
             purpose    TEXT NOT NULL DEFAULT 'mail-signing',
             anchor_id  TEXT NOT NULL,
+            is_primary INTEGER NOT NULL DEFAULT 1,
+            active     INTEGER NOT NULL DEFAULT 1,
+            revoked_at TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             PRIMARY KEY (did, address)
         );
-        CREATE TABLE IF NOT EXISTS did_anchors (
-            anchor_id    TEXT PRIMARY KEY,
-            anchor_type  TEXT NOT NULL,
-            issuer_did   TEXT NOT NULL,
-            payload_hash TEXT NOT NULL,
-            revoked      INTEGER NOT NULL DEFAULT 0,
-            valid_until  INTEGER,
-            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        DROP TABLE IF EXISTS did_anchors;
+        CREATE TABLE IF NOT EXISTS domain_control_events (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain      TEXT NOT NULL,
+            event       TEXT NOT NULL,
+            anchor_id   TEXT,
+            detail      TEXT,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_domain_control_events_domain
+            ON domain_control_events(domain, id);
+        CREATE TABLE IF NOT EXISTS domain_control_anchors (
+            domain          TEXT PRIMARY KEY,
+            anchor_id       TEXT NOT NULL,
+            txt_name        TEXT NOT NULL,
+            txt_value       TEXT NOT NULL,
+            state           TEXT NOT NULL DEFAULT 'pending',
+            verified_at     TEXT,
+            last_checked_at TEXT,
+            last_error      TEXT,
+            valid_until     INTEGER,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE TABLE IF NOT EXISTS did_nonces (
             did        TEXT NOT NULL,
@@ -729,7 +730,83 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         }
     }
 
+    // M3.3b 1:N DID bindings: primary selection and soft revocation.
+    {
+        for (name, sql) in [
+            ("is_primary", "ALTER TABLE did_bindings ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 1"),
+            ("active", "ALTER TABLE did_bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1"),
+            ("revoked_at", "ALTER TABLE did_bindings ADD COLUMN revoked_at TEXT"),
+        ] {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('did_bindings') WHERE name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if present == 0 {
+                conn.execute(sql, [])?;
+                tracing::info!(operation = "schema_migration", "Added did_bindings.{name} column");
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Local DomainControl anchor/TXT state (M3.6; the anchor itself lives in chain-owner).
+#[derive(Debug, Clone)]
+pub struct DomainControlRow {
+    /// Domain name.
+    pub domain: String,
+    /// chain-owner DomainControl anchor id.
+    pub anchor_id: String,
+    /// Expected TXT record name.
+    pub txt_name: String,
+    /// Expected TXT record value.
+    pub txt_value: String,
+    /// `pending` / `verified` / `failed`.
+    pub state: String,
+    /// When the TXT was last verified.
+    pub verified_at: Option<String>,
+    /// Last check timestamp.
+    pub last_checked_at: Option<String>,
+    /// Last check error.
+    pub last_error: Option<String>,
+    /// Anchor valid_until (Unix seconds).
+    pub valid_until: Option<i64>,
+}
+
+/// One address/purpose DID binding row (M3.3b 1:N).
+/// One DomainControl state/audit event.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DomainControlEventRow {
+    /// Event id.
+    pub id: i64,
+    /// Domain.
+    pub domain: String,
+    /// Event name (`issued`, `verified`, `failed`, `reissued`, `revoked`).
+    pub event: String,
+    /// Affected anchor.
+    pub anchor_id: Option<String>,
+    /// Free-form detail.
+    pub detail: Option<String>,
+    /// Event time.
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DidBindingRow {
+    /// Bound DID.
+    pub did: String,
+    /// Anchor id for this binding.
+    pub anchor_id: String,
+    /// Purpose (`mail-signing` / `api-access`).
+    pub purpose: String,
+    /// Whether this is the primary binding for `(address, purpose)`.
+    pub is_primary: bool,
+    /// Soft-revoked bindings remain for verification history.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1959,12 +2036,314 @@ impl Database {
         let address = address.to_lowercase();
         self.call(move |conn| {
             conn.query_row(
-                "SELECT purpose, anchor_id FROM did_bindings WHERE did = ?1 AND address = ?2",
+                "SELECT purpose, anchor_id FROM did_bindings
+                 WHERE did = ?1 AND address = ?2 AND active = 1",
                 params![did, address],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()
             .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// All bindings for an address and purpose, primary first then newest.
+    pub async fn list_did_bindings(
+        &self,
+        address: &str,
+        purpose: &str,
+    ) -> AppResult<Vec<DidBindingRow>> {
+        let address = address.to_lowercase();
+        let purpose = purpose.to_string();
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT did, anchor_id, purpose, is_primary, active
+                 FROM did_bindings WHERE address = ?1 AND purpose = ?2
+                 ORDER BY is_primary DESC, created_at DESC, did",
+            )?;
+            let rows = stmt.query_map(params![address, purpose], |row| {
+                Ok(DidBindingRow {
+                    did: row.get(0)?,
+                    anchor_id: row.get(1)?,
+                    purpose: row.get(2)?,
+                    is_primary: row.get::<_, i64>(3)? != 0,
+                    active: row.get::<_, i64>(4)? != 0,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// The primary active binding for an address/purpose.
+    pub async fn get_primary_did_binding(
+        &self,
+        address: &str,
+        purpose: &str,
+    ) -> AppResult<Option<(String, String)>> {
+        let address = address.to_lowercase();
+        let purpose = purpose.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT did, anchor_id FROM did_bindings
+                 WHERE address = ?1 AND purpose = ?2 AND active = 1 AND is_primary = 1
+                 ORDER BY created_at DESC LIMIT 1",
+                params![address, purpose],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Make one binding the sole primary for its address/purpose.
+    pub async fn set_primary_did_binding(
+        &self,
+        address: &str,
+        purpose: &str,
+        did: &str,
+    ) -> AppResult<bool> {
+        let address = address.to_lowercase();
+        let purpose = purpose.to_string();
+        let did = did.to_string();
+        self.call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM did_bindings
+                 WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
+                params![did, address, purpose],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE did_bindings SET is_primary = 0 WHERE address = ?1 AND purpose = ?2",
+                params![address, purpose],
+            )?;
+            tx.execute(
+                "UPDATE did_bindings SET is_primary = 1
+                 WHERE did = ?1 AND address = ?2 AND purpose = ?3",
+                params![did, address, purpose],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Soft-revoke one binding and clear its primary bit.
+    /// Replace the anchor id of one active binding (EmailBinding renewal).
+    pub async fn update_did_binding_anchor(
+        &self,
+        did: &str,
+        address: &str,
+        purpose: &str,
+        anchor_id: &str,
+    ) -> AppResult<bool> {
+        let did = did.to_string();
+        let address = address.to_lowercase();
+        let purpose = purpose.to_string();
+        let anchor_id = anchor_id.to_string();
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE did_bindings SET anchor_id = ?4
+                 WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
+                params![did, address, purpose, anchor_id],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn revoke_did_binding(&self, did: &str, address: &str, purpose: &str) -> AppResult<bool> {
+        let did = did.to_string();
+        let address = address.to_lowercase();
+        let purpose = purpose.to_string();
+        self.call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE did_bindings
+                 SET active = 0, is_primary = 0, revoked_at = datetime('now')
+                 WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
+                params![did, address, purpose],
+            )?;
+            if changed > 0 {
+                // Keep the "one primary per address/purpose" invariant: promote the newest
+                // active row when the primary was the one revoked.
+                let primary: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM did_bindings
+                     WHERE address = ?1 AND purpose = ?2 AND active = 1 AND is_primary = 1",
+                    params![address, purpose],
+                    |row| row.get(0),
+                )?;
+                if primary == 0 {
+                    tx.execute(
+                        "UPDATE did_bindings SET is_primary = 1
+                         WHERE did = (
+                            SELECT did FROM did_bindings
+                            WHERE address = ?1 AND purpose = ?2 AND active = 1
+                            ORDER BY created_at DESC, did DESC LIMIT 1
+                         )",
+                        params![address, purpose],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Append one DomainControl audit event.
+    pub async fn record_domain_control_event(
+        &self,
+        domain: &str,
+        event: &str,
+        anchor_id: Option<&str>,
+        detail: Option<&str>,
+    ) -> AppResult<()> {
+        let domain = domain.to_string();
+        let event = event.to_string();
+        let anchor_id = anchor_id.map(str::to_string);
+        let detail = detail.map(str::to_string);
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO domain_control_events (domain, event, anchor_id, detail)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![domain, event, anchor_id, detail],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Recent DomainControl audit events for a domain, newest first.
+    pub async fn list_domain_control_events(
+        &self,
+        domain: &str,
+        limit: usize,
+    ) -> AppResult<Vec<DomainControlEventRow>> {
+        let domain = domain.to_string();
+        let limit = limit as i64;
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, domain, event, anchor_id, detail, created_at
+                 FROM domain_control_events WHERE domain = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![domain, limit], |row| {
+                Ok(DomainControlEventRow {
+                    id: row.get(0)?,
+                    domain: row.get(1)?,
+                    event: row.get(2)?,
+                    anchor_id: row.get(3)?,
+                    detail: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Persist/update a local DomainControl anchor/TXT row.
+    pub async fn upsert_domain_control(
+        &self,
+        domain: &str,
+        anchor_id: &str,
+        txt_name: &str,
+        txt_value: &str,
+        valid_until: Option<i64>,
+    ) -> AppResult<()> {
+        let domain = domain.to_string();
+        let anchor_id = anchor_id.to_string();
+        let txt_name = txt_name.to_string();
+        let txt_value = txt_value.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO domain_control_anchors
+                    (domain, anchor_id, txt_name, txt_value, state, valid_until)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
+                 ON CONFLICT(domain) DO UPDATE SET
+                    anchor_id = excluded.anchor_id,
+                    txt_name = excluded.txt_name,
+                    txt_value = excluded.txt_value,
+                    state = 'pending',
+                    valid_until = excluded.valid_until",
+                params![domain, anchor_id, txt_name, txt_value, valid_until],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Read local DomainControl state.
+    pub async fn get_domain_control(&self, domain: &str) -> AppResult<Option<DomainControlRow>> {
+        let domain = domain.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT domain, anchor_id, txt_name, txt_value, state, verified_at,
+                        last_checked_at, last_error, valid_until
+                 FROM domain_control_anchors WHERE domain = ?1",
+                params![domain],
+                |row| {
+                    Ok(DomainControlRow {
+                        domain: row.get(0)?,
+                        anchor_id: row.get(1)?,
+                        txt_name: row.get(2)?,
+                        txt_value: row.get(3)?,
+                        state: row.get(4)?,
+                        verified_at: row.get(5)?,
+                        last_checked_at: row.get(6)?,
+                        last_error: row.get(7)?,
+                        valid_until: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Mark a DomainControl anchor as revoked locally.
+    pub async fn revoke_domain_control(&self, domain: &str) -> AppResult<bool> {
+        let domain = domain.to_string();
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE domain_control_anchors
+                 SET state = 'revoked', last_checked_at = datetime('now'),
+                     last_error = 'revoked'
+                 WHERE domain = ?1",
+                params![domain],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Mark a DomainControl check result.
+    pub async fn set_domain_control_state(
+        &self,
+        domain: &str,
+        verified: bool,
+        error: Option<&str>,
+    ) -> AppResult<()> {
+        let domain = domain.to_string();
+        let error = error.map(str::to_string);
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE domain_control_anchors
+                 SET state = CASE WHEN ?2 THEN 'verified' ELSE 'failed' END,
+                     verified_at = CASE WHEN ?2 THEN datetime('now') ELSE verified_at END,
+                     last_checked_at = datetime('now'),
+                     last_error = ?3
+                 WHERE domain = ?1",
+                params![domain, verified, error],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -2006,59 +2385,19 @@ impl Database {
         let anchor_id = anchor_id.to_string();
         self.call(move |conn| {
             conn.execute(
-                "INSERT INTO did_bindings (did, address, purpose, anchor_id)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO did_bindings (did, address, purpose, anchor_id, is_primary, active)
+                 VALUES (
+                    ?1, ?2, ?3, ?4,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM did_bindings
+                        WHERE address = ?2 AND purpose = ?3 AND active = 1 AND is_primary = 1
+                    ) THEN 0 ELSE 1 END,
+                    1
+                 )
                  ON CONFLICT(did, address) DO NOTHING",
                 params![did, address, purpose, anchor_id],
             )?;
             Ok(())
-        })
-        .await
-    }
-
-    /// Insert one anchor record (the centralized M2 store).
-    pub async fn insert_did_anchor(&self, anchor: &DidAnchorRow) -> AppResult<()> {
-        let anchor = anchor.clone();
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO did_anchors
-                    (anchor_id, anchor_type, issuer_did, payload_hash, revoked, valid_until)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    anchor.anchor_id,
-                    anchor.anchor_type,
-                    anchor.issuer_did,
-                    anchor.payload_hash,
-                    i64::from(anchor.revoked),
-                    anchor.valid_until
-                ],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// One anchor record, as the read-only proxy serves it.
-    pub async fn get_did_anchor(&self, anchor_id: &str) -> AppResult<Option<DidAnchorRow>> {
-        let anchor_id = anchor_id.to_string();
-        self.call(move |conn| {
-            conn.query_row(
-                "SELECT anchor_id, anchor_type, issuer_did, payload_hash, revoked, valid_until
-                 FROM did_anchors WHERE anchor_id = ?1",
-                params![anchor_id],
-                |row| {
-                    Ok(DidAnchorRow {
-                        anchor_id: row.get(0)?,
-                        anchor_type: row.get(1)?,
-                        issuer_did: row.get(2)?,
-                        payload_hash: row.get(3)?,
-                        revoked: row.get::<_, i64>(4)? != 0,
-                        valid_until: row.get(5)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
         })
         .await
     }
@@ -5112,6 +5451,86 @@ mod anchor_tests {
             binding,
             Some(("mail-signing".to_string(), "anchor-1".to_string()))
         );
+    }
+
+
+    #[tokio::test]
+    async fn did_bindings_have_one_primary_and_soft_revocation() {
+        let db = temp_db();
+        db.insert_did_binding("did:key:zA", "alice@example.com", "api-access", "a1")
+            .await
+            .unwrap();
+        db.insert_did_binding("did:key:zB", "alice@example.com", "api-access", "a2")
+            .await
+            .unwrap();
+        let bindings = db.list_did_bindings("alice@example.com", "api-access").await.unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings.iter().any(|b| b.did == "did:key:zA" && b.is_primary));
+        assert!(bindings.iter().any(|b| b.did == "did:key:zB" && !b.is_primary));
+        assert!(db
+            .set_primary_did_binding("alice@example.com", "api-access", "did:key:zB")
+            .await
+            .unwrap());
+        let primary = db
+            .get_primary_did_binding("alice@example.com", "api-access")
+            .await
+            .unwrap();
+        assert_eq!(primary, Some(("did:key:zB".to_string(), "a2".to_string())));
+        assert!(db
+            .revoke_did_binding("did:key:zB", "alice@example.com", "api-access")
+            .await
+            .unwrap());
+        assert!(db
+            .get_did_binding_purpose("did:key:zB", "alice@example.com")
+            .await
+            .unwrap()
+            .is_none());
+        let bindings = db.list_did_bindings("alice@example.com", "api-access").await.unwrap();
+        assert!(bindings
+            .iter()
+            .any(|b| b.did == "did:key:zB" && !b.active && !b.is_primary));
+    }
+
+
+    #[tokio::test]
+    async fn domain_control_anchor_state_is_stored_and_updated() {
+        let db = temp_db();
+        db.upsert_domain_control(
+            "example.com",
+            "anchor-domain",
+            "_email-verification.example.com",
+            "ev-anchor=chain:anchor-domain",
+            Some(1_900_000_000),
+        )
+        .await
+        .unwrap();
+        let row = db.get_domain_control("example.com").await.unwrap().unwrap();
+        assert_eq!(row.anchor_id, "anchor-domain");
+        assert_eq!(row.txt_name, "_email-verification.example.com");
+        assert_eq!(row.state, "pending");
+        db.set_domain_control_state("example.com", true, None)
+            .await
+            .unwrap();
+        let row = db.get_domain_control("example.com").await.unwrap().unwrap();
+        assert_eq!(row.state, "verified");
+        assert!(row.verified_at.is_some());
+        db.set_domain_control_state("example.com", false, Some("txt missing"))
+            .await
+            .unwrap();
+        let row = db.get_domain_control("example.com").await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.last_error.as_deref(), Some("txt missing"));
+        db.record_domain_control_event(
+            "example.com",
+            "reissued",
+            Some("anchor-2"),
+            Some("manual"),
+        )
+        .await
+        .unwrap();
+        let events = db.list_domain_control_events("example.com", 10).await.unwrap();
+        assert_eq!(events[0].event, "reissued");
+        assert_eq!(events[0].anchor_id.as_deref(), Some("anchor-2"));
     }
 
 }

@@ -36,6 +36,26 @@ pub trait AnchorSource: Send + Sync {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError>;
+
+    /// Revoke an anchor as the configured Issuer participant.
+    async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError> {
+        let _ = anchor_id;
+        Err(ChainSdkError::InvalidArgument(
+            "anchor source does not implement revoke".into(),
+        ))
+    }
+
+    /// List anchors by type/submitter; the recipient-key lookup filters by subject.
+    async fn list_anchors(
+        &self,
+        anchor_type: Option<AnchorType>,
+        submitter_id: Option<u32>,
+    ) -> Result<Vec<AnchorRecord>, ChainSdkError> {
+        let _ = (anchor_type, submitter_id);
+        Err(ChainSdkError::InvalidArgument(
+            "anchor source does not implement listing".into(),
+        ))
+    }
 }
 
 /// Build the gateway anchor client from `[chain_anchor]`.
@@ -158,6 +178,18 @@ impl AnchorSource for ChainSdkAnchorClient {
 
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
         self.sdk.get_anchor(anchor_id).await
+    }
+
+    async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError> {
+        self.sdk.revoke_anchor(anchor_id).await
+    }
+
+    async fn list_anchors(
+        &self,
+        anchor_type: Option<AnchorType>,
+        submitter_id: Option<u32>,
+    ) -> Result<Vec<AnchorRecord>, ChainSdkError> {
+        self.sdk.list_anchors(anchor_type, submitter_id).await
     }
 
     async fn get_anchor_attested(

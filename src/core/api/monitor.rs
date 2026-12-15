@@ -18,6 +18,16 @@ pub async fn health_check(state: axum::extract::State<HttpState>) -> Json<Health
         version: state.metrics.version(),
         owner_email: state.config.admin.email.clone(),
         smtp_port: state.config.smtp.parsed_bind().1,
+        did_auth: true,
+        did_mode: state.config.did.mode,
+        sealed: true,
+        recipient_binding: state.config.did.recipient_binding,
+        reject_on_integrity_fail: state.config.did.reject_on_integrity_fail,
+        hmac_policy: if state.config.m3.fresh_install {
+            "reject-agent"
+        } else {
+            "allow"
+        },
         health_extra: state.health_extra.clone(),
     })
 }
@@ -281,6 +291,18 @@ pub struct HealthStatus {
     /// SMTP listen port (from `[smtp] bind`). Clients use this to reach the
     /// gateway's SMTP listener instead of assuming the protocol default 25.
     pub smtp_port: u16,
+    /// Whether the gateway accepts DID-signed HTTP requests.
+    pub did_auth: bool,
+    /// Inbound DID verification mode.
+    pub did_mode: crate::core::config::DidMode,
+    /// Whether sealed-v1 is supported.
+    pub sealed: bool,
+    /// Envelope recipient binding policy.
+    pub recipient_binding: crate::core::config::RecipientBinding,
+    /// Whether trusted integrity failures reject.
+    pub reject_on_integrity_fail: bool,
+    /// Global HMAC compatibility policy (`reject-agent` in fresh install, `allow` otherwise).
+    pub hmac_policy: &'static str,
     /// Edition-specific extras (e.g. the advanced machine-binding report).
     /// Serialized as an object merged into the response when present.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,6 +323,12 @@ mod health_status_tests {
             version: "base",
             owner_email: None,
             smtp_port: 12526,
+            did_auth: true,
+            did_mode: crate::core::config::DidMode::Verified,
+            sealed: true,
+            recipient_binding: crate::core::config::RecipientBinding::Off,
+            reject_on_integrity_fail: false,
+            hmac_policy: "allow",
             health_extra: None,
         };
         let v: serde_json::Value = serde_json::to_value(&h).expect("serialize");
@@ -318,6 +346,12 @@ mod health_status_tests {
             version: "adv",
             owner_email: None,
             smtp_port: 25,
+            did_auth: true,
+            did_mode: crate::core::config::DidMode::Verified,
+            sealed: true,
+            recipient_binding: crate::core::config::RecipientBinding::Off,
+            reject_on_integrity_fail: false,
+            hmac_policy: "allow",
             health_extra: Some(serde_json::json!({ "machine_binding": "hardware" })),
         };
         let v: serde_json::Value = serde_json::to_value(&h).expect("serialize");

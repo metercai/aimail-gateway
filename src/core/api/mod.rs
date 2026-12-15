@@ -1,8 +1,10 @@
 pub mod activation;
 pub mod agent_setup;
 pub mod auth;
+pub mod bindings;
 pub mod dedup;
 pub mod did;
+pub mod domain_control;
 pub mod did_request;
 pub mod email_verify;
 pub mod files;

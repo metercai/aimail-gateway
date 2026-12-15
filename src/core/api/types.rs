@@ -249,6 +249,8 @@ pub struct HttpState {
     /// Concurrent SSE stream cap ([`HttpConfig::max_sse_connections`]): a reconnect storm is
     /// refused with 503 before it allocates anything. `Semaphore::MAX_PERMITS` when uncapped.
     pub sse_slots: Arc<tokio::sync::Semaphore>,
+    /// Optional M3 DomainControl TXT resolver (fresh-install write gate).
+    pub domain_control_resolver: Option<Arc<dyn crate::core::domain_control::TxtResolver>>,
     /// Optional M3 chain-owner anchor source. When present, anchor reads are proxied through
     /// chain-sdk and G8 proofs are available via `?nonce=...`; otherwise the M2 local store is
     /// used for backwards-compatible test wiring.

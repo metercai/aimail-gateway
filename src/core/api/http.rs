@@ -22,6 +22,11 @@ use crate::core::api::auth::{
     auth_layer, check_whitelist_access, is_admin_scope, is_agent_admin_scope, is_agent_scope,
     is_platform_admin_scope, is_system_admin_scope, require_domain_match, require_scope_any,
 };
+use crate::core::api::bindings::{enroll_did_binding, renew_binding, revoke_binding, set_primary_binding};
+use crate::core::api::did::publish_key_encryption;
+use crate::core::api::domain_control::{
+    get_domain_control, reissue_domain_control, revoke_domain_control, verify_domain_control,
+};
 use crate::core::api::files::{download_attachment, upload_attachment};
 use crate::core::api::keys::{
     create_api_key, delete_api_key, get_api_key, list_api_keys, update_api_key,
@@ -78,6 +83,28 @@ pub fn create_router(
         .route("/api/v1/system/welcome", post(send_welcome))
         // Whoami
         .route("/api/v1/whoami", get(whoami))
+        .route("/api/v1/did/bindings", post(enroll_did_binding))
+        .route("/api/v1/domain-control/:domain", get(get_domain_control))
+        .route(
+            "/api/v1/domain-control/:domain/verify",
+            post(verify_domain_control),
+        )
+        .route(
+            "/api/v1/domain-control/:domain/reissue",
+            post(reissue_domain_control),
+        )
+        .route(
+            "/api/v1/domain-control/:domain/revoke",
+            post(revoke_domain_control),
+        )
+        .route("/api/v1/did/bindings/primary", post(set_primary_binding))
+        .route("/api/v1/did/bindings/renew", post(renew_binding))
+        .route("/api/v1/did/bindings/revoke", post(revoke_binding))
+        .route("/api/v1/did/key-encryption", post(publish_key_encryption))
+        .route(
+            "/api/v1/did/key-encryption/revoke",
+            post(crate::core::api::did::revoke_key_encryption),
+        )
         // Attachments
         .route("/api/v1/upload", post(upload_attachment))
         .route("/api/v1/attachments/:id", get(download_attachment))
@@ -187,6 +214,14 @@ pub fn create_router(
         .route(
             "/api/v1/did/anchor/:anchor_id",
             get(crate::core::api::did::get_did_anchor),
+        )
+        .route(
+            "/api/v1/did/keys/:address",
+            get(crate::core::api::did::list_key_encryption_anchors),
+        )
+        .route(
+            "/api/v1/domain-control/:domain/status",
+            get(crate::core::api::domain_control::get_domain_control_status),
         )
         // Activation: address code redemption (no auth — code IS the credential).
         // The SDK-facing path is `activate-address-code`; `/activate-address` remains the legacy
@@ -382,6 +417,72 @@ pub async fn create_system_domain(
         .await
     {
         Ok(record) => {
+            if let Some(client) = state.anchor_client.as_ref() {
+                let issuer = client.participant_did().to_string();
+                let payload = aimail_protocol::anchor::domain_control_preimage(&req.domain, &issuer)
+                    .map_err(|error| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(ErrorResponse {
+                                error: "invalid_domain".to_string(),
+                                detail: Some(error.to_string()),
+                            }),
+                        )
+                    })?;
+                let payload_hash = aimail_protocol::anchor::payload_hash(&payload);
+                let valid_until = (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
+                let anchor_id = client
+                    .create_anchor(
+                        chain_sdk::AnchorType::DomainControl,
+                        &payload_hash,
+                        valid_until,
+                        chain_sdk::AnchorCreateOptions {
+                            subject: Some(chain_sdk::AnchorSubject::Domain(req.domain.clone())),
+                            public_payload: None,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            Json(ErrorResponse {
+                                error: "domain_control_anchor_failed".to_string(),
+                                detail: Some(error.to_string()),
+                            }),
+                        )
+                    })?;
+                let txt_name = aimail_protocol::anchor::domain_control_txt_name(&req.domain);
+                let txt_value = aimail_protocol::anchor::domain_control_txt_value(&anchor_id);
+                state
+                    .factories
+                    .email
+                    .env_factory
+                    .db
+                    .upsert_domain_control(
+                        &req.domain,
+                        &anchor_id,
+                        &txt_name,
+                        &txt_value,
+                        Some(valid_until as i64),
+                    )
+                    .await
+                    .map_err(|error| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                error: "database_error".to_string(),
+                                detail: Some(error.to_string()),
+                            }),
+                        )
+                    })?;
+                let _ = state
+                    .factories
+                    .email
+                    .env_factory
+                    .db
+                    .record_domain_control_event(&req.domain, "issued", Some(&anchor_id), None)
+                    .await;
+            }
             info!(
                 operation = "domain_created",
                 system_domain_id = %req.id,
@@ -4149,6 +4250,7 @@ mod tests {
             trigger_tx,
             extensions: Arc::new(ExtensionProviders::base()),
             dns_resolver: None,
+            domain_control_resolver: None,
             send_deduper: SendDeduper::new(Duration::from_secs(60), 64),
             delivery_slot: SingleSlotLock::new(),
             sse_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -4532,6 +4634,52 @@ mod tests {
         .unwrap();
     }
 
+    /// Full router round-trip with a DID-signed GET (the M3.5 agent path).
+    async fn did_get(
+        router: Router,
+        did: &str,
+        address: &str,
+        path: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let seed = [0x5au8; 32];
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
+        let parts = aimail_protocol::httpsig::HttpSigParts {
+            method: "GET",
+            path_and_query: path,
+            timestamp_ms: timestamp,
+            nonce: &nonce,
+            body: b"",
+            did,
+            address,
+        };
+        let input = aimail_protocol::httpsig::signing_input(&parts);
+        let signature = chain_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, &input);
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(aimail_protocol::httpsig::HEADER_DID, did)
+            .header(aimail_protocol::httpsig::HEADER_ADDRESS, address)
+            .header(aimail_protocol::httpsig::HEADER_TIMESTAMP, timestamp.to_string())
+            .header(aimail_protocol::httpsig::HEADER_NONCE, &nonce)
+            .header(
+                aimail_protocol::httpsig::HEADER_SIGNATURE,
+                aimail_protocol::mail::base64url_encode(&signature),
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
     /// Full router round-trip with a v1 signature (the client signs the
     /// ENCODED path it sends).
     async fn signed_get(
@@ -4875,7 +5023,7 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "agent1@x.com", None, None)
             .await
             .unwrap();
-        seed_key(&db, "sys1", "agent1@x.com", &["agent"], "agentkey01").await;
+        seed_key(&db, "sys1", "agent1@x.com", &["agent", "system"], "agentkey01").await;
 
         let body = serde_json::json!({"to": ["nobody@nowhere.test"]});
         let (status, resp) = signed_post(
@@ -4914,7 +5062,7 @@ mod tests {
     #[tokio::test]
     async fn welcome_agent_branch_key_without_bound_address_rejected() {
         let (db, state, _rx, _dir) = probe_fixture("welcome-agent-nobound").await;
-        seed_key(&db, "sys1", "", &["agent"], "agentkey02").await;
+        seed_key(&db, "sys1", "", &["agent", "system"], "agentkey02").await;
 
         let (status, resp) = signed_post(
             probe_router(&state),
@@ -5133,6 +5281,24 @@ mod tests {
         assert_only_two_fields(&body);
     }
 
+    #[tokio::test]
+    async fn agent_hmac_is_retired() {
+        let (db, state, _rx, _dir) = probe_fixture("agent-hmac-retired").await;
+        db.insert_system_domain("d1", "sys1", "alice@x.com", None, None)
+            .await
+            .unwrap();
+        seed_key(&db, "sys1", "alice@x.com", &["agent"], "agentkey0009").await;
+        let (status, body) = signed_get(
+            probe_router(&state),
+            "agentkey0009",
+            "alice@x.com",
+            "/api/v1/whoami",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "auth_scheme_retired");
+    }
+
     /// State ③: an agent-scope key probing ANOTHER live address of the same
     /// system must be indistinguishable from probing a nonexistent one — same
     /// status, same bytes. (Its own address still answers truthfully.)
@@ -5146,12 +5312,20 @@ mod tests {
             .await
             .unwrap();
         seed_key(&db, "sys1", "alice@x.com", &["agent"], "agentkey0001").await;
+        let seed = [0x5au8; 32];
+        let public = chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        let did = chain_sdk::keyvault_core::crypto::encode_did_key(&public);
+        db.insert_did_binding(&did, "alice@x.com", "api-access", "anchor-agent")
+            .await
+            .unwrap();
         let router = probe_router(&state);
 
         // Own address: truthful.
-        let (own_status, own) = signed_get(
+        let (own_status, own) = did_get(
             router.clone(),
-            "agentkey0001",
+            &did,
             "alice@x.com",
             "/api/v1/admin/systems/sys1/addresses/alice%40x.com",
         )
@@ -5160,17 +5334,17 @@ mod tests {
         assert_eq!(own, serde_json::json!({"exists": true, "valid": true}));
 
         // Someone else's LIVE address of the same system.
-        let (other_status, other) = signed_get(
+        let (other_status, other) = did_get(
             router.clone(),
-            "agentkey0001",
+            &did,
             "alice@x.com",
             "/api/v1/admin/systems/sys1/addresses/bob%40x.com",
         )
         .await;
         // A nonexistent address.
-        let (none_status, none) = signed_get(
+        let (none_status, none) = did_get(
             router.clone(),
-            "agentkey0001",
+            &did,
             "alice@x.com",
             "/api/v1/admin/systems/sys1/addresses/nobody%40x.com",
         )
@@ -5185,9 +5359,9 @@ mod tests {
         );
 
         // Another system's sid, with its own address in the path.
-        let (foreign_status, foreign) = signed_get(
+        let (foreign_status, foreign) = did_get(
             router,
-            "agentkey0001",
+            &did,
             "alice@x.com",
             "/api/v1/admin/systems/sys2/addresses/alice%40x.com",
         )

@@ -324,6 +324,20 @@ pub async fn auth_layer(
     let Some(record) = record else {
         return unauthorized("Invalid X-Api-Signature");
     };
+    // M3.5: agent-scoped traffic is DID-signed only. System/agent-admin keys remain for the
+    // management surface, which is outside the agent request path.
+    if is_agent_scope(&record) && !is_admin_scope(&record) {
+        let err_body = serde_json::to_string(&ErrorResponse {
+            error: "auth_scheme_retired".to_string(),
+            detail: Some("agent API keys cannot authenticate with HMAC; use a DID-signed request".to_string()),
+        })
+        .unwrap_or_default();
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header("Content-Type", "application/json")
+            .body(Body::from(err_body))
+            .unwrap();
+    }
 
     // D9: replay check (optional, `[api] replay_protection`). The nonce key
     // binds identity + timestamp + method + path — the full replay surface of
@@ -419,14 +433,24 @@ async fn did_auth_layer(
         .await
     {
         Ok(Some(meta)) => meta.system_id,
-        _ => env_factory
+        _ => match env_factory
             .db
             .get_api_key_by_email(&verified.address)
             .await
             .ok()
             .flatten()
             .map(|key| key.system_id)
-            .unwrap_or_default(),
+        {
+            Some(system_id) => system_id,
+            None => env_factory
+                .db
+                .get_system_domain_by_name(&verified.address)
+                .await
+                .ok()
+                .flatten()
+                .map(|record| record.system_id)
+                .unwrap_or_default(),
+        },
     };
     if system_id.is_empty() {
         return unauthorized("did_unbound: address has no system binding");
@@ -891,7 +915,7 @@ mod tests {
             "agent@test.com",
             &key_hash,
             "abcd",
-            &["agent".to_string()],
+            &["agent".to_string(), "system".to_string()],
             None,
             "agent",
         ))
@@ -1036,7 +1060,7 @@ mod tests {
             "agent@test.com",
             &key_hash,
             "abcd",
-            &["agent".to_string()],
+            &["agent".to_string(), "system".to_string()],
             None,
             "agent",
         ))
@@ -1141,7 +1165,7 @@ mod tests {
             "agent@test.com",
             &key_hash,
             "abcd",
-            &["agent".to_string()],
+            &["agent".to_string(), "system".to_string()],
             None,
             "agent",
         ))
