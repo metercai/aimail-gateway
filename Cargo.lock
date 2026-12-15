@@ -62,6 +62,7 @@ dependencies = [
 [[package]]
 name = "aimail-contract"
 version = "0.0.0"
+source = "git+https://github.com/metercai/aimail?rev=0a1f8aea#0a1f8aeaa0520a818591469b07bcd200ee7a8d20"
 dependencies = [
  "serde",
  "serde_json",
@@ -122,6 +123,7 @@ dependencies = [
 [[package]]
 name = "aimail-protocol"
 version = "0.0.0"
+source = "git+https://github.com/metercai/aimail?rev=0a1f8aea#0a1f8aeaa0520a818591469b07bcd200ee7a8d20"
 dependencies = [
  "aimail-contract",
  "aimail-types",
@@ -139,6 +141,7 @@ dependencies = [
 [[package]]
 name = "aimail-types"
 version = "0.0.0"
+source = "git+https://github.com/metercai/aimail?rev=0a1f8aea#0a1f8aeaa0520a818591469b07bcd200ee7a8d20"
 dependencies = [
  "aimail-contract",
  "serde",
@@ -534,6 +537,7 @@ dependencies = [
 [[package]]
 name = "centralized-chain-service"
 version = "0.2.0"
+source = "git+https://github.com/metercai/chain-owner?tag=v0.2.0#bb5022f14bf5c01d7a6a9e941afc24688ce83fa4"
 dependencies = [
  "axum 0.8.9",
  "chain-owner-sdk",
@@ -603,6 +607,7 @@ dependencies = [
 [[package]]
 name = "chain-owner-sdk"
 version = "0.2.0"
+source = "git+https://github.com/metercai/chain-owner?tag=v0.2.0#bb5022f14bf5c01d7a6a9e941afc24688ce83fa4"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -620,6 +625,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.2.0"
+source = "git+https://github.com/metercai/chain-sdk?tag=v0.2.0#347eb48342d76e2a641ad69cda0ad364158a434f"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -930,6 +936,7 @@ dependencies = [
 [[package]]
 name = "did-sdk"
 version = "0.3.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.3.0#8a883b0cfd3b73e035222c9e172c6ef782338d02"
 dependencies = [
  "argon2",
  "async-lock",
@@ -1855,6 +1862,7 @@ dependencies = [
 [[package]]
 name = "keyvault-core"
 version = "0.3.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.3.0#8a883b0cfd3b73e035222c9e172c6ef782338d02"
 dependencies = [
  "argon2",
  "async-lock",
