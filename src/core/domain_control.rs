@@ -212,7 +212,10 @@ mod tests {
         assert!(ok);
         let row = db.get_domain_control("example.com").await.unwrap().unwrap();
         assert_eq!(row.state, "verified");
-        let events = db.list_domain_control_events("example.com", 10).await.unwrap();
+        let events = db
+            .list_domain_control_events("example.com", 10)
+            .await
+            .unwrap();
         assert_eq!(events[0].event, "verified");
         let ok = check_domain_control(
             &db,
@@ -224,7 +227,10 @@ mod tests {
         assert!(!ok);
         let row = db.get_domain_control("example.com").await.unwrap().unwrap();
         assert_eq!(row.state, "failed");
-        let events = db.list_domain_control_events("example.com", 10).await.unwrap();
+        let events = db
+            .list_domain_control_events("example.com", 10)
+            .await
+            .unwrap();
         assert_eq!(events[0].event, "failed");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -275,11 +281,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Database::open(dir.join("aimail.db"), 4, None).unwrap();
-        let preimage = aimail_protocol::anchor::domain_control_preimage(
-            "example.com",
-            "did:web:gw.example",
-        )
-        .unwrap();
+        let preimage =
+            aimail_protocol::anchor::domain_control_preimage("example.com", "did:web:gw.example")
+                .unwrap();
         let anchor = chain_sdk::AnchorRecord {
             anchor_id: "anchor-domain".into(),
             anchor_type: chain_sdk::AnchorType::DomainControl,
@@ -324,11 +328,15 @@ mod tests {
     #[tokio::test]
     async fn verify_txt_queries_the_expected_name() {
         let resolver = Fake(vec!["ev-anchor=chain:abc".to_string()]);
-        assert!(verify_domain_control_txt(&resolver, "example.com", "ev-anchor=chain:abc")
-            .await
-            .unwrap());
-        assert!(!verify_domain_control_txt(&resolver, "example.com", "ev-anchor=chain:no")
-            .await
-            .unwrap());
+        assert!(
+            verify_domain_control_txt(&resolver, "example.com", "ev-anchor=chain:abc")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_domain_control_txt(&resolver, "example.com", "ev-anchor=chain:no")
+                .await
+                .unwrap()
+        );
     }
 }

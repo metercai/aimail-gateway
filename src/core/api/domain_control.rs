@@ -11,11 +11,7 @@ use crate::core::api::auth::{require_domain_match, require_scope_any};
 use crate::core::api::types::{ErrorResponse, HttpState};
 use crate::core::storage::ApiKeyRecord;
 
-fn domain_error(
-    status: StatusCode,
-    code: &str,
-    detail: &str,
-) -> (StatusCode, Json<ErrorResponse>) {
+fn domain_error(status: StatusCode, code: &str, detail: &str) -> (StatusCode, Json<ErrorResponse>) {
     (
         status,
         Json(ErrorResponse {
@@ -41,8 +37,20 @@ pub async fn get_domain_control(
         .db
         .get_domain_control(&domain)
         .await
-        .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
-        .ok_or_else(|| domain_error(StatusCode::NOT_FOUND, "domain_control_not_found", "no DomainControl anchor is recorded for this domain"))?;
+        .map_err(|error| {
+            domain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            domain_error(
+                StatusCode::NOT_FOUND,
+                "domain_control_not_found",
+                "no DomainControl anchor is recorded for this domain",
+            )
+        })?;
     let events = state
         .factories
         .email
@@ -96,8 +104,20 @@ pub async fn verify_domain_control(
         .db
         .get_domain_control(&domain)
         .await
-        .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
-        .ok_or_else(|| domain_error(StatusCode::NOT_FOUND, "domain_control_not_found", "no DomainControl anchor is recorded for this domain"))?;
+        .map_err(|error| {
+            domain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            domain_error(
+                StatusCode::NOT_FOUND,
+                "domain_control_not_found",
+                "no DomainControl anchor is recorded for this domain",
+            )
+        })?;
     if let Err(error) = result {
         return Err(domain_error(
             StatusCode::CONFLICT,
@@ -129,7 +149,13 @@ pub async fn reissue_domain_control(
     if db
         .get_domain_control(&domain)
         .await
-        .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
+        .map_err(|error| {
+            domain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
         .is_none()
     {
         return Err(domain_error(
@@ -146,8 +172,14 @@ pub async fn reissue_domain_control(
         ));
     };
     let issuer = client.participant_did().to_string();
-    let payload = aimail_protocol::anchor::domain_control_preimage(&domain, &issuer)
-        .map_err(|error| domain_error(StatusCode::BAD_REQUEST, "invalid_domain", &error.to_string()))?;
+    let payload =
+        aimail_protocol::anchor::domain_control_preimage(&domain, &issuer).map_err(|error| {
+            domain_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_domain",
+                &error.to_string(),
+            )
+        })?;
     let valid_until = (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
     let anchor_id = client
         .create_anchor(
@@ -160,7 +192,13 @@ pub async fn reissue_domain_control(
             },
         )
         .await
-        .map_err(|error| domain_error(StatusCode::BAD_GATEWAY, "domain_control_anchor_failed", &error.to_string()))?;
+        .map_err(|error| {
+            domain_error(
+                StatusCode::BAD_GATEWAY,
+                "domain_control_anchor_failed",
+                &error.to_string(),
+            )
+        })?;
     let txt_name = aimail_protocol::anchor::domain_control_txt_name(&domain);
     let txt_value = aimail_protocol::anchor::domain_control_txt_value(&anchor_id);
     db.upsert_domain_control(
@@ -171,7 +209,13 @@ pub async fn reissue_domain_control(
         Some(valid_until as i64),
     )
     .await
-    .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
+    .map_err(|error| {
+        domain_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database_error",
+            &error.to_string(),
+        )
+    })?;
     let _ = db
         .record_domain_control_event(&domain, "reissued", Some(&anchor_id), None)
         .await;
@@ -197,8 +241,20 @@ pub async fn revoke_domain_control(
     let row = db
         .get_domain_control(&domain)
         .await
-        .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
-        .ok_or_else(|| domain_error(StatusCode::NOT_FOUND, "domain_control_not_found", "no DomainControl anchor is recorded for this domain"))?;
+        .map_err(|error| {
+            domain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            domain_error(
+                StatusCode::NOT_FOUND,
+                "domain_control_not_found",
+                "no DomainControl anchor is recorded for this domain",
+            )
+        })?;
     let Some(client) = state.anchor_client.as_ref() else {
         return Err(domain_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -209,10 +265,20 @@ pub async fn revoke_domain_control(
     client
         .revoke_anchor(&row.anchor_id)
         .await
-        .map_err(|error| domain_error(StatusCode::BAD_GATEWAY, "domain_control_revoke_failed", &error.to_string()))?;
-    db.revoke_domain_control(&domain)
-        .await
-        .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
+        .map_err(|error| {
+            domain_error(
+                StatusCode::BAD_GATEWAY,
+                "domain_control_revoke_failed",
+                &error.to_string(),
+            )
+        })?;
+    db.revoke_domain_control(&domain).await.map_err(|error| {
+        domain_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database_error",
+            &error.to_string(),
+        )
+    })?;
     let _ = db
         .record_domain_control_event(&domain, "revoked", Some(&row.anchor_id), None)
         .await;
@@ -237,8 +303,20 @@ pub async fn get_domain_control_status(
         .db
         .get_domain_control(&domain)
         .await
-        .map_err(|error| domain_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
-        .ok_or_else(|| domain_error(StatusCode::NOT_FOUND, "domain_control_not_found", "no DomainControl anchor is recorded for this domain"))?;
+        .map_err(|error| {
+            domain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            domain_error(
+                StatusCode::NOT_FOUND,
+                "domain_control_not_found",
+                "no DomainControl anchor is recorded for this domain",
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "domain": row.domain,
         "anchor_id": row.anchor_id,

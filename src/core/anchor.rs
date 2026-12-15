@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::{
-    AnchorCreateOptions, AnchorRecord, AnchorType, AttestedAnchor, ChainSdk, ChainSdkConfig,
-    ChainSdkError, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
-    SdkRole, build_centralized_chain_sdk, verify_attested_anchor,
+    build_centralized_chain_sdk, verify_attested_anchor, AnchorCreateOptions, AnchorRecord,
+    AnchorType, AttestedAnchor, ChainSdk, ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig,
+    KeyVaultConfig, KeyVaultKeys, ParticipantConfig, SdkRole,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -120,7 +120,7 @@ fn resolve_keystore_password(
             return Ok(Some(password.into()));
         }
     }
-    use chain_sdk::keyvault_core::{PasswordSource, resolve_password};
+    use chain_sdk::keyvault_core::{resolve_password, PasswordSource};
     let source = if config.password_file.exists() {
         PasswordSource::File(config.password_file.clone())
     } else if config.allow_auto_generate_password {
@@ -204,7 +204,6 @@ impl AnchorSource for ChainSdkAnchorClient {
         Ok(attested)
     }
 }
-
 
 #[cfg(test)]
 mod tests {

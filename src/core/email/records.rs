@@ -420,5 +420,4 @@ mod tests {
         assert_eq!(payload["did"]["enc"]["level"], "restricted");
         assert!(payload.get("signature").is_none() || payload["signature"].is_null());
     }
-
 }

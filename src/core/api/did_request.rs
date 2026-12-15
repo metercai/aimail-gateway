@@ -7,8 +7,8 @@
 use axum::http::HeaderMap;
 
 use aimail_protocol::httpsig::{
-    HEADER_ADDRESS, HEADER_DID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, HttpSigParts,
-    verify_signature,
+    verify_signature, HttpSigParts, HEADER_ADDRESS, HEADER_DID, HEADER_NONCE, HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
 };
 
 /// Freshness window for DID-signed requests (5 minutes).

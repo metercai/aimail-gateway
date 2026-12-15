@@ -22,7 +22,9 @@ use crate::core::api::auth::{
     auth_layer, check_whitelist_access, is_admin_scope, is_agent_admin_scope, is_agent_scope,
     is_platform_admin_scope, is_system_admin_scope, require_domain_match, require_scope_any,
 };
-use crate::core::api::bindings::{enroll_did_binding, renew_binding, revoke_binding, set_primary_binding};
+use crate::core::api::bindings::{
+    enroll_did_binding, renew_binding, revoke_binding, set_primary_binding,
+};
 use crate::core::api::did::publish_key_encryption;
 use crate::core::api::domain_control::{
     get_domain_control, reissue_domain_control, revoke_domain_control, verify_domain_control,
@@ -419,18 +421,20 @@ pub async fn create_system_domain(
         Ok(record) => {
             if let Some(client) = state.anchor_client.as_ref() {
                 let issuer = client.participant_did().to_string();
-                let payload = aimail_protocol::anchor::domain_control_preimage(&req.domain, &issuer)
-                    .map_err(|error| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            Json(ErrorResponse {
-                                error: "invalid_domain".to_string(),
-                                detail: Some(error.to_string()),
-                            }),
-                        )
-                    })?;
+                let payload =
+                    aimail_protocol::anchor::domain_control_preimage(&req.domain, &issuer)
+                        .map_err(|error| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(ErrorResponse {
+                                    error: "invalid_domain".to_string(),
+                                    detail: Some(error.to_string()),
+                                }),
+                            )
+                        })?;
                 let payload_hash = aimail_protocol::anchor::payload_hash(&payload);
-                let valid_until = (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
+                let valid_until =
+                    (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
                 let anchor_id = client
                     .create_anchor(
                         chain_sdk::AnchorType::DomainControl,
@@ -4663,7 +4667,10 @@ mod tests {
             .uri(path)
             .header(aimail_protocol::httpsig::HEADER_DID, did)
             .header(aimail_protocol::httpsig::HEADER_ADDRESS, address)
-            .header(aimail_protocol::httpsig::HEADER_TIMESTAMP, timestamp.to_string())
+            .header(
+                aimail_protocol::httpsig::HEADER_TIMESTAMP,
+                timestamp.to_string(),
+            )
             .header(aimail_protocol::httpsig::HEADER_NONCE, &nonce)
             .header(
                 aimail_protocol::httpsig::HEADER_SIGNATURE,
@@ -5023,7 +5030,14 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "agent1@x.com", None, None)
             .await
             .unwrap();
-        seed_key(&db, "sys1", "agent1@x.com", &["agent", "system"], "agentkey01").await;
+        seed_key(
+            &db,
+            "sys1",
+            "agent1@x.com",
+            &["agent", "system"],
+            "agentkey01",
+        )
+        .await;
 
         let body = serde_json::json!({"to": ["nobody@nowhere.test"]});
         let (status, resp) = signed_post(

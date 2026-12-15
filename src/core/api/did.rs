@@ -27,11 +27,18 @@ pub async fn get_did_anchor(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorResponse {
                 error: "anchor_source_unavailable".to_string(),
-                detail: Some("M3 requires chain_anchor; the legacy local anchor table is gone".into()),
+                detail: Some(
+                    "M3 requires chain_anchor; the legacy local anchor table is gone".into(),
+                ),
             }),
         ));
     };
-    read_anchor(client.as_ref(), anchor_id, query.get("nonce").map(String::as_str)).await
+    read_anchor(
+        client.as_ref(),
+        anchor_id,
+        query.get("nonce").map(String::as_str),
+    )
+    .await
 }
 
 async fn read_anchor(
@@ -44,17 +51,15 @@ async fn read_anchor(
             .get_anchor_attested(anchor_id, nonce)
             .await
             .map_err(map_anchor_error)?;
-        return serde_json::to_value(&attested)
-            .map(Json)
-            .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "serialization error".to_string(),
-                        detail: Some(error.to_string()),
-                    }),
-                )
-            });
+        return serde_json::to_value(&attested).map(Json).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "serialization error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        });
     }
     let record = source
         .get_anchor(anchor_id)
@@ -89,8 +94,6 @@ fn map_anchor_error(error: chain_sdk::ChainSdkError) -> (StatusCode, Json<ErrorR
     )
 }
 
-
-
 /// `GET /api/v1/did/keys/:address?purpose=key-encryption` — list the address's KeyEncryption
 /// anchors through the gateway's chain-sdk interface. The SDK still verifies the preimage and
 /// `payload_hash`; this endpoint is not a trust authority.
@@ -100,7 +103,10 @@ pub async fn list_key_encryption_anchors(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let address = address.trim().to_ascii_lowercase();
-    let purpose = query.get("purpose").map(String::as_str).unwrap_or("key-encryption");
+    let purpose = query
+        .get("purpose")
+        .map(String::as_str)
+        .unwrap_or("key-encryption");
     if purpose != "key-encryption" {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -133,7 +139,9 @@ pub async fn list_key_encryption_anchors(
         })
         .filter_map(|anchor| serde_json::to_value(anchor).ok())
         .collect();
-    Ok(Json(serde_json::json!({ "address": address, "keys": matching })))
+    Ok(Json(
+        serde_json::json!({ "address": address, "keys": matching }),
+    ))
 }
 
 /// `POST /api/v1/did/key-encryption/revoke` — revoke one address-scoped KeyEncryption anchor.
@@ -162,7 +170,10 @@ pub async fn revoke_key_encryption(
             "M3 requires a chain_anchor source",
         ));
     };
-    let anchor = client.get_anchor(&anchor_id).await.map_err(map_anchor_error)?;
+    let anchor = client
+        .get_anchor(&anchor_id)
+        .await
+        .map_err(map_anchor_error)?;
     if anchor.anchor_type != chain_sdk::AnchorType::KeyEncryption {
         return Err(publish_error(
             StatusCode::BAD_REQUEST,
@@ -183,16 +194,13 @@ pub async fn revoke_key_encryption(
             "the authenticated address does not own this anchor",
         ));
     }
-    client
-        .revoke_anchor(&anchor_id)
-        .await
-        .map_err(|error| {
-            publish_error(
-                StatusCode::BAD_GATEWAY,
-                "key_encryption_revoke_failed",
-                &error.to_string(),
-            )
-        })?;
+    client.revoke_anchor(&anchor_id).await.map_err(|error| {
+        publish_error(
+            StatusCode::BAD_GATEWAY,
+            "key_encryption_revoke_failed",
+            &error.to_string(),
+        )
+    })?;
     Ok(Json(serde_json::json!({
         "anchor_id": anchor_id,
         "revoked": true,
@@ -238,7 +246,8 @@ pub async fn publish_key_encryption(
         .unwrap_or("")
         .trim()
         .to_string();
-    if did.is_empty() || address.is_empty() || enc_pub_b64.is_empty() || proof.is_empty() || ts == 0 {
+    if did.is_empty() || address.is_empty() || enc_pub_b64.is_empty() || proof.is_empty() || ts == 0
+    {
         return Err(publish_error(
             StatusCode::BAD_REQUEST,
             "key_encryption_publish_required",
@@ -252,8 +261,13 @@ pub async fn publish_key_encryption(
             "the authenticated address does not match the request address",
         ));
     }
-    let enc = aimail_protocol::mail::base64url_decode(&enc_pub_b64)
-        .ok_or_else(|| publish_error(StatusCode::BAD_REQUEST, "invalid_enc_pub", "enc_pub_b64 is not base64url"))?;
+    let enc = aimail_protocol::mail::base64url_decode(&enc_pub_b64).ok_or_else(|| {
+        publish_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_enc_pub",
+            "enc_pub_b64 is not base64url",
+        )
+    })?;
     if enc.len() != 32 {
         return Err(publish_error(
             StatusCode::BAD_REQUEST,
@@ -269,18 +283,22 @@ pub async fn publish_key_encryption(
             "the publish proof timestamp is outside the window",
         ));
     }
-    let signature = aimail_protocol::mail::base64url_decode(&proof)
-        .ok_or_else(|| publish_error(StatusCode::BAD_REQUEST, "invalid_proof", "proof is not base64url"))?;
-    let preimage = aimail_protocol::anchor::key_encryption_publish_preimage(
-        &address, &enc_pub_b64, ts, &did,
-    )
-    .map_err(|error| {
+    let signature = aimail_protocol::mail::base64url_decode(&proof).ok_or_else(|| {
         publish_error(
             StatusCode::BAD_REQUEST,
-            "invalid_publish_preimage",
-            &error.to_string(),
+            "invalid_proof",
+            "proof is not base64url",
         )
     })?;
+    let preimage =
+        aimail_protocol::anchor::key_encryption_publish_preimage(&address, &enc_pub_b64, ts, &did)
+            .map_err(|error| {
+                publish_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_publish_preimage",
+                    &error.to_string(),
+                )
+            })?;
     if !chain_sdk::verify_did_key_signature(&did, &preimage, &signature) {
         return Err(publish_error(
             StatusCode::UNAUTHORIZED,
@@ -318,21 +336,16 @@ pub async fn publish_key_encryption(
     };
     let issuer = client.participant_did().to_string();
     let payload_hash = aimail_protocol::anchor::payload_hash(
-        &aimail_protocol::anchor::key_encryption_preimage(
-            &did,
-            &address,
-            &issuer,
-            &enc_pub_b64,
-        )
-        .map_err(|error| {
-            publish_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_publish_preimage",
-                &error.to_string(),
-            )
-        })?,
+        &aimail_protocol::anchor::key_encryption_preimage(&did, &address, &issuer, &enc_pub_b64)
+            .map_err(|error| {
+                publish_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_publish_preimage",
+                    &error.to_string(),
+                )
+            })?,
     );
-    let valid_until = (now + 365 * 24 * 60 * 60).max(0);
+    let valid_until = now + 365 * 24 * 60 * 60;
     let anchor_id = client
         .create_anchor(
             chain_sdk::AnchorType::KeyEncryption,
@@ -354,7 +367,10 @@ pub async fn publish_key_encryption(
     let revoked_anchor_id = if old_anchor_id.is_empty() {
         None
     } else {
-        let old = client.get_anchor(&old_anchor_id).await.map_err(map_anchor_error)?;
+        let old = client
+            .get_anchor(&old_anchor_id)
+            .await
+            .map_err(map_anchor_error)?;
         if old.anchor_type != chain_sdk::AnchorType::KeyEncryption {
             return Err(publish_error(
                 StatusCode::BAD_REQUEST,
@@ -373,13 +389,16 @@ pub async fn publish_key_encryption(
                 "old_anchor_id does not belong to this address",
             ));
         }
-        client.revoke_anchor(&old_anchor_id).await.map_err(|error| {
-            publish_error(
-                StatusCode::BAD_GATEWAY,
-                "key_encryption_revoke_failed",
-                &error.to_string(),
-            )
-        })?;
+        client
+            .revoke_anchor(&old_anchor_id)
+            .await
+            .map_err(|error| {
+                publish_error(
+                    StatusCode::BAD_GATEWAY,
+                    "key_encryption_revoke_failed",
+                    &error.to_string(),
+                )
+            })?;
         Some(old_anchor_id)
     };
     Ok(Json(serde_json::json!({
@@ -476,7 +495,9 @@ mod tests {
         let record = read_anchor(&FakeSource, "a1", None).await.unwrap();
         assert_eq!(record["anchor_type"], "KeyEncryption");
         assert_eq!(record["valid_until"], Value::Null);
-        let attested = read_anchor(&FakeSource, "a1", Some("bm9uY2U")).await.unwrap();
+        let attested = read_anchor(&FakeSource, "a1", Some("bm9uY2U"))
+            .await
+            .unwrap();
         assert_eq!(attested["proof"]["nonce"], "bm9uY2U");
         assert_eq!(attested["anchor_json"], "{\"anchor_id\":\"a1\"}");
     }

@@ -898,7 +898,10 @@ pub async fn activate_address_code_compat_handler(
         .unwrap_or("")
         .trim()
         .to_string();
-    let api_proof_ts = body.get("api_proof_ts").and_then(|v| v.as_i64()).unwrap_or(0);
+    let api_proof_ts = body
+        .get("api_proof_ts")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let enc_pub_b64 = body
         .get("enc_pub_b64")
         .and_then(|v| v.as_str())
@@ -993,8 +996,9 @@ pub async fn activate_address_code_compat_handler(
                 None,
             ));
         }
-        let enc = aimail_protocol::mail::base64url_decode(&enc_pub_b64)
-            .ok_or_else(|| activation_error(StatusCode::BAD_REQUEST, "invalid enc_pub_b64", None))?;
+        let enc = aimail_protocol::mail::base64url_decode(&enc_pub_b64).ok_or_else(|| {
+            activation_error(StatusCode::BAD_REQUEST, "invalid enc_pub_b64", None)
+        })?;
         if enc.len() != 32 {
             return Err(activation_error(
                 StatusCode::BAD_REQUEST,
@@ -1016,15 +1020,27 @@ pub async fn activate_address_code_compat_handler(
                 None,
             ));
         }
-        let signature = aimail_protocol::mail::base64url_decode(&enc_pub_proof)
-            .ok_or_else(|| activation_error(StatusCode::BAD_REQUEST, "enc_pub_proof is not base64url", None))?;
+        let signature =
+            aimail_protocol::mail::base64url_decode(&enc_pub_proof).ok_or_else(|| {
+                activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "enc_pub_proof is not base64url",
+                    None,
+                )
+            })?;
         let preimage = aimail_protocol::anchor::key_encryption_publish_preimage(
             &email,
             &enc_pub_b64,
             enc_pub_ts,
             &did,
         )
-        .map_err(|error| activation_error(StatusCode::BAD_REQUEST, "invalid enc_pub proof", Some(error.to_string())))?;
+        .map_err(|error| {
+            activation_error(
+                StatusCode::BAD_REQUEST,
+                "invalid enc_pub proof",
+                Some(error.to_string()),
+            )
+        })?;
         if !chain_sdk::verify_did_key_signature(&did, &preimage, &signature) {
             return Err(activation_error(
                 StatusCode::BAD_REQUEST,
@@ -1308,15 +1324,19 @@ pub async fn activate_address_code_compat_handler(
                     Some("KeyEncryption publication requires chain_anchor".into()),
                 ));
             };
-            let preimage =
-                aimail_protocol::anchor::key_encryption_preimage(&did, &email, &issuer, &enc_pub_b64)
-                    .map_err(|error| {
-                        activation_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid key encryption preimage",
-                            Some(error.to_string()),
-                        )
-                    })?;
+            let preimage = aimail_protocol::anchor::key_encryption_preimage(
+                &did,
+                &email,
+                &issuer,
+                &enc_pub_b64,
+            )
+            .map_err(|error| {
+                activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid key encryption preimage",
+                    Some(error.to_string()),
+                )
+            })?;
             let payload_hash = aimail_protocol::anchor::payload_hash(&preimage);
             let valid_until = (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
             let anchor = client
@@ -1326,7 +1346,9 @@ pub async fn activate_address_code_compat_handler(
                     valid_until,
                     chain_sdk::AnchorCreateOptions {
                         subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
-                        public_payload: Some(serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did})),
+                        public_payload: Some(
+                            serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did}),
+                        ),
                     },
                 )
                 .await
@@ -1935,20 +1957,19 @@ mod tests {
         let (db, factory) = temp_env_factory();
         insert_code(&db, "addr-test-0001", "alice@test.com").await;
 
-        let (raw_key, key_id) = activate_address_code(&db, "addr-test-0001", "alice@test.com", &factory)
-            .await
-            .expect("activation must succeed");
+        let (raw_key, key_id) =
+            activate_address_code(&db, "addr-test-0001", "alice@test.com", &factory)
+                .await
+                .expect("activation must succeed");
 
         assert!(raw_key.is_empty());
         assert_eq!(key_id, 0);
-        assert!(
-            factory
-                .db
-                .get_api_key_by_email("alice@test.com")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(factory
+            .db
+            .get_api_key_by_email("alice@test.com")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     // P1-1: a code bound to one address cannot be activated for another.
@@ -1967,14 +1988,12 @@ mod tests {
             .await
             .expect("case-insensitive bound match must succeed");
         assert!(raw_key.is_empty());
-        assert!(
-            factory
-                .db
-                .get_api_key_by_email("Alice@Test.COM")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(factory
+            .db
+            .get_api_key_by_email("Alice@Test.COM")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     // P1-1: batch codes (empty binding) remain usable with any address.
@@ -1987,14 +2006,12 @@ mod tests {
             .await
             .expect("unbound batch code must accept any address");
         assert!(raw_key.is_empty());
-        assert!(
-            factory
-                .db
-                .get_api_key_by_email("carol@test.com")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(factory
+            .db
+            .get_api_key_by_email("carol@test.com")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     // P1-1: concurrent redemptions of one code must yield exactly one key —
@@ -2026,12 +2043,11 @@ mod tests {
             "loser must be rejected, got: {msg}"
         );
         // M3 does not mint agent keys; the concurrency invariant is the single activation.
-        assert!(
-            db.get_api_key_by_email("race@test.com")
-                .await
-                .expect("key lookup")
-                .is_none()
-        );
+        assert!(db
+            .get_api_key_by_email("race@test.com")
+            .await
+            .expect("key lookup")
+            .is_none());
     }
 
     // ── D7: a panic while holding the lock must not brick the limiter ─────

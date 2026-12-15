@@ -169,7 +169,7 @@ impl Server {
             extensions: extensions.clone(),
             dns_resolver: Some(dns_resolver.clone()),
             domain_control_resolver: Some(std::sync::Arc::new(
-                aimail_base::core::domain_control::HickoryTxt(dns_resolver.clone())
+                aimail_base::core::domain_control::HickoryTxt(dns_resolver.clone()),
             )),
             send_deduper: aimail_base::core::api::dedup::SendDeduper::new(
                 std::time::Duration::from_secs(config.retry.send_dedupe_window_secs),

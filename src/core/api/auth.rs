@@ -329,7 +329,10 @@ pub async fn auth_layer(
     if is_agent_scope(&record) && !is_admin_scope(&record) {
         let err_body = serde_json::to_string(&ErrorResponse {
             error: "auth_scheme_retired".to_string(),
-            detail: Some("agent API keys cannot authenticate with HMAC; use a DID-signed request".to_string()),
+            detail: Some(
+                "agent API keys cannot authenticate with HMAC; use a DID-signed request"
+                    .to_string(),
+            ),
         })
         .unwrap_or_default();
         return Response::builder()
@@ -427,11 +430,7 @@ async fn did_auth_layer(
     if binding.0 != "api-access" {
         return unauthorized("did_unbound: wrong binding purpose");
     }
-    let system_id = match env_factory
-        .db
-        .get_domain_addr_meta(&verified.address)
-        .await
-    {
+    let system_id = match env_factory.db.get_domain_addr_meta(&verified.address).await {
         Ok(Some(meta)) => meta.system_id,
         _ => match env_factory
             .db
@@ -1308,21 +1307,20 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_install_did_auth_accepts_signed_requests_and_rejects_hmac() {
+        use crate::core::storage::{ApiKeyParams, Database};
         use axum::body::Body;
         use axum::http::Request;
         use axum::response::Response;
         use axum::routing::get;
         use tower::ServiceExt as _;
-        use crate::core::storage::{ApiKeyParams, Database};
 
         async fn ok_handler(_req: Request<Body>) -> Response {
             Response::new(Body::from("ok"))
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let db = std::sync::Arc::new(
-            Database::open(dir.path().join("aimail.db"), 4, None).unwrap(),
-        );
+        let db =
+            std::sync::Arc::new(Database::open(dir.path().join("aimail.db"), 4, None).unwrap());
         let seed = [7u8; 32];
         let public = chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(&seed);
         let did = chain_sdk::did_sdk::crypto::encode_did_key(&public);
@@ -1413,5 +1411,4 @@ mod tests {
         let response = app.oneshot(replay).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
     }
-
 }

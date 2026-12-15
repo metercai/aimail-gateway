@@ -43,7 +43,6 @@ pub type AnchorCacheMap = Arc<RwLock<HashMap<String, (u64, AnchorWitnesses)>>>;
 /// that has rotated through thousands of agents.
 pub const ANCHOR_CACHE_MAX: usize = 4096;
 
-
 /// Thread-safe, cloneable database handle backed by an `r2d2_sqlite` connection pool.
 #[derive(Clone)]
 pub struct Database {
@@ -733,9 +732,18 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
     // M3.3b 1:N DID bindings: primary selection and soft revocation.
     {
         for (name, sql) in [
-            ("is_primary", "ALTER TABLE did_bindings ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 1"),
-            ("active", "ALTER TABLE did_bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1"),
-            ("revoked_at", "ALTER TABLE did_bindings ADD COLUMN revoked_at TEXT"),
+            (
+                "is_primary",
+                "ALTER TABLE did_bindings ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "active",
+                "ALTER TABLE did_bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "revoked_at",
+                "ALTER TABLE did_bindings ADD COLUMN revoked_at TEXT",
+            ),
         ] {
             let present: i64 = conn
                 .query_row(
@@ -746,7 +754,10 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
                 .unwrap_or(0);
             if present == 0 {
                 conn.execute(sql, [])?;
-                tracing::info!(operation = "schema_migration", "Added did_bindings.{name} column");
+                tracing::info!(
+                    operation = "schema_migration",
+                    "Added did_bindings.{name} column"
+                );
             }
         }
     }
@@ -2157,7 +2168,12 @@ impl Database {
         .await
     }
 
-    pub async fn revoke_did_binding(&self, did: &str, address: &str, purpose: &str) -> AppResult<bool> {
+    pub async fn revoke_did_binding(
+        &self,
+        did: &str,
+        address: &str,
+        purpose: &str,
+    ) -> AppResult<bool> {
         let did = did.to_string();
         let address = address.to_lowercase();
         let purpose = purpose.to_string();
@@ -2361,7 +2377,10 @@ impl Database {
         let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let expires_at = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
         self.call(move |conn| {
-            conn.execute("DELETE FROM did_nonces WHERE expires_at <= ?1", params![now_ms])?;
+            conn.execute(
+                "DELETE FROM did_nonces WHERE expires_at <= ?1",
+                params![now_ms],
+            )?;
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO did_nonces (did, nonce, expires_at) VALUES (?1, ?2, ?3)",
                 params![did, nonce, expires_at],
@@ -5440,9 +5459,14 @@ mod anchor_tests {
     #[tokio::test]
     async fn did_binding_purpose_is_readable() {
         let db = temp_db();
-        db.insert_did_binding("did:key:zA", "Alice@Example.com", "mail-signing", "anchor-1")
-            .await
-            .unwrap();
+        db.insert_did_binding(
+            "did:key:zA",
+            "Alice@Example.com",
+            "mail-signing",
+            "anchor-1",
+        )
+        .await
+        .unwrap();
         let binding = db
             .get_did_binding_purpose("did:key:zA", "alice@example.com")
             .await
@@ -5453,7 +5477,6 @@ mod anchor_tests {
         );
     }
 
-
     #[tokio::test]
     async fn did_bindings_have_one_primary_and_soft_revocation() {
         let db = temp_db();
@@ -5463,10 +5486,17 @@ mod anchor_tests {
         db.insert_did_binding("did:key:zB", "alice@example.com", "api-access", "a2")
             .await
             .unwrap();
-        let bindings = db.list_did_bindings("alice@example.com", "api-access").await.unwrap();
+        let bindings = db
+            .list_did_bindings("alice@example.com", "api-access")
+            .await
+            .unwrap();
         assert_eq!(bindings.len(), 2);
-        assert!(bindings.iter().any(|b| b.did == "did:key:zA" && b.is_primary));
-        assert!(bindings.iter().any(|b| b.did == "did:key:zB" && !b.is_primary));
+        assert!(bindings
+            .iter()
+            .any(|b| b.did == "did:key:zA" && b.is_primary));
+        assert!(bindings
+            .iter()
+            .any(|b| b.did == "did:key:zB" && !b.is_primary));
         assert!(db
             .set_primary_did_binding("alice@example.com", "api-access", "did:key:zB")
             .await
@@ -5485,12 +5515,14 @@ mod anchor_tests {
             .await
             .unwrap()
             .is_none());
-        let bindings = db.list_did_bindings("alice@example.com", "api-access").await.unwrap();
+        let bindings = db
+            .list_did_bindings("alice@example.com", "api-access")
+            .await
+            .unwrap();
         assert!(bindings
             .iter()
             .any(|b| b.did == "did:key:zB" && !b.active && !b.is_primary));
     }
-
 
     #[tokio::test]
     async fn domain_control_anchor_state_is_stored_and_updated() {
@@ -5520,17 +5552,14 @@ mod anchor_tests {
         let row = db.get_domain_control("example.com").await.unwrap().unwrap();
         assert_eq!(row.state, "failed");
         assert_eq!(row.last_error.as_deref(), Some("txt missing"));
-        db.record_domain_control_event(
-            "example.com",
-            "reissued",
-            Some("anchor-2"),
-            Some("manual"),
-        )
-        .await
-        .unwrap();
-        let events = db.list_domain_control_events("example.com", 10).await.unwrap();
+        db.record_domain_control_event("example.com", "reissued", Some("anchor-2"), Some("manual"))
+            .await
+            .unwrap();
+        let events = db
+            .list_domain_control_events("example.com", 10)
+            .await
+            .unwrap();
         assert_eq!(events[0].event, "reissued");
         assert_eq!(events[0].anchor_id.as_deref(), Some("anchor-2"));
     }
-
 }

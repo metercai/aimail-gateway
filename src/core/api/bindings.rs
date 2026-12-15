@@ -35,9 +35,11 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
-fn scope_check(principal: &ApiKeyRecord, address: &str) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if principal.email_address.is_empty()
-        || principal.email_address.to_ascii_lowercase() != address.to_ascii_lowercase()
+fn scope_check(
+    principal: &ApiKeyRecord,
+    address: &str,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if principal.email_address.is_empty() || !principal.email_address.eq_ignore_ascii_case(address)
     {
         return Err(binding_error(
             StatusCode::FORBIDDEN,
@@ -93,10 +95,30 @@ pub async fn enroll_did_binding(
     Extension(principal): Extension<ApiKeyRecord>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    let did = body.get("did").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let address = body.get("address").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    let purpose = body.get("purpose").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let proof = body.get("proof").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let did = body
+        .get("did")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let address = body
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let purpose = body
+        .get("purpose")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let proof = body
+        .get("proof")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let ts = body.get("ts").and_then(Value::as_i64).unwrap_or(0);
     if did.is_empty() || address.is_empty() || proof.is_empty() || ts == 0 {
         return Err(binding_error(
@@ -131,7 +153,11 @@ pub async fn enroll_did_binding(
             )
         })?;
     let signature = aimail_protocol::mail::base64url_decode(&proof).ok_or_else(|| {
-        binding_error(StatusCode::BAD_REQUEST, "invalid_proof", "proof is not base64url")
+        binding_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_proof",
+            "proof is not base64url",
+        )
     })?;
     if !chain_sdk::verify_did_key_signature(&did, &preimage, &signature) {
         return Err(binding_error(
@@ -144,7 +170,13 @@ pub async fn enroll_did_binding(
     if db
         .get_did_binding(&did, &address)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
         .is_some()
     {
         return Err(binding_error(
@@ -162,9 +194,15 @@ pub async fn enroll_did_binding(
     };
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
-        .map_err(|error| binding_error(StatusCode::BAD_REQUEST, "invalid_binding_preimage", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_binding_preimage",
+                &error.to_string(),
+            )
+        })?;
     let payload_hash = aimail_protocol::anchor::payload_hash(&payload);
-    let valid_until = (now_unix() + 365 * 24 * 60 * 60) as u64;
+    let valid_until = now_unix() + 365 * 24 * 60 * 60;
     let anchor_id = client
         .create_anchor(
             chain_sdk::AnchorType::EmailBinding,
@@ -176,15 +214,37 @@ pub async fn enroll_did_binding(
             },
         )
         .await
-        .map_err(|error| binding_error(StatusCode::BAD_GATEWAY, "binding_anchor_failed", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::BAD_GATEWAY,
+                "binding_anchor_failed",
+                &error.to_string(),
+            )
+        })?;
     db.insert_did_binding(&did, &address, &purpose, &anchor_id)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?;
     let bindings = db
         .list_did_bindings(&address, &purpose)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
-    let primary = bindings.iter().find(|binding| binding.did == did).map(|binding| binding.is_primary).unwrap_or(false);
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?;
+    let primary = bindings
+        .iter()
+        .find(|binding| binding.did == did)
+        .map(|binding| binding.is_primary)
+        .unwrap_or(false);
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,
@@ -200,9 +260,24 @@ pub async fn set_primary_binding(
     Extension(principal): Extension<ApiKeyRecord>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    let did = body.get("did").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let address = body.get("address").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    let purpose = body.get("purpose").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let did = body
+        .get("did")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let address = body
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let purpose = body
+        .get("purpose")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if did.is_empty() || address.is_empty() || purpose.is_empty() {
         return Err(binding_error(
             StatusCode::BAD_REQUEST,
@@ -219,11 +294,23 @@ pub async fn set_primary_binding(
         .db
         .set_primary_did_binding(&address, &purpose, &did)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?;
     if !changed {
-        return Err(binding_error(StatusCode::NOT_FOUND, "binding_not_found", "no active binding for this DID"));
+        return Err(binding_error(
+            StatusCode::NOT_FOUND,
+            "binding_not_found",
+            "no active binding for this DID",
+        ));
     }
-    Ok(Json(serde_json::json!({"did": did, "address": address, "purpose": purpose, "is_primary": true})))
+    Ok(Json(
+        serde_json::json!({"did": did, "address": address, "purpose": purpose, "is_primary": true}),
+    ))
 }
 
 /// `POST /api/v1/did/bindings/renew` — replace the EmailBinding anchor for one active binding.
@@ -232,9 +319,24 @@ pub async fn renew_binding(
     Extension(principal): Extension<ApiKeyRecord>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    let did = body.get("did").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let address = body.get("address").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    let purpose = body.get("purpose").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let did = body
+        .get("did")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let address = body
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let purpose = body
+        .get("purpose")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if did.is_empty() || address.is_empty() || purpose.is_empty() {
         return Err(binding_error(
             StatusCode::BAD_REQUEST,
@@ -249,7 +351,13 @@ pub async fn renew_binding(
     let Some(existing) = db
         .list_did_bindings(&address, &purpose)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
         .into_iter()
         .find(|binding| binding.did == did && binding.active)
     else {
@@ -268,8 +376,14 @@ pub async fn renew_binding(
     };
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
-        .map_err(|error| binding_error(StatusCode::BAD_REQUEST, "invalid_binding_preimage", &error.to_string()))?;
-    let valid_until = (now_unix() + 365 * 24 * 60 * 60) as u64;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_binding_preimage",
+                &error.to_string(),
+            )
+        })?;
+    let valid_until = now_unix() + 365 * 24 * 60 * 60;
     let anchor_id = client
         .create_anchor(
             chain_sdk::AnchorType::EmailBinding,
@@ -281,13 +395,29 @@ pub async fn renew_binding(
             },
         )
         .await
-        .map_err(|error| binding_error(StatusCode::BAD_GATEWAY, "binding_anchor_failed", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::BAD_GATEWAY,
+                "binding_anchor_failed",
+                &error.to_string(),
+            )
+        })?;
     let updated = db
         .update_did_binding_anchor(&did, &address, &purpose, &anchor_id)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?;
     if !updated {
-        return Err(binding_error(StatusCode::NOT_FOUND, "binding_not_found", "no active binding for this DID"));
+        return Err(binding_error(
+            StatusCode::NOT_FOUND,
+            "binding_not_found",
+            "no active binding for this DID",
+        ));
     }
     Ok(Json(serde_json::json!({
         "did": did,
@@ -305,9 +435,24 @@ pub async fn revoke_binding(
     Extension(principal): Extension<ApiKeyRecord>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    let did = body.get("did").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let address = body.get("address").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    let purpose = body.get("purpose").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let did = body
+        .get("did")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let address = body
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let purpose = body
+        .get("purpose")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if did.is_empty() || address.is_empty() || purpose.is_empty() {
         return Err(binding_error(
             StatusCode::BAD_REQUEST,
@@ -322,14 +467,26 @@ pub async fn revoke_binding(
         if let Some(binding) = db
             .list_did_bindings(&address, &purpose)
             .await
-            .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database_error",
+                    &error.to_string(),
+                )
+            })?
             .into_iter()
             .find(|binding| binding.did == did && binding.active)
         {
             client
                 .revoke_anchor(&binding.anchor_id)
                 .await
-                .map_err(|error| binding_error(StatusCode::BAD_GATEWAY, "binding_anchor_revoke_failed", &error.to_string()))?;
+                .map_err(|error| {
+                    binding_error(
+                        StatusCode::BAD_GATEWAY,
+                        "binding_anchor_revoke_failed",
+                        &error.to_string(),
+                    )
+                })?;
         }
     }
     let changed = state
@@ -339,9 +496,21 @@ pub async fn revoke_binding(
         .db
         .revoke_did_binding(&did, &address, &purpose)
         .await
-        .map_err(|error| binding_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &error.to_string()))?;
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?;
     if !changed {
-        return Err(binding_error(StatusCode::NOT_FOUND, "binding_not_found", "no active binding for this DID"));
+        return Err(binding_error(
+            StatusCode::NOT_FOUND,
+            "binding_not_found",
+            "no active binding for this DID",
+        ));
     }
-    Ok(Json(serde_json::json!({"did": did, "address": address, "purpose": purpose, "revoked": true})))
+    Ok(Json(
+        serde_json::json!({"did": did, "address": address, "purpose": purpose, "revoked": true}),
+    ))
 }

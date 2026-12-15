@@ -99,5 +99,4 @@ mod tests {
         assert!(hash.starts_with("blake2b:"));
         assert_eq!(hash.len(), "blake2b:".len() + 64);
     }
-
 }

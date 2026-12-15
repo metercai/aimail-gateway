@@ -686,11 +686,8 @@ impl ConnectionHandler {
         // are accepted with flags; only an anchor failure, trusted integrity failure with the
         // explicit switch, or a strict recipient-binding mismatch rejects.
         let binding = self.config.did.recipient_binding;
-        let binding_mismatch = crate::core::did_auth::recipient_binding_mismatch(
-            &recipients,
-            &to_emails,
-            &cc_emails,
-        );
+        let binding_mismatch =
+            crate::core::did_auth::recipient_binding_mismatch(&recipients, &to_emails, &cc_emails);
         let mut results = None;
         if let Some(source) = self.email_factory.env_factory.anchor_source().cloned() {
             let did_header = parsed
@@ -739,14 +736,13 @@ impl ConnectionHandler {
             }
         }
         if let Some(results) = results {
-            let reject = crate::core::did_auth::reject_on_anchor_failure(
-                &results,
-                self.config.did.mode,
-            ) || crate::core::did_auth::reject_on_integrity_failure(
-                &results,
-                self.config.did.mode,
-                self.config.did.reject_on_integrity_fail,
-            );
+            let reject =
+                crate::core::did_auth::reject_on_anchor_failure(&results, self.config.did.mode)
+                    || crate::core::did_auth::reject_on_integrity_failure(
+                        &results,
+                        self.config.did.mode,
+                        self.config.did.reject_on_integrity_fail,
+                    );
             if reject {
                 tracing::warn!(
                     operation="did_anchor_550",
@@ -1562,14 +1558,14 @@ mod bounce_dsn_format_tests {
 mod trusted_tests {
     use super::*;
     use crate::base::strategy::BaseSystemStore;
-    use crate::core::config::{DidMode, DidConfig};
+    use crate::core::anchor::AnchorSource;
+    use crate::core::config::{DidConfig, DidMode};
     use crate::core::email::factory::MailFactories;
     use aimail_protocol::anchor::{email_binding_preimage, payload_hash};
     use aimail_protocol::mail::{
-        ContentProjection, DidSignature, SigningObject, content_v1_hash, render_header,
-        signing_preimage,
+        content_v1_hash, render_header, signing_preimage, ContentProjection, DidSignature,
+        SigningObject,
     };
-    use crate::core::anchor::AnchorSource;
     use async_trait::async_trait;
     use chain_sdk::{AnchorRecord, AnchorType, AttestedAnchor, ChainSdkError};
     use std::sync::Arc;
@@ -1614,9 +1610,7 @@ mod trusted_tests {
         let to = "bob@test.local";
         let issuer = "did:web:gw.example";
         let binding = email_binding_preimage(&did, from, issuer).unwrap();
-        let headers = format!(
-            "From: {from}\r\nTo: {to}\r\nSubject: hi\r\n"
-        );
+        let headers = format!("From: {from}\r\nTo: {to}\r\nSubject: hi\r\n");
         let rh = aimail_protocol::recipient_hash([to], std::iter::empty());
         let bh = content_v1_hash(&ContentProjection {
             subject: "hi",
@@ -1673,7 +1667,8 @@ mod trusted_tests {
         raw: Vec<u8>,
     ) -> ConnectionHandler {
         use crate::core::api::monitor::Metrics;
-        let db = Arc::new(crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap());
+        let db =
+            Arc::new(crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap());
         let factories = MailFactories::new(db, dir, Arc::new(BaseSystemStore))
             .with_anchor_client(Arc::new(Source(record)));
         let mut config = Config::default();
@@ -1712,16 +1707,18 @@ mod trusted_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (raw, record) = signed_message("body", "body");
         let mut pass_handler = handler(&dir, record.clone(), false, raw);
-        let pass = tokio::task::spawn_blocking(move || pass_handler.process_data_end_post(None, None))
-            .await
-            .unwrap();
+        let pass =
+            tokio::task::spawn_blocking(move || pass_handler.process_data_end_post(None, None))
+                .await
+                .unwrap();
         assert_eq!(pass.code, 250);
 
         let (raw, record) = signed_message("body", "tampered");
         let mut fail_handler = handler(&dir, record, true, raw);
-        let fail = tokio::task::spawn_blocking(move || fail_handler.process_data_end_post(None, None))
-            .await
-            .unwrap();
+        let fail =
+            tokio::task::spawn_blocking(move || fail_handler.process_data_end_post(None, None))
+                .await
+                .unwrap();
         assert_eq!(fail.code, 550);
         let _ = std::fs::remove_dir_all(dir);
     }

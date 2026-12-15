@@ -7,14 +7,14 @@
 
 use aimail_protocol::anchor::{email_binding_preimage, payload_hash};
 use aimail_protocol::mail::{
-    AttachmentDigest, ContentProjection, SigningObject, anchor_id_from_vc, canonical_from,
-    content_v1_hash, parse_header, signing_preimage,
+    anchor_id_from_vc, canonical_from, content_v1_hash, parse_header, signing_preimage,
+    AttachmentDigest, ContentProjection, SigningObject,
 };
 use aimail_protocol::recipient_hash;
-use aimail_protocol::sealed::{SealedEnvelope, sealed_outer_content_v1};
-use sha2::{Digest as _, Sha256};
+use aimail_protocol::sealed::{sealed_outer_content_v1, SealedEnvelope};
 use chain_sdk::ChainSdkError;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::core::anchor::AnchorSource;
 use crate::core::config::DidMode;
@@ -73,17 +73,35 @@ pub async fn evaluate_payload_with_evidence(
     let from = payload.get("from").and_then(Value::as_str)?;
     let from = match canonical_from(from) {
         Ok(value) => value,
-        Err(_) => return Some(compose(mode, AddressOutcome::Failed("not_verifiable"), IntegrityOutcome::Delegated, None)),
+        Err(_) => {
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("not_verifiable"),
+                IntegrityOutcome::Delegated,
+                None,
+            ))
+        }
     };
     let signature = match parse_header(raw) {
         Ok(value) => value,
-        Err(_) => return Some(compose(mode, AddressOutcome::Failed("not_verifiable"), IntegrityOutcome::Delegated, None)),
+        Err(_) => {
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("not_verifiable"),
+                IntegrityOutcome::Delegated,
+                None,
+            ))
+        }
     };
     let integrity = match mode {
         DidMode::Trusted => compute_integrity(&signature, evidence),
         _ => IntegrityOutcome::Delegated,
     };
-    let integrity = if signature.extra.get("enc").is_some() && signature.extra.get("enc").map(String::as_str) != Some("sealed-v1") {
+    let integrity = if signature
+        .extra
+        .get("enc")
+        .is_some_and(|enc| enc != "sealed-v1")
+    {
         IntegrityOutcome::Fail("not_verifiable")
     } else {
         integrity
@@ -98,11 +116,25 @@ pub async fn evaluate_payload_with_evidence(
     };
     let preimage = match signing_preimage(&object) {
         Ok(value) => value,
-        Err(_) => return Some(compose(mode, AddressOutcome::Failed("not_verifiable"), integrity, None)),
+        Err(_) => {
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("not_verifiable"),
+                integrity,
+                None,
+            ))
+        }
     };
     let signature_bytes = match signature.signature_bytes() {
         Ok(value) => value,
-        Err(_) => return Some(compose(mode, AddressOutcome::Failed("signature_invalid"), integrity, None)),
+        Err(_) => {
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("signature_invalid"),
+                integrity,
+                None,
+            ))
+        }
     };
     if !chain_sdk::verify_did_key_signature(&signature.did, &preimage, &signature_bytes) {
         return Some(compose(
@@ -114,12 +146,22 @@ pub async fn evaluate_payload_with_evidence(
     }
 
     let Some(anchor_id) = anchor_id_from_vc(&signature.vc) else {
-        return Some(compose(mode, AddressOutcome::Failed("not_verifiable"), integrity, None));
+        return Some(compose(
+            mode,
+            AddressOutcome::Failed("not_verifiable"),
+            integrity,
+            None,
+        ));
     };
     let anchor = match source.get_anchor(anchor_id).await {
         Ok(anchor) => anchor,
         Err(ChainSdkError::AnchorNotFound(_)) => {
-            return Some(compose(mode, AddressOutcome::Failed("anchor_not_found"), integrity, None));
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("anchor_not_found"),
+                integrity,
+                None,
+            ));
         }
         Err(ChainSdkError::ChainUnavailable(_)) | Err(ChainSdkError::NetworkError(_)) => {
             return Some(compose(
@@ -129,13 +171,30 @@ pub async fn evaluate_payload_with_evidence(
                 None,
             ));
         }
-        Err(_) => return Some(compose(mode, AddressOutcome::Failed("not_verifiable"), integrity, None)),
+        Err(_) => {
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("not_verifiable"),
+                integrity,
+                None,
+            ))
+        }
     };
     if anchor.revoked {
-        return Some(compose(mode, AddressOutcome::Failed("anchor_revoked"), integrity, None));
+        return Some(compose(
+            mode,
+            AddressOutcome::Failed("anchor_revoked"),
+            integrity,
+            None,
+        ));
     }
     if anchor.valid_until != 0 && now_unix() > anchor.valid_until {
-        return Some(compose(mode, AddressOutcome::Failed("anchor_expired"), integrity, None));
+        return Some(compose(
+            mode,
+            AddressOutcome::Failed("anchor_expired"),
+            integrity,
+            None,
+        ));
     }
     if anchor.anchor_type != chain_sdk::AnchorType::EmailBinding {
         return Some(compose(
@@ -147,10 +206,22 @@ pub async fn evaluate_payload_with_evidence(
     }
     let binding = match email_binding_preimage(&signature.did, &from, &anchor.issuer_did) {
         Ok(value) => value,
-        Err(_) => return Some(compose(mode, AddressOutcome::Failed("not_verifiable"), integrity, None)),
+        Err(_) => {
+            return Some(compose(
+                mode,
+                AddressOutcome::Failed("not_verifiable"),
+                integrity,
+                None,
+            ))
+        }
     };
     if payload_hash(&binding) != anchor.payload_hash {
-        return Some(compose(mode, AddressOutcome::Failed("anchor_hash_mismatch"), integrity, None));
+        return Some(compose(
+            mode,
+            AddressOutcome::Failed("anchor_hash_mismatch"),
+            integrity,
+            None,
+        ));
     }
     Some(compose(mode, AddressOutcome::Verified, integrity, None))
 }
@@ -291,11 +362,7 @@ fn compose(
 
 /// Whether the envelope RCPT set differs from the header To∪Cc set (Bcc is intentionally absent).
 #[must_use]
-pub fn recipient_binding_mismatch(
-    envelope_rcpt: &[String],
-    to: &[String],
-    cc: &[String],
-) -> bool {
+pub fn recipient_binding_mismatch(envelope_rcpt: &[String], to: &[String], cc: &[String]) -> bool {
     let normalize = |items: &[String]| -> std::collections::BTreeSet<String> {
         normalize_addresses(items).into_iter().collect()
     };
@@ -348,12 +415,12 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+    use aimail_protocol::mail::{base64url_encode, render_header, DidSignature};
     use async_trait::async_trait;
     use chain_sdk::keyvault_core::crypto::{
         ed25519::sign_with_seed, ed25519_dalek::SigningKey, encode_did_key,
     };
     use chain_sdk::{AnchorCreateOptions, AnchorType};
-    use aimail_protocol::mail::{DidSignature, base64url_encode, render_header};
 
     struct Source(chain_sdk::AnchorRecord);
 
@@ -373,7 +440,10 @@ mod tests {
             Ok("anchor:test".into())
         }
 
-        async fn get_anchor(&self, _anchor_id: &str) -> Result<chain_sdk::AnchorRecord, ChainSdkError> {
+        async fn get_anchor(
+            &self,
+            _anchor_id: &str,
+        ) -> Result<chain_sdk::AnchorRecord, ChainSdkError> {
             Ok(self.0.clone())
         }
 
@@ -480,8 +550,8 @@ mod tests {
     #[tokio::test]
     async fn trusted_sealed_outer_is_verified_without_decrypting() {
         use aimail_protocol::sealed::{
-            SealAttachmentInput, SealRecipient, seal_message, x25519_public_from_secret,
-            x25519_secret_from_seed,
+            seal_message, x25519_public_from_secret, x25519_secret_from_seed, SealAttachmentInput,
+            SealRecipient,
         };
 
         let seed = [7u8; 32];
@@ -544,18 +614,14 @@ mod tests {
         let evidence = IntegrityEvidence {
             subject: "hi",
             body: &envelope,
-            attachments: &[digest.clone()],
+            attachments: std::slice::from_ref(&digest),
             to: &to,
             cc: &cc,
         };
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Trusted,
-            Some(&evidence),
-        )
-        .await
-        .unwrap();
+        let results =
+            evaluate_payload_with_evidence(&payload, &source, DidMode::Trusted, Some(&evidence))
+                .await
+                .unwrap();
         assert_eq!(
             results,
             "result=verified; integrity=pass; integrity-source=gateway; address=verified"
@@ -564,18 +630,14 @@ mod tests {
         let tampered = IntegrityEvidence {
             subject: "hi",
             body: &tampered_envelope,
-            attachments: &[digest.clone()],
+            attachments: std::slice::from_ref(&digest),
             to: &to,
             cc: &cc,
         };
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Trusted,
-            Some(&tampered),
-        )
-        .await
-        .unwrap();
+        let results =
+            evaluate_payload_with_evidence(&payload, &source, DidMode::Trusted, Some(&tampered))
+                .await
+                .unwrap();
         assert!(results.contains("integrity=fail"), "{results}");
         let downgraded = IntegrityEvidence {
             subject: "hi",
@@ -584,14 +646,10 @@ mod tests {
             to: &to,
             cc: &cc,
         };
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Trusted,
-            Some(&downgraded),
-        )
-        .await
-        .unwrap();
+        let results =
+            evaluate_payload_with_evidence(&payload, &source, DidMode::Trusted, Some(&downgraded))
+                .await
+                .unwrap();
         assert!(results.contains("reason=downgrade"), "{results}");
     }
 
@@ -668,26 +726,18 @@ mod tests {
         )
         .await
         .is_none());
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Verified,
-            Some(&evidence),
-        )
-        .await
-        .unwrap();
+        let results =
+            evaluate_payload_with_evidence(&payload, &source, DidMode::Verified, Some(&evidence))
+                .await
+                .unwrap();
         assert_eq!(
             results,
             "result=verified; integrity=delegated; address=verified"
         );
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Trusted,
-            Some(&evidence),
-        )
-        .await
-        .unwrap();
+        let results =
+            evaluate_payload_with_evidence(&payload, &source, DidMode::Trusted, Some(&evidence))
+                .await
+                .unwrap();
         assert_eq!(
             results,
             "result=verified; integrity=pass; integrity-source=gateway; address=verified"
@@ -699,33 +749,32 @@ mod tests {
             to: &to,
             cc: &cc,
         };
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Trusted,
-            Some(&tampered),
-        )
-        .await
-        .unwrap();
+        let results =
+            evaluate_payload_with_evidence(&payload, &source, DidMode::Trusted, Some(&tampered))
+                .await
+                .unwrap();
         assert_eq!(
             results,
             "result=failed; integrity=fail; integrity-source=gateway; address=verified; reason=body_hash_mismatch"
         );
-        assert!(reject_on_integrity_failure(&results, DidMode::Trusted, true));
-        assert!(!reject_on_integrity_failure(&results, DidMode::Trusted, false));
+        assert!(reject_on_integrity_failure(
+            &results,
+            DidMode::Trusted,
+            true
+        ));
+        assert!(!reject_on_integrity_failure(
+            &results,
+            DidMode::Trusted,
+            false
+        ));
     }
 
     #[tokio::test]
     async fn trusted_without_content_is_delegated_and_says_so() {
         let (payload, source) = signed_payload();
-        let results = evaluate_payload_with_evidence(
-            &payload,
-            &source,
-            DidMode::Trusted,
-            None,
-        )
-        .await
-        .unwrap();
+        let results = evaluate_payload_with_evidence(&payload, &source, DidMode::Trusted, None)
+            .await
+            .unwrap();
         assert_eq!(
             results,
             "result=verified; integrity=delegated; integrity-source=gateway; address=verified"
@@ -783,8 +832,8 @@ mod tests {
     #[test]
     fn trusted_integrity_passes_plain_and_sealed_and_fails_tampering() {
         use aimail_protocol::sealed::{
-            SealAttachmentInput, SealRecipient, build_envelope, sealed_outer_content_v1,
-            x25519_public_from_secret, x25519_secret_from_seed,
+            build_envelope, sealed_outer_content_v1, x25519_public_from_secret,
+            x25519_secret_from_seed, SealAttachmentInput, SealRecipient,
         };
         use sha2::{Digest as _, Sha256};
 
@@ -853,7 +902,8 @@ mod tests {
         )
         .unwrap();
         let envelope = built.envelope.canonical_json().unwrap();
-        let digest = aimail_protocol::mail::AttachmentDigest::from_bytes("q3.pdf", &built.bundles[0]);
+        let digest =
+            aimail_protocol::mail::AttachmentDigest::from_bytes("q3.pdf", &built.bundles[0]);
         let outer = sealed_outer_content_v1(subject, envelope.as_bytes()).unwrap();
         let sealed = aimail_protocol::mail::DidSignature {
             v: 1,
@@ -863,15 +913,12 @@ mod tests {
             vc: "chain:anchor:test".into(),
             bh: format!("sha256:{}", hex::encode(Sha256::digest(&outer))),
             rh,
-            extra: std::collections::BTreeMap::from([(
-                "enc".to_string(),
-                "sealed-v1".to_string(),
-            )]),
+            extra: std::collections::BTreeMap::from([("enc".to_string(), "sealed-v1".to_string())]),
         };
         let sealed_evidence = IntegrityEvidence {
             subject,
             body: &envelope,
-            attachments: &[digest.clone()],
+            attachments: std::slice::from_ref(&digest),
             to: &to,
             cc: &cc,
         };
@@ -917,6 +964,8 @@ mod tests {
     #[tokio::test]
     async fn transparent_mode_produces_no_results() {
         let (payload, source) = signed_payload();
-        assert!(evaluate_payload(&payload, &source, DidMode::Transparent).await.is_none());
+        assert!(evaluate_payload(&payload, &source, DidMode::Transparent)
+            .await
+            .is_none());
     }
 }
