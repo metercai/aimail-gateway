@@ -225,28 +225,11 @@ pub async fn activate_address_code(
         ));
     }
 
-    // M3 fresh install is DID-only: no agent API key is issued. Legacy modes keep the key
-    // material for the management API compatibility surface.
-    let (raw_key, key_id) = if factory.m3_fresh_install() {
-        (String::new(), 0)
-    } else {
-        let (raw_key, key_hash, key_prefix) = generate_key_material();
-        // Address activation codes always produce an agent-scope key.
-        let actual_scopes: Vec<String> = vec!["agent".to_string()];
-        let key_id = factory
-            .upsert_api_key(ApiKeyParams::new(
-                &system_id,
-                email_address,
-                &key_hash,
-                &key_prefix,
-                &actual_scopes,
-                None,
-                "agent",
-            ))
-            .await
-            .map_err(|e| crate::core::errors::AppError::Internal(format!("create key: {e}")))?;
-        (raw_key, key_id)
-    };
+    // M3 is DID-only: address activation never issues an agent API key in any mode. The binding
+    // still carries an empty `raw_key` for schema compatibility; management keys are provisioned
+    // separately and are not agent credentials.
+    let raw_key = String::new();
+    let key_id = 0;
 
     db.ensure_agent_address_domain(&system_id, email_address)
         .await?;
@@ -1946,25 +1929,26 @@ mod tests {
             .unwrap();
     }
 
-    // P1-1: activation codes must never yield non-agent scopes.
+    // M3: address activation is DID-only and must not issue an agent API key.
     #[tokio::test]
-    async fn activate_code_produces_agent_scope_key() {
+    async fn activate_code_does_not_issue_agent_api_key() {
         let (db, factory) = temp_env_factory();
         insert_code(&db, "addr-test-0001", "alice@test.com").await;
 
-        let (raw_key, _) = activate_address_code(&db, "addr-test-0001", "alice@test.com", &factory)
+        let (raw_key, key_id) = activate_address_code(&db, "addr-test-0001", "alice@test.com", &factory)
             .await
             .expect("activation must succeed");
 
-        let rec = factory
-            .db
-            .verify_api_key(&crate::core::api::auth::sha256_hex(&raw_key))
-            .await
-            .unwrap()
-            .expect("key must exist");
-        assert_eq!(rec.scopes, vec!["agent".to_string()]);
-        assert_eq!(rec.category, "agent");
-        assert_eq!(rec.email_address, "alice@test.com");
+        assert!(raw_key.is_empty());
+        assert_eq!(key_id, 0);
+        assert!(
+            factory
+                .db
+                .get_api_key_by_email("alice@test.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     // P1-1: a code bound to one address cannot be activated for another.
@@ -1978,17 +1962,19 @@ mod tests {
             .expect_err("bound code must reject a different address");
         assert!(err.to_string().contains("bound to a different address"));
 
-        // Case-insensitive match on the bound address still works.
+        // Case-insensitive match on the bound address still works, without minting a key.
         let (raw_key, _) = activate_address_code(&db, "addr-test-0002", "Alice@Test.COM", &factory)
             .await
             .expect("case-insensitive bound match must succeed");
-        let rec = factory
-            .db
-            .verify_api_key(&crate::core::api::auth::sha256_hex(&raw_key))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(rec.email_address, "Alice@Test.COM");
+        assert!(raw_key.is_empty());
+        assert!(
+            factory
+                .db
+                .get_api_key_by_email("Alice@Test.COM")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     // P1-1: batch codes (empty binding) remain usable with any address.
@@ -2000,13 +1986,15 @@ mod tests {
         let (raw_key, _) = activate_address_code(&db, "addr-test-0003", "carol@test.com", &factory)
             .await
             .expect("unbound batch code must accept any address");
-        let rec = factory
-            .db
-            .verify_api_key(&crate::core::api::auth::sha256_hex(&raw_key))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(rec.scopes, vec!["agent".to_string()]);
+        assert!(raw_key.is_empty());
+        assert!(
+            factory
+                .db
+                .get_api_key_by_email("carol@test.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     // P1-1: concurrent redemptions of one code must yield exactly one key —
@@ -2037,13 +2025,13 @@ mod tests {
             msg.contains("already redeemed") || msg.contains("invalid or expired"),
             "loser must be rejected, got: {msg}"
         );
-        // Exactly one key minted for the address.
-        let key = db
-            .get_api_key_by_email("race@test.com")
-            .await
-            .expect("key lookup")
-            .expect("one key must exist");
-        assert_eq!(key.scopes, vec!["agent".to_string()]);
+        // M3 does not mint agent keys; the concurrency invariant is the single activation.
+        assert!(
+            db.get_api_key_by_email("race@test.com")
+                .await
+                .expect("key lookup")
+                .is_none()
+        );
     }
 
     // ── D7: a panic while holding the lock must not brick the limiter ─────

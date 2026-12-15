@@ -1557,3 +1557,172 @@ mod bounce_dsn_format_tests {
         assert_eq!(body_signed_part(&parsed), Some(b"hello".to_vec()));
     }
 }
+
+#[cfg(test)]
+mod trusted_tests {
+    use super::*;
+    use crate::base::strategy::BaseSystemStore;
+    use crate::core::config::{DidMode, DidConfig};
+    use crate::core::email::factory::MailFactories;
+    use aimail_protocol::anchor::{email_binding_preimage, payload_hash};
+    use aimail_protocol::mail::{
+        ContentProjection, DidSignature, SigningObject, content_v1_hash, render_header,
+        signing_preimage,
+    };
+    use crate::core::anchor::AnchorSource;
+    use async_trait::async_trait;
+    use chain_sdk::{AnchorRecord, AnchorType, AttestedAnchor, ChainSdkError};
+    use std::sync::Arc;
+
+    struct Source(AnchorRecord);
+
+    #[async_trait]
+    impl AnchorSource for Source {
+        fn participant_did(&self) -> &str {
+            "did:web:gw.example"
+        }
+
+        async fn create_anchor(
+            &self,
+            _anchor_type: AnchorType,
+            _payload_hash: &str,
+            _valid_until: u64,
+            _options: chain_sdk::AnchorCreateOptions,
+        ) -> Result<String, ChainSdkError> {
+            Ok("anchor:test".into())
+        }
+
+        async fn get_anchor(&self, _anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
+            Ok(self.0.clone())
+        }
+
+        async fn get_anchor_attested(
+            &self,
+            _anchor_id: &str,
+            _nonce: &str,
+        ) -> Result<AttestedAnchor, ChainSdkError> {
+            Err(ChainSdkError::InvalidArgument("unused".into()))
+        }
+    }
+
+    fn signed_message(good_body: &str, actual_body: &str) -> (Vec<u8>, AnchorRecord) {
+        use chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey;
+        let seed = [7u8; 32];
+        let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let did = chain_sdk::keyvault_core::crypto::encode_did_key(&public);
+        let from = "alice@test.local";
+        let to = "bob@test.local";
+        let issuer = "did:web:gw.example";
+        let binding = email_binding_preimage(&did, from, issuer).unwrap();
+        let headers = format!(
+            "From: {from}\r\nTo: {to}\r\nSubject: hi\r\n"
+        );
+        let rh = aimail_protocol::recipient_hash([to], std::iter::empty());
+        let bh = content_v1_hash(&ContentProjection {
+            subject: "hi",
+            body: good_body,
+            attachments: &[],
+        })
+        .unwrap();
+        let mut header = DidSignature {
+            v: 1,
+            did: did.clone(),
+            t: 1,
+            s: String::new(),
+            vc: "chain:anchor:test".into(),
+            bh,
+            rh,
+            extra: Default::default(),
+        };
+        let preimage = signing_preimage(&SigningObject {
+            did: &did,
+            from,
+            t: 1,
+            vc: &header.vc,
+            bh: &header.bh,
+            rh: &header.rh,
+        })
+        .unwrap();
+        header.s = aimail_protocol::mail::base64url_encode(
+            &chain_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, &preimage),
+        );
+        let did_header = render_header(&header).unwrap();
+        let raw = format!(
+            "{headers}{did_header}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{actual_body}"
+        );
+        let record = AnchorRecord {
+            anchor_id: "anchor:test".into(),
+            anchor_type: AnchorType::EmailBinding,
+            submitter_id: 1,
+            issuer_did: issuer.into(),
+            delegated_by_did: None,
+            payload_hash: payload_hash(&binding),
+            revoked: false,
+            created_at: 1,
+            valid_until: 0,
+            subject: None,
+            public_payload: None,
+        };
+        (raw.into_bytes(), record)
+    }
+
+    fn handler(
+        dir: &std::path::Path,
+        record: AnchorRecord,
+        reject: bool,
+        raw: Vec<u8>,
+    ) -> ConnectionHandler {
+        use crate::core::api::monitor::Metrics;
+        let db = Arc::new(crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap());
+        let factories = MailFactories::new(db, dir, Arc::new(BaseSystemStore))
+            .with_anchor_client(Arc::new(Source(record)));
+        let mut config = Config::default();
+        config.storage.path = dir.to_path_buf();
+        config.did = DidConfig {
+            mode: DidMode::Trusted,
+            reject_on_integrity_fail: reject,
+            recipient_binding: Default::default(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut handler = ConnectionHandler::new(
+            Arc::new(config),
+            factories.email,
+            factories.attachment,
+            tx,
+            Arc::new(Metrics::new()),
+        );
+        handler.sender = Some("alice@test.local".into());
+        handler.recipients = vec!["bob@test.local".into()];
+        handler.domain = Some("test.local".into());
+        handler.system_id = Some("sys-1".into());
+        handler.message_data = raw;
+        handler
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn smtp_receiver_trusted_passes_and_rejects_tampered_body() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimailgw-receiver-trusted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (raw, record) = signed_message("body", "body");
+        let mut pass_handler = handler(&dir, record.clone(), false, raw);
+        let pass = tokio::task::spawn_blocking(move || pass_handler.process_data_end_post(None, None))
+            .await
+            .unwrap();
+        assert_eq!(pass.code, 250);
+
+        let (raw, record) = signed_message("body", "tampered");
+        let mut fail_handler = handler(&dir, record, true, raw);
+        let fail = tokio::task::spawn_blocking(move || fail_handler.process_data_end_post(None, None))
+            .await
+            .unwrap();
+        assert_eq!(fail.code, 550);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
