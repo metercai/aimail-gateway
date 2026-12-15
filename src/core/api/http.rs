@@ -4628,9 +4628,8 @@ mod tests {
     async fn base_activation_router_merges_without_a_duplicate_route() {
         let (_db, state, _rx, dir) = probe_fixture("activation-merge").await;
         let hook: Arc<dyn RouterHook> = Arc::new(BaseRouterHook(state.clone()));
-        let _router = create_router(state.clone(), hook, None, None, None, None).merge(
-            crate::core::api::activation::base_activation_router(state),
-        );
+        let _router = create_router(state.clone(), hook, None, None, None, None)
+            .merge(crate::core::api::activation::base_activation_router(state));
         std::fs::remove_dir_all(dir).ok();
     }
 

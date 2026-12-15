@@ -341,7 +341,9 @@ pub async fn auth_layer(
     // M3 fresh install keeps management credentials for the operator surface. Agent-only keys
     // were rejected above; any other non-management key must not fall back to HMAC either.
     if env_factory.m3_fresh_install() && !is_admin_scope(&record) {
-        return unauthorized("did_required: M3 fresh install accepts DID-signed agent requests only");
+        return unauthorized(
+            "did_required: M3 fresh install accepts DID-signed agent requests only",
+        );
     }
 
     // D9: replay check (optional, `[api] replay_protection`). The nonce key
@@ -1419,7 +1421,11 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(management).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "management HMAC must remain usable");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "management HMAC must remain usable"
+        );
 
         let hmac = Request::builder()
             .uri("/api/v1/whoami")
