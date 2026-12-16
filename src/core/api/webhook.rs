@@ -151,16 +151,26 @@ pub async fn process_email_webhook(
 
     let mut payload =
         build_webhook_payload_from_record(record, forwarder, record.sender_signature.as_deref());
-    if let Some(source) = env_factory.anchor_source() {
-        if let Some(results) =
-            crate::core::did_auth::evaluate_payload(&payload, source.as_ref(), config.did.mode)
-                .await
-        {
-            if let Some(did) = payload
-                .get_mut("did")
-                .and_then(serde_json::Value::as_object_mut)
+    // The SMTP receiver already evaluated the DID/trusted-integrity evidence over the received
+    // bytes and stored that verdict. Only fall back to the evidence-free evaluation for records
+    // that did not pass through the receiver (e.g. synthetic/test records).
+    let has_stored_result = payload
+        .get("did")
+        .and_then(|did| did.get("results"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|results| !results.is_empty());
+    if !has_stored_result {
+        if let Some(source) = env_factory.anchor_source() {
+            if let Some(results) =
+                crate::core::did_auth::evaluate_payload(&payload, source.as_ref(), config.did.mode)
+                    .await
             {
-                did.insert("results".to_string(), serde_json::Value::String(results));
+                if let Some(did) = payload
+                    .get_mut("did")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    did.insert("results".to_string(), serde_json::Value::String(results));
+                }
             }
         }
     }

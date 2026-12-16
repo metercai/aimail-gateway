@@ -735,11 +735,11 @@ impl ConnectionHandler {
                 return perm_fail("Envelope recipients do not match the message headers");
             }
         }
-        if let Some(results) = results {
+        if let Some(results) = results.as_ref() {
             let reject =
-                crate::core::did_auth::reject_on_anchor_failure(&results, self.config.did.mode)
+                crate::core::did_auth::reject_on_anchor_failure(results, self.config.did.mode)
                     || crate::core::did_auth::reject_on_integrity_failure(
-                        &results,
+                        results,
                         self.config.did.mode,
                         self.config.did.reject_on_integrity_fail,
                     );
@@ -1034,6 +1034,15 @@ impl ConnectionHandler {
             }
         }
 
+        // The trusted-integrity recomputation above used the received content, not the
+        // store-backed payload. Keep that exact result for the webhook/pull path; recomputing there
+        // without the content evidence would silently downgrade a trusted pass to delegated.
+        if let Some(results) = results.as_ref() {
+            headers_map.insert(
+                "_did_auth_results".to_string(),
+                serde_json::Value::String(results.clone()),
+            );
+        }
         let headers_json = serde_json::Value::Object(headers_map).to_string();
 
         // ── Insert email record ────────────────────────────────────

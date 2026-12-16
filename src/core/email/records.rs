@@ -103,6 +103,9 @@ impl EmailRecord {
         let mut headers_map = self.headers_parsed();
         // External result headers are never trusted or forwarded; the gateway computes its own.
         headers_map.retain(|key, _| !key.eq_ignore_ascii_case("DID-Auth-Results"));
+        let stored_did_results = headers_map
+            .remove("_did_auth_results")
+            .and_then(|value| value.as_str().map(str::to_string));
         let did_signature = headers_map
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("DID-Signature"))
@@ -239,7 +242,7 @@ impl EmailRecord {
                 "rcpt_cc_raw": recipients.cc,
                 "attachments": attachments,
                 "gateway_time": created_at_unix(&self.created_at),
-                "results": "",
+                "results": stored_did_results.unwrap_or_default(),
             });
             if let Some(enc) = sealed_enc {
                 did["enc"] = enc;
@@ -316,6 +319,22 @@ mod tests {
         let rec = record_with_headers(r#"{"message_id":"<abc@x.test>"}"#);
         let payload = rec.to_webhook_payload("relay@aimail-relay.local", None);
         assert_eq!(payload["message_id"].as_str(), Some("<abc@x.test>"));
+    }
+
+    #[test]
+    fn stored_gateway_results_are_forwarded_and_the_internal_header_is_removed() {
+        let rec = record_with_headers(
+            r#"{"_did_auth_results":"result=verified; integrity=pass; integrity-source=gateway; address=verified","DID-Signature":"v=1; did=did:key:z6MkTest; sig=abc"}"#,
+        );
+        let payload = rec.to_webhook_payload("relay@aimail-relay.local", None);
+        assert_eq!(
+            payload["did"]["results"].as_str(),
+            Some("result=verified; integrity=pass; integrity-source=gateway; address=verified")
+        );
+        assert!(
+            payload["headers"].get("_did_auth_results").is_none(),
+            "the internal carrier must not leak into the SDK payload"
+        );
     }
 
     #[test]
