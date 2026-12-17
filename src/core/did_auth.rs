@@ -503,6 +503,7 @@ mod tests {
             valid_until: 0,
             subject: None,
             public_payload: None,
+            service_id: None,
         };
         (
             serde_json::json!({
@@ -607,6 +608,7 @@ mod tests {
             valid_until: 0,
             subject: None,
             public_payload: None,
+            service_id: None,
         };
         let source = Source(record);
         let envelope = String::from_utf8(message.envelope_bytes.clone()).unwrap();
@@ -709,6 +711,7 @@ mod tests {
             valid_until: 0,
             subject: None,
             public_payload: None,
+            service_id: None,
         };
         let source = Source(record);
         let evidence = IntegrityEvidence {

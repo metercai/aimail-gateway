@@ -189,6 +189,7 @@ pub async fn reissue_domain_control(
             chain_sdk::AnchorCreateOptions {
                 subject: Some(chain_sdk::AnchorSubject::Domain(domain.clone())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await

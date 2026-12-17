@@ -95,7 +95,10 @@ pub struct ChainAnchorConfig {
     pub endpoint: String,
     /// Gateway Issuer participant id registered in chain-owner.
     pub participant_id: u32,
-    /// Gateway participant `did:web`.
+    /// Stable ServiceID used for service-scoped anchors (M3 Self Identity supplement).
+    pub service_id: String,
+    /// Gateway participant controller DID. AIMail service participants use an IssuerDID
+    /// (`did:key`) or a generic `did:web` (M3 Self Identity supplement D5).
     pub controller_did: String,
     /// KeyVault scheme (`file-keystore` / `memory-keystore`).
     pub key_vault_scheme: String,
@@ -109,8 +112,10 @@ pub struct ChainAnchorConfig {
     pub allow_auto_generate_password: bool,
     /// `chain-account/` operating key id.
     pub operator_key: String,
-    /// `participant-did/` Ed25519 key id.
+    /// Participant assertion Ed25519 key id (`participant-did/` or `issuer-did/`).
     pub participant_did_key: String,
+    /// Optional `service-did/` Ed25519 key id for the ServiceDID context.
+    pub service_did_key: String,
     /// chain-sdk VC wallet storage.
     pub vc_storage_path: PathBuf,
     /// Pinned chain-owner attestation signer (`did:key`).
@@ -123,6 +128,7 @@ impl Default for ChainAnchorConfig {
             enabled: false,
             endpoint: "http://127.0.0.1:18080".into(),
             participant_id: 0,
+            service_id: String::new(),
             controller_did: String::new(),
             key_vault_scheme: "file-keystore".into(),
             key_vault_path: PathBuf::from("./aimail-gateway-chain-keys"),
@@ -131,6 +137,7 @@ impl Default for ChainAnchorConfig {
             allow_auto_generate_password: true,
             operator_key: String::new(),
             participant_did_key: String::new(),
+            service_did_key: String::new(),
             vc_storage_path: PathBuf::from("./aimail-gateway-chain-vc"),
             attestation_trust_root: None,
         }

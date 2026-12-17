@@ -18,6 +18,17 @@ use crate::core::factory::EnvFactory;
 use crate::core::scope::Scope;
 use crate::core::storage::ApiKeyRecord;
 
+/// Authenticated AIMail Client identity for the client pull surface.
+#[derive(Debug, Clone)]
+pub struct ClientPrincipal {
+    pub client_id: String,
+}
+
+/// Raw request body retained by the client middleware for route-level decisions that must
+/// re-verify a platform admin signature over the exact bytes (multi-system Client Rebind).
+#[derive(Debug, Clone)]
+pub struct ClientRequestBytes(pub std::sync::Arc<Vec<u8>>);
+
 // ── AuthLayer Middleware ──
 
 /// D9: default freshness window for `X-Api-Timestamp` (±120 s). Configurable
@@ -52,7 +63,7 @@ impl BodyCaps {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -61,7 +72,7 @@ fn now_ms() -> u64 {
 
 /// D9: a signed timestamp is outside the freshness window when its
 /// distance from now exceeds ±window_ms. Pure (testable without a factory).
-fn window_expired(ts_ms: u64, now_ms: u64, window_ms: u64) -> bool {
+pub(crate) fn window_expired(ts_ms: u64, now_ms: u64, window_ms: u64) -> bool {
     ts_ms.abs_diff(now_ms) > window_ms
 }
 
@@ -169,6 +180,9 @@ pub async fn auth_layer(
     next: Next,
     caps: BodyCaps,
 ) -> Response {
+    if req.uri().path().starts_with("/api/v1/aimail-client/") {
+        return client_auth_layer(env_factory, req, next, caps).await;
+    }
     let has_did_auth = req.headers().contains_key("X-Aimail-Did");
     if has_did_auth {
         return did_auth_layer(env_factory, req, next, caps).await;
@@ -477,6 +491,177 @@ async fn did_auth_layer(
     let mut req = Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(record);
     next.run(req).await
+}
+
+/// Client-key authentication for the AimailClientId pull surface.
+///
+/// Address DIDs never authenticate these endpoints. The client key signs the canonical
+/// `AIMail-ClientSig-v1` preimage over the member set and anchor claims; the membership set is
+/// re-read from `aimail_client_addresses` and must match the signed hash.
+async fn client_auth_layer(
+    env_factory: EnvFactory,
+    req: Request,
+    next: Next,
+    caps: BodyCaps,
+) -> Response {
+    let method = req.method().to_string();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let cap = caps.for_path(&path);
+    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, cap as usize).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => return unauthorized("payload_too_large_or_unreadable"),
+    };
+    let client_id = match headers
+        .get("x-aimail-client-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value.to_string(),
+        None => return unauthorized("client_identity_required"),
+    };
+    let Some(client_id) = crate::core::client::canonical_client_id(&client_id) else {
+        return unauthorized("client_id_not_did_key");
+    };
+    let signature = match headers
+        .get("x-aimail-client-signature")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value.to_string(),
+        None => return unauthorized("client_signature_required"),
+    };
+    let timestamp = match headers
+        .get("x-aimail-timestamp")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        Some(value) => value,
+        None => return unauthorized("client_timestamp_required"),
+    };
+    let nonce = match headers
+        .get("x-aimail-nonce")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+    {
+        Some(value) => value.to_string(),
+        None => return unauthorized("client_nonce_required"),
+    };
+    let now = now_ms();
+    if window_expired(timestamp, now, env_factory.signature_window_ms()) {
+        return unauthorized("client_timestamp_stale");
+    }
+    let rows = match env_factory
+        .db
+        .list_aimail_client_addresses(&client_id)
+        .await
+    {
+        Ok(rows) if !rows.is_empty() => rows,
+        _ => return unauthorized("client_unbound"),
+    };
+    let membership_hash = crate::core::client::membership_hash(&rows);
+    let claims = crate::core::api::http::parse_anchor_claims(&headers);
+    let anchor_hash = crate::core::client::anchor_hash(&claims);
+    let input = crate::core::client::client_signature_preimage(
+        &method,
+        &path,
+        timestamp,
+        &nonce,
+        &bytes,
+        &client_id,
+        &membership_hash,
+        &anchor_hash,
+    );
+    if !crate::core::client::verify_client_signature(&client_id, &input, &signature) {
+        return unauthorized("client_signature_invalid");
+    }
+    match env_factory
+        .db
+        .consume_did_nonce(&client_id, &nonce, now, 600_000)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"error":"replay_detected","detail":"client nonce already used"}"#,
+                ))
+                .unwrap();
+        }
+        Err(_) => return unauthorized("Authentication error"),
+    }
+    let mut req = Request::from_parts(parts, Body::from(bytes.clone()));
+    req.extensions_mut()
+        .insert(ClientRequestBytes(std::sync::Arc::new(bytes)));
+    req.extensions_mut().insert(ClientPrincipal { client_id });
+    next.run(req).await
+}
+
+/// Verify a platform-admin HMAC approval over the exact request bytes.
+///
+/// This is the multi-system Client Rebind approval path (D4). The platform key is a Gateway
+/// management credential and is never required by ordinary single-system client operations.
+pub(crate) async fn verify_platform_approval(
+    env_factory: &EnvFactory,
+    headers: &axum::http::HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<String, &'static str> {
+    let identity = headers
+        .get("x-api-identity")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("platform_approval_required")?
+        .to_string();
+    let timestamp = headers
+        .get("x-api-timestamp")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .ok_or("platform_approval_required")?;
+    let signature = headers
+        .get("x-api-signature")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("platform_approval_required")?;
+    if window_expired(timestamp, now_ms(), env_factory.signature_window_ms()) {
+        return Err("platform_approval_stale");
+    }
+    let provided = hex::decode(signature).map_err(|_| "platform_approval_invalid")?;
+    let candidates = env_factory
+        .list_api_keys_by_identity(&identity)
+        .await
+        .map_err(|_| "platform_approval_invalid")?;
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(is_platform_admin_scope)
+        .collect();
+    let Some(record) = verify_request_signature(
+        &candidates,
+        method,
+        path,
+        &timestamp.to_string(),
+        body,
+        &provided,
+    ) else {
+        return Err("platform_approval_invalid");
+    };
+    if !record.is_active {
+        return Err("platform_approval_inactive");
+    }
+    Ok(identity)
 }
 
 /// Scope guard: verify API key has required scope.
@@ -897,6 +1082,169 @@ mod tests {
         assert_eq!(short.check_and_record("x"), None);
         std::thread::sleep(std::time::Duration::from_millis(40));
         assert_eq!(short.check_and_record("x"), None); // expired → re-accepted
+    }
+
+    #[tokio::test]
+    async fn platform_approval_accepts_a_platform_scope_admin_key() {
+        use crate::base::strategy::BaseSystemStore;
+        use crate::core::storage::Database;
+
+        let dir = std::env::temp_dir().join(format!(
+            "aimailgw-platform-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(dir.join("aimail.db"), 4, None).unwrap();
+        let key_hash = "b".repeat(64);
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            "platform-admin",
+            "",
+            &key_hash,
+            "plat",
+            &["platform".to_string()],
+            None,
+            "platform",
+        ))
+        .await
+        .unwrap();
+        let env = EnvFactory::new(
+            std::sync::Arc::new(db),
+            std::sync::Arc::new(BaseSystemStore),
+        );
+        let body = br#"{"old_client_id":"a"}"#;
+        let timestamp = now_ms().to_string();
+        let signature = compute_api_signature(
+            &key_hash,
+            "POST",
+            "/api/v1/aimail-client/rebind",
+            &timestamp,
+            body,
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-api-identity", "platform-admin".parse().unwrap());
+        headers.insert("x-api-timestamp", timestamp.parse().unwrap());
+        headers.insert("x-api-signature", signature.parse().unwrap());
+        let identity =
+            verify_platform_approval(&env, &headers, "POST", "/api/v1/aimail-client/rebind", body)
+                .await
+                .expect("platform approval");
+        assert_eq!(identity, "platform-admin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn client_pull_signature_authenticates_and_replays_are_refused() {
+        use crate::base::strategy::BaseSystemStore;
+        use crate::core::storage::Database;
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "aimailgw-client-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(dir.join("aimail.db"), 4, None).unwrap();
+        let seed = [5u8; 32];
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let mut data = vec![0xed, 0x01];
+        data.extend_from_slice(&public);
+        let client_id = format!("z{}", bs58::encode(data).into_string());
+        db.bind_aimail_client_address(&client_id, "a@test.com", "sys1")
+            .await
+            .unwrap();
+        db.bind_aimail_client_address(&client_id, "b@test.com", "sys2")
+            .await
+            .unwrap();
+        let env = EnvFactory::new(
+            std::sync::Arc::new(db),
+            std::sync::Arc::new(BaseSystemStore),
+        );
+
+        async fn ok_handler(_req: Request) -> Response {
+            Response::new(Body::from("ok"))
+        }
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/aimail-client/pending",
+                axum::routing::post(ok_handler),
+            )
+            .route_layer(axum::middleware::from_fn(move |req, next| {
+                let env = env.clone();
+                async move {
+                    auth_layer(
+                        env,
+                        req,
+                        next,
+                        BodyCaps {
+                            regular: 1024,
+                            attachment: 1024,
+                        },
+                    )
+                    .await
+                }
+            }));
+
+        let path = "/api/v1/aimail-client/pending";
+        let body = b"{}";
+        let timestamp = now_ms();
+        let nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
+        let rows = vec![
+            ("a@test.com".to_string(), "sys1".to_string()),
+            ("b@test.com".to_string(), "sys2".to_string()),
+        ];
+        let membership = crate::core::client::membership_hash(&rows);
+        let mut claims = std::collections::HashMap::new();
+        claims.insert("a@test.com".to_string(), "a".repeat(64));
+        claims.insert("b@test.com".to_string(), "b".repeat(64));
+        let anchors = crate::core::client::anchor_hash(&claims);
+        let input = crate::core::client::client_signature_preimage(
+            "POST",
+            path,
+            timestamp,
+            &nonce,
+            body,
+            &client_id,
+            &membership,
+            &anchors,
+        );
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(&input).to_bytes());
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-aimail-client-id", &client_id)
+                .header("x-aimail-client-signature", &signature)
+                .header("x-aimail-timestamp", timestamp.to_string())
+                .header("x-aimail-nonce", &nonce)
+                .header(
+                    "x-aimail-anchor",
+                    format!(
+                        "a@test.com;{},b@test.com;{}",
+                        "a".repeat(64),
+                        "b".repeat(64)
+                    ),
+                )
+                .body(Body::from(body.to_vec()))
+                .unwrap()
+        };
+        let res = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let replay = app.oneshot(request()).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ use crate::core::api::activation::activate_address_handler;
 use crate::core::api::auth::{
     auth_layer, check_whitelist_access, is_admin_scope, is_agent_admin_scope, is_agent_scope,
     is_platform_admin_scope, is_system_admin_scope, require_domain_match, require_scope_any,
+    verify_platform_approval, ClientPrincipal, ClientRequestBytes,
 };
 use crate::core::api::bindings::{
     enroll_did_binding, renew_binding, revoke_binding, set_primary_binding,
@@ -166,7 +167,7 @@ pub fn create_router(
         .route("/api/v1/whitelists", put(update_whitelist_by_params))
         // Admin: pending deliveries (pull-mode for aimail-bridge)
         // Retired pull scopes (owner ruling 2026-11-26): one pull transport remains, the
-        // AgentSystemId aggregate below. These three stay ROUTED so an old client gets a precise
+        // AimailClientId aggregate below. These three stay ROUTED so an old client gets a precise
         // 410 instead of a 404 that looks like a typo. Webhook PUSH never used them and is
         // unaffected.
         .route(
@@ -181,18 +182,28 @@ pub fn create_router(
             "/api/v1/admin/pending/ack",
             post(retired_pull_scope).get(retired_pull_scope),
         )
-        // AgentSystemId aggregation (one client identity, many addresses)
+        // AimailClientId aggregation (one client identity, many addresses)
         .route(
-            "/api/v1/agent-system/pending",
-            post(list_agent_system_pending),
+            "/api/v1/aimail-client/pending",
+            post(list_aimail_client_pending),
         )
         .route(
-            "/api/v1/agent-system/pending/ack",
-            post(ack_agent_system_pending),
+            "/api/v1/aimail-client/pending/ack",
+            post(ack_aimail_client_pending),
         )
         .route(
-            "/api/v1/agent-system/pending/stream",
-            get(agent_system_stream),
+            "/api/v1/aimail-client/pending/stream",
+            get(aimail_client_stream),
+        )
+        .route("/api/v1/aimail-client/rebind", post(rebind_aimail_client))
+        .route(
+            "/api/v1/admin/aimail-client/rebind",
+            post(admin_rebind_aimail_client),
+        )
+        .route("/api/v1/aimail-client/leave", post(leave_aimail_client))
+        .route(
+            "/api/v1/admin/aimail-client/remove",
+            post(admin_remove_aimail_client_member),
         )
         // Admin: probe inbound-endpoint reachability (CLI install webhook plan,
         // 2026-10-13: restored from v1.0; pure TCP classifier — the caller
@@ -443,6 +454,7 @@ pub async fn create_system_domain(
                         chain_sdk::AnchorCreateOptions {
                             subject: Some(chain_sdk::AnchorSubject::Domain(req.domain.clone())),
                             public_payload: None,
+                            service_id: None,
                         },
                     )
                     .await
@@ -3267,7 +3279,7 @@ fn merge_profile_json(old: &str, new: &str) -> String {
 
 #[derive(Deserialize, Clone)]
 struct PendingPollRequest {
-    /// Max rows to hand out. The scope is fixed by the endpoint (one AgentSystemId); the retired
+    /// Max rows to hand out. The scope is fixed by the endpoint (one AimailClientId); the retired
     /// per-address/system variants were the only users of `emails` / `filter` / `timeout_ms`.
     limit: i64,
 }
@@ -3324,73 +3336,15 @@ fn group_pending_batches(
     serde_json::json!({ "batches": batches })
 }
 
-fn agent_system_id_from_headers(
-    headers: &axum::http::HeaderMap,
-) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
-    let id = headers
-        .get("x-agent-system-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| {
-            !v.is_empty()
-                && v.len() <= 80
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        })
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "missing AgentSystemId".to_string(),
-                    detail: Some("X-Agent-System-Id header is required".to_string()),
-                }),
-            )
-        })?;
-    Ok(id.to_string())
-}
-
-/// Stable synthetic slot id for an AgentSystemId. The address key used to
+/// Stable synthetic slot id for an AimailClientId. The address key used to
 /// authenticate the aggregate is only a representative; the single-slot lock
-/// must be per (AgentSystemId, Gateway), not per representative address key.
+/// must be per (AimailClientId, Gateway), not per representative address key.
 /// Negative ids cannot collide with sqlite api_keys row ids.
-fn agent_system_slot_id(agent_system_id: &str) -> i64 {
+fn aimail_client_slot_id(aimail_client_id: &str) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    agent_system_id.hash(&mut hasher);
+    aimail_client_id.hash(&mut hasher);
     -((hasher.finish() & 0x7fff_ffff_ffff_ffff) as i64) - 1
-}
-
-async fn require_agent_system_owner(
-    db: &crate::core::storage::Database,
-    api_key: &ApiKeyRecord,
-    agent_system_id: &str,
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if !api_key.scopes.iter().any(|s| s == "agent") || api_key.email_address.is_empty() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "agent scope required".to_string(),
-                detail: Some(
-                    "AgentSystemId aggregation requires an address-scoped key".to_string(),
-                ),
-            }),
-        ));
-    }
-    let owned = db
-        .list_agent_system_addresses(agent_system_id)
-        .await
-        .unwrap_or_default();
-    let email = api_key.email_address.to_lowercase();
-    if !owned.iter().any(|(a, _)| a.to_lowercase() == email) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "not the AgentSystemId owner".to_string(),
-                detail: Some(format!("{email} is not owned by {agent_system_id}")),
-            }),
-        ));
-    }
-    Ok(())
 }
 
 /// Parse the client's anchor claims from `X-Aimail-Anchor: <email>;<sha256>` headers.
@@ -3398,8 +3352,8 @@ async fn require_agent_system_owner(
 /// The anchor itself is an AGENT-side concept (dsh: workspace path, pi: cwd, openclaw: agent
 /// workspace), so the gateway never learns or interprets it — it only compares the opaque hash the
 /// client computed at activation with the one the request presents now. Multiple addresses ride in
-/// multiple header values because one aggregate pull covers a whole AgentSystemId.
-fn parse_anchor_claims(
+/// multiple header values because one aggregate pull covers a whole AimailClientId.
+pub(crate) fn parse_anchor_claims(
     headers: &axum::http::HeaderMap,
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
@@ -3427,7 +3381,7 @@ fn parse_anchor_claims(
 /// A pull is accepted only when:
 ///
 /// 1. the request carries `X-Aimail-Anchor` claims at all (`anchor_required`);
-/// 2. every address this AgentSystemId owns has a registered anchor (`anchor_unregistered`);
+/// 2. every address this AimailClientId owns has a registered anchor (`anchor_unregistered`);
 /// 3. every claim equals the hash registered at activation (`anchor_mismatch`).
 ///
 /// This is what makes "edit the local binding file and the mailbox moves" impossible: the anchor is
@@ -3435,7 +3389,7 @@ fn parse_anchor_claims(
 /// hash and is refused here — before any mail is handed out.
 async fn enforce_anchor_binding(
     db: &crate::core::storage::Database,
-    agent_system_id: &str,
+    aimail_client_id: &str,
     headers: &axum::http::HeaderMap,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let claimed = parse_anchor_claims(headers);
@@ -3443,13 +3397,13 @@ async fn enforce_anchor_binding(
         tracing::warn!(
             operation = "anchor_refused",
             reason = "anchor_required",
-            agent_system_id = %agent_system_id,
+            aimail_client_id = %aimail_client_id,
             "aggregate pull without X-Aimail-Anchor"
         );
         return Err(anchor_refusal(
             "anchor_required",
             "this pull carries no X-Aimail-Anchor claim. Every aggregate pull MUST present \
-             `email;sha256(anchor)` for each address of the AgentSystemId (contract §7.1); \
+             `email;sha256(anchor)` for each address of the AimailClientId (contract §7.1); \
              the client hashes the agent's own stable anchor (dsh/openclaw: the workspace, \
              pi: ~/.pi/agent)."
                 .to_string(),
@@ -3459,7 +3413,7 @@ async fn enforce_anchor_binding(
     // SSE connect, every long-poll and every ack, so it must cost the same as the lenient version
     // that preceded it (one indexed statement) — not two.
     let rows = db
-        .agent_system_address_anchors_cached(agent_system_id)
+        .aimail_client_address_anchors_cached(aimail_client_id)
         .await
         .map_err(|e| {
             // Fail CLOSED, not open: if the witness cannot be read, the anchor cannot be proven, and
@@ -3473,7 +3427,7 @@ async fn enforce_anchor_binding(
             )
         })?;
     if rows.is_empty() {
-        // No address is bound to this AgentSystemId ⇒ no mail can be handed out. Nothing to verify.
+        // No address is bound to this AimailClientId ⇒ no mail can be handed out. Nothing to verify.
         return Ok(());
     }
     // 2) every address of the group must have an anchor: an activation that did not register one
@@ -3504,7 +3458,7 @@ async fn enforce_anchor_binding(
         tracing::warn!(
             operation = "anchor_refused",
             reason = "anchor_unregistered",
-            agent_system_id = %agent_system_id,
+            aimail_client_id = %aimail_client_id,
             addresses = %unregistered.join(","),
             "addresses without a registered anchor cannot be pulled"
         );
@@ -3538,7 +3492,7 @@ async fn enforce_anchor_binding(
     tracing::warn!(
         operation = "anchor_refused",
         reason = "anchor_mismatch",
-        agent_system_id = %agent_system_id,
+        aimail_client_id = %aimail_client_id,
         mismatched = %foreign.join(","),
         "anchor claim does not match the anchor registered at activation"
     );
@@ -3563,49 +3517,46 @@ fn anchor_refusal(error: &str, detail: String) -> (StatusCode, Json<ErrorRespons
     )
 }
 
-async fn agent_system_stream(
+async fn aimail_client_stream(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
     headers: axum::http::HeaderMap,
     client_id: ClientId,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    let agent_system_id = agent_system_id_from_headers(&headers)?;
+    let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
-    require_agent_system_owner(db, &api_key, &agent_system_id).await?;
-    enforce_anchor_binding(db, &agent_system_id, &headers).await?;
+    enforce_anchor_binding(db, &aimail_client_id, &headers).await?;
     sse_response_scoped(
         state,
-        api_key,
         std::time::Duration::from_secs(SSE_HEARTBEAT_SECS),
         std::time::Duration::from_secs(SSE_MAX_LIFE_SECS),
         client_id.0,
-        agent_system_id,
+        aimail_client_id,
     )
     .await
 }
 
-async fn list_agent_system_pending(
+async fn list_aimail_client_pending(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
     headers: axum::http::HeaderMap,
     client_id: ClientId,
     Json(req): Json<PendingPollRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let agent_system_id = agent_system_id_from_headers(&headers)?;
+    let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
-    require_agent_system_owner(db, &api_key, &agent_system_id).await?;
-    enforce_anchor_binding(db, &agent_system_id, &headers).await?;
-    // One consumer per (AgentSystemId, Gateway): the aggregate stream and the
+    enforce_anchor_binding(db, &aimail_client_id, &headers).await?;
+    // One consumer per (AimailClientId, Gateway): the aggregate stream and the
     // aggregate long-poll share the same synthetic slot, so a second client
     // cannot double-deliver the same ASID mailbox.
-    let slot_key = agent_system_slot_id(&agent_system_id);
+    let slot_key = aimail_client_slot_id(&aimail_client_id);
     if !state.delivery_slot.try_acquire(
         slot_key,
         client_id_of(&client_id),
         std::time::Duration::from_secs(SLOT_POLL_LEASE_SECS),
     ) {
         return Err(occupied_error(
-            "another client holds this AgentSystemId; retry later".to_string(),
+            "another client holds this AimailClientId; retry later".to_string(),
         ));
     }
     // NO SlotGuard here on purpose (L2 measured 2026-12-01, 附 C.1 C1.4/C1.5): the guard's Drop
@@ -3617,7 +3568,7 @@ async fn list_agent_system_pending(
     // lease held by the same client is untouched). A poll-only host that dies therefore frees the
     // slot in SLOT_POLL_LEASE_SECS rather than never.
     let records = db
-        .list_pending_for_agent_system(&agent_system_id, req.limit)
+        .list_pending_for_aimail_client(&aimail_client_id, req.limit)
         .await
         .map_err(|e| {
             (
@@ -3631,9 +3582,9 @@ async fn list_agent_system_pending(
     Ok(Json(group_pending_batches(&records)))
 }
 
-async fn ack_agent_system_pending(
+async fn ack_aimail_client_pending(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
     headers: axum::http::HeaderMap,
     Json(req): Json<AckRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
@@ -3646,12 +3597,11 @@ async fn ack_agent_system_pending(
             }),
         ));
     }
-    let agent_system_id = agent_system_id_from_headers(&headers)?;
+    let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
-    require_agent_system_owner(db, &api_key, &agent_system_id).await?;
-    enforce_anchor_binding(db, &agent_system_id, &headers).await?;
+    enforce_anchor_binding(db, &aimail_client_id, &headers).await?;
     let count = db
-        .ack_pending_for_agent_system(&agent_system_id, &req.ids)
+        .ack_pending_for_aimail_client(&aimail_client_id, &req.ids)
         .await
         .map_err(|e| {
             (
@@ -3668,18 +3618,681 @@ async fn ack_agent_system_pending(
     // purpose: ids that were not yours are silently dropped by the storage layer.
     tracing::info!(
         operation = "pending_acked",
-        agent_system_id = %agent_system_id,
+        aimail_client_id = %aimail_client_id,
         requested = req.ids.len(),
         acked = count,
-        "Agent-system pending acknowledged"
+        "AIMail Client pending acknowledged"
     );
     tracing::debug!(
         operation = "pending_acked_ids",
-        agent_system_id = %agent_system_id,
+        aimail_client_id = %aimail_client_id,
         ids = ?req.ids,
         "ack ids"
     );
     Ok(Json(serde_json::json!({ "acked": count })))
+}
+
+#[derive(Deserialize, Clone)]
+struct ClientRebindRequest {
+    old_client_id: String,
+    new_client_id: String,
+    system_ids: Vec<String>,
+    membership_hash: String,
+    client_rebind_nonce: String,
+    client_rebind_ts: u64,
+    old_client_proof_signature: String,
+    new_client_proof_signature: String,
+}
+
+/// POST /api/v1/aimail-client/rebind
+///
+/// Single-system clients authorize with old + new client key proofs. Multi-system clients also
+/// require a platform-admin HMAC approval over the exact request bytes (D4).
+async fn rebind_aimail_client(
+    axum::extract::State(state): axum::extract::State<HttpState>,
+    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
+    axum::extract::Extension(ClientRequestBytes(body)): axum::extract::Extension<
+        ClientRequestBytes,
+    >,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    Json(req): Json<ClientRebindRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let old = principal.client_id;
+    if req.old_client_id.trim() != old {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "old_client_id must equal the authenticated client".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let Some(new) = crate::core::client::canonical_client_id(&req.new_client_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "new_client_id must be a different valid Ed25519 did:key".to_string(),
+                detail: None,
+            }),
+        ));
+    };
+    if new == old {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "new_client_id must be a different valid Ed25519 did:key".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let nonce = req.client_rebind_nonce.trim().to_string();
+    if nonce.is_empty() || nonce.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client_rebind_nonce is required".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let env = &state.factories.email.env_factory;
+    if crate::core::api::auth::window_expired(
+        req.client_rebind_ts,
+        crate::core::api::auth::now_ms(),
+        env.signature_window_ms(),
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client rebind timestamp is outside the window".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let db = &env.db;
+    let rows = db
+        .list_aimail_client_addresses(&old)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+    if rows.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "old client has no members".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let membership = crate::core::client::membership_hash(&rows);
+    if req.membership_hash.trim() != membership {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "membership_hash does not match the old client".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let mut systems: Vec<String> = rows
+        .iter()
+        .map(|(_, system_id)| system_id.trim().to_string())
+        .collect();
+    systems.sort();
+    systems.dedup();
+    let mut claimed: Vec<String> = req
+        .system_ids
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    claimed.sort();
+    claimed.dedup();
+    if claimed != systems {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "system_ids do not match the old client membership".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let actor =
+        if systems.len() > 1 {
+            let path = uri
+                .path_and_query()
+                .map(|value| value.as_str().to_string())
+                .unwrap_or_else(|| uri.path().to_string());
+            match verify_platform_approval(env, &headers, "POST", &path, &body).await {
+                Ok(identity) => format!("platform:{identity}"),
+                Err(code) => return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse {
+                        error: code.to_string(),
+                        detail: Some(
+                            "multi-system Client Rebind requires platform-admin approval headers"
+                                .to_string(),
+                        ),
+                    }),
+                )),
+            }
+        } else {
+            format!("client:{old}")
+        };
+    let preimage = crate::core::client::client_rebind_preimage(
+        &systems,
+        &membership,
+        &old,
+        &new,
+        &nonce,
+        req.client_rebind_ts,
+    );
+    if !crate::core::client::verify_client_rebind_proof(
+        &old,
+        &preimage,
+        req.old_client_proof_signature.trim(),
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "old client rebind proof does not verify".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    if !crate::core::client::verify_client_rebind_proof(
+        &new,
+        &preimage,
+        req.new_client_proof_signature.trim(),
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "new client rebind proof does not verify".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let consumed = db
+        .consume_did_nonce(
+            &format!("{old}:rebind"),
+            &nonce,
+            crate::core::api::auth::now_ms(),
+            600_000,
+        )
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+    if !consumed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "replay_detected".to_string(),
+                detail: Some("client rebind nonce already used".to_string()),
+            }),
+        ));
+    }
+    let moved = db
+        .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor)
+        .await
+        .map_err(|error| match error {
+            crate::core::errors::AppError::Conflict(message) => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: message,
+                    detail: None,
+                }),
+            ),
+            crate::core::errors::AppError::NotFound(message) => (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: message,
+                    detail: None,
+                }),
+            ),
+            other => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: other.to_string(),
+                    detail: None,
+                }),
+            ),
+        })?;
+    tracing::info!(
+        operation = "client_rebound",
+        old_client_id = %old,
+        new_client_id = %new,
+        system_ids = %systems.join(","),
+        members = moved,
+        actor = %actor,
+        "AIMail Client rebound"
+    );
+    Ok(Json(serde_json::json!({
+        "status": "rebound",
+        "old_client_id": old,
+        "new_client_id": new,
+        "system_ids": systems,
+        "members": moved,
+    })))
+}
+
+#[derive(Deserialize, Clone)]
+struct AdminClientRebindRequest {
+    old_client_id: String,
+    new_client_id: String,
+    system_ids: Vec<String>,
+    membership_hash: String,
+    client_rebind_nonce: String,
+    client_rebind_ts: u64,
+    new_client_proof_signature: String,
+    reason: String,
+}
+
+/// Platform break-glass recovery when the old client key is lost.
+///
+/// The platform-admin API key (HMAC) is the approval; the old proof is deliberately absent, while
+/// the new client still has to prove control of the new key. The audit actor records the admin id
+/// and the supplied reason.
+async fn admin_rebind_aimail_client(
+    axum::extract::State(state): axum::extract::State<HttpState>,
+    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    Json(req): Json<AdminClientRebindRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if !is_platform_admin_scope(&api_key) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "platform_scope_required".to_string(),
+                detail: Some("lost-key recovery requires a platform API key".to_string()),
+            }),
+        ));
+    }
+    let Some(old) = crate::core::client::canonical_client_id(&req.old_client_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "old_client_id and new_client_id must be different client did:keys"
+                    .to_string(),
+                detail: None,
+            }),
+        ));
+    };
+    let Some(new) = crate::core::client::canonical_client_id(&req.new_client_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "old_client_id and new_client_id must be different client did:keys"
+                    .to_string(),
+                detail: None,
+            }),
+        ));
+    };
+    if old == new {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "old_client_id and new_client_id must be different client did:keys"
+                    .to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let reason = req.reason.trim().to_string();
+    if reason.is_empty() || reason.len() > 256 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "reason is required for administrator recovery".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let nonce = req.client_rebind_nonce.trim().to_string();
+    if nonce.is_empty() || nonce.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client_rebind_nonce is required".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let env = &state.factories.email.env_factory;
+    if crate::core::api::auth::window_expired(
+        req.client_rebind_ts,
+        crate::core::api::auth::now_ms(),
+        env.signature_window_ms(),
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client rebind timestamp is outside the window".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let db = &env.db;
+    let rows = db
+        .list_aimail_client_addresses(&old)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+    if rows.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "old client has no members".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let membership = crate::core::client::membership_hash(&rows);
+    if req.membership_hash.trim() != membership {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "membership_hash does not match the old client".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let mut systems: Vec<String> = rows
+        .iter()
+        .map(|(_, system_id)| system_id.trim().to_string())
+        .collect();
+    systems.sort();
+    systems.dedup();
+    let mut claimed: Vec<String> = req
+        .system_ids
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    claimed.sort();
+    claimed.dedup();
+    if claimed != systems {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "system_ids do not match the old client membership".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let preimage = crate::core::client::client_rebind_preimage(
+        &systems,
+        &membership,
+        &old,
+        &new,
+        &nonce,
+        req.client_rebind_ts,
+    );
+    if !crate::core::client::verify_client_rebind_proof(
+        &new,
+        &preimage,
+        req.new_client_proof_signature.trim(),
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "new client rebind proof does not verify".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let consumed = db
+        .consume_did_nonce(
+            &format!("{old}:rebind"),
+            &nonce,
+            crate::core::api::auth::now_ms(),
+            600_000,
+        )
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+    if !consumed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "replay_detected".to_string(),
+                detail: Some("client rebind nonce already used".to_string()),
+            }),
+        ));
+    }
+    let actor = format!("platform:{} reason={}", api_key.id, reason);
+    let moved = db
+        .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor)
+        .await
+        .map_err(|error| match error {
+            crate::core::errors::AppError::Conflict(message) => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: message,
+                    detail: None,
+                }),
+            ),
+            crate::core::errors::AppError::NotFound(message) => (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: message,
+                    detail: None,
+                }),
+            ),
+            other => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: other.to_string(),
+                    detail: None,
+                }),
+            ),
+        })?;
+    tracing::warn!(
+        operation = "client_admin_rebound",
+        old_client_id = %old,
+        new_client_id = %new,
+        system_ids = %systems.join(","),
+        members = moved,
+        platform_key_id = api_key.id,
+        reason = %reason,
+        "AIMail Client forced rebind by platform administrator"
+    );
+    Ok(Json(serde_json::json!({
+        "status": "rebound",
+        "old_client_id": old,
+        "new_client_id": new,
+        "system_ids": systems,
+        "members": moved,
+        "actor": "platform_admin",
+    })))
+}
+
+#[derive(Deserialize, Clone)]
+struct ClientLeaveRequest {
+    address: String,
+    system_id: String,
+}
+
+/// Client-signed member removal. Does not delete address DIDs, anchors or API keys.
+async fn leave_aimail_client(
+    axum::extract::State(state): axum::extract::State<HttpState>,
+    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
+    Json(req): Json<ClientLeaveRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let address = req.address.trim().to_lowercase();
+    let system_id = req.system_id.trim().to_string();
+    if !address.contains('@') || system_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "address and system_id are required".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let removed = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .leave_aimail_client_member(
+            &principal.client_id,
+            &address,
+            &system_id,
+            &format!("client:{}", principal.client_id),
+        )
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "member_not_found".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    tracing::info!(
+        operation = "client_member_left",
+        aimail_client_id = %principal.client_id,
+        address = %address,
+        system_id = %system_id,
+        "AIMail Client member left"
+    );
+    Ok(Json(serde_json::json!({
+        "status": "left",
+        "aimail_client_id": principal.client_id,
+        "address": address,
+        "system_id": system_id,
+    })))
+}
+
+#[derive(Deserialize, Clone)]
+struct AdminClientRemoveRequest {
+    aimail_client_id: String,
+    address: String,
+    system_id: String,
+    reason: String,
+}
+
+/// Platform-admin removal of one client member (no client key required).
+async fn admin_remove_aimail_client_member(
+    axum::extract::State(state): axum::extract::State<HttpState>,
+    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    Json(req): Json<AdminClientRemoveRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if !is_platform_admin_scope(&api_key) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "platform_scope_required".to_string(),
+                detail: Some("member removal requires a platform API key".to_string()),
+            }),
+        ));
+    }
+    let Some(client_id) = crate::core::client::canonical_client_id(&req.aimail_client_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "aimail_client_id, address, system_id and reason are required".to_string(),
+                detail: None,
+            }),
+        ));
+    };
+    let address = req.address.trim().to_lowercase();
+    let system_id = req.system_id.trim().to_string();
+    let reason = req.reason.trim().to_string();
+    if !address.contains('@') || system_id.is_empty() || reason.is_empty() || reason.len() > 256 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "aimail_client_id, address, system_id and reason are required".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let removed = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .leave_aimail_client_member(
+            &client_id,
+            &address,
+            &system_id,
+            &format!("platform:{} reason={}", api_key.id, reason),
+        )
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "member_not_found".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    tracing::warn!(
+        operation = "client_member_admin_removed",
+        aimail_client_id = %client_id,
+        address = %address,
+        system_id = %system_id,
+        platform_key_id = api_key.id,
+        reason = %reason,
+        "AIMail Client member removed by platform administrator"
+    );
+    Ok(Json(serde_json::json!({
+        "status": "removed",
+        "aimail_client_id": client_id,
+        "address": address,
+        "system_id": system_id,
+        "actor": "platform_admin",
+    })))
 }
 
 // ── Probe Webhook ───────────────────────────────────────────────
@@ -3743,8 +4356,8 @@ struct SseStreamState {
     /// Capacity permit (concurrent-stream cap). Held for the life of the stream; dropping it
     /// frees the slot even on an abrupt disconnect, because the stream future is dropped too.
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    /// When set, this stream is scoped to an AgentSystemId (aggregate mode).
-    agent_system_id: Option<String>,
+    /// When set, this stream is scoped to an AimailClientId (aggregate mode).
+    aimail_client_id: Option<String>,
     /// Single-slot claim: released on drop (abrupt disconnect, zero grace)
     /// or explicitly on the max-life rotation (grace window).
     guard: SlotGuard,
@@ -3874,8 +4487,8 @@ async fn sse_stream_step(mut st: SseStreamState) -> Option<(SseItem, SseStreamSt
             st.guard.release_on_rotation();
             return None;
         }
-        let agent_system_id = st.agent_system_id.clone().unwrap_or_default();
-        // Event-driven first: ingest calls `notify_agent_system` right after the pending row
+        let aimail_client_id = st.aimail_client_id.clone().unwrap_or_default();
+        // Event-driven first: ingest calls `notify_aimail_client` right after the pending row
         // commits, so new mail is pushed in ~one DB query instead of waiting out the heartbeat.
         // The heartbeat is the TIMEOUT: keep-alive, lost-notify fallback and the only clock when
         // nothing is happening (its timeout path does NOT query the store).
@@ -3886,8 +4499,8 @@ async fn sse_stream_step(mut st: SseStreamState) -> Option<(SseItem, SseStreamSt
         }
         match st
             .db
-            .list_pending_for_agent_system_budgeted(
-                &agent_system_id,
+            .list_pending_for_aimail_client_budgeted(
+                &aimail_client_id,
                 st.req.limit,
                 st.snapshot_bytes,
             )
@@ -3915,7 +4528,7 @@ async fn sse_stream_step(mut st: SseStreamState) -> Option<(SseItem, SseStreamSt
 /// parameters so tests can inject short periods; the public handler passes
 /// the contract constants.
 /// Retired pull scopes (owner ruling 2026-11-26): per-address and system/domain pull are gone;
-/// the ONLY pull transport is the AgentSystemId aggregate (`/api/v1/agent-system/pending*`).
+/// the ONLY pull transport is the AimailClientId aggregate (`/api/v1/aimail-client/pending*`).
 ///
 /// Kept as a route (not a 404) so an outdated client is told exactly what to do. Webhook PUSH is
 /// untouched — it never went through these paths.
@@ -3926,8 +4539,8 @@ async fn retired_pull_scope() -> (StatusCode, Json<ErrorResponse>) {
             error: "pull_scope_retired".to_string(),
             detail: Some(
                 "the per-address / system-scope pull endpoints were retired: pull via \
-                 POST /api/v1/agent-system/pending (stream/ack siblings) with an agent-scope key \
-                 plus X-Agent-System-Id and X-Aimail-Anchor. Webhook push is unaffected."
+                 POST /api/v1/aimail-client/pending (stream/ack siblings) with an agent-scope key \
+                 plus X-Aimail-Client-Id and X-Aimail-Anchor. Webhook push is unaffected."
                     .to_string(),
             ),
         }),
@@ -3936,11 +4549,10 @@ async fn retired_pull_scope() -> (StatusCode, Json<ErrorResponse>) {
 
 async fn sse_response_scoped(
     state: State<HttpState>,
-    _api_key: crate::core::storage::ApiKeyRecord,
     heartbeat: std::time::Duration,
     life: std::time::Duration,
     client_id: String,
-    agent_system_id: String,
+    aimail_client_id: String,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     // Capacity FIRST: a reconnect storm must be refused cheaply (503) before it allocates the
     // slot, the snapshot or the stream state. The permit rides in the stream state, so an abrupt
@@ -3950,7 +4562,7 @@ async fn sse_response_scoped(
     // different client is 409 without building a stream. Same client
     // (reconnect / rotation) re-acquires and refreshes. Aggregate streams use
     // a synthetic ASID slot (the representative key is not the identity).
-    let slot_key = agent_system_slot_id(&agent_system_id);
+    let slot_key = aimail_client_slot_id(&aimail_client_id);
     if !state.delivery_slot.try_acquire(
         slot_key,
         client_id.as_str(),
@@ -3977,8 +4589,8 @@ async fn sse_response_scoped(
     // Budgeted: the connect snapshot is the only place where "20 rows" can mean hundreds of MB
     // (20 x up to smtp.max_message_size). The rest stays pending and arrives on a later frame.
     let initial = db
-        .list_pending_for_agent_system_budgeted(
-            &agent_system_id,
+        .list_pending_for_aimail_client_budgeted(
+            &aimail_client_id,
             req.limit,
             state.config.http.connect_snapshot_bytes,
         )
@@ -3992,9 +4604,9 @@ async fn sse_response_scoped(
                 }),
             )
         })?;
-    // Aggregate streams wait on the AgentSystem key (pushed on ingest), not on the representative
+    // Aggregate streams wait on the AimailClient key (pushed on ingest), not on the representative
     // address' key: mail for a non-representative member would never wake it.
-    let nkey = crate::core::pending_notifier::NotifyKey::AgentSystem(agent_system_id.clone());
+    let nkey = crate::core::pending_notifier::NotifyKey::AimailClient(aimail_client_id.clone());
     // Snapshot AFTER the connect query: rows already emitted cannot be
     // double-emitted by their own notify.
     let since = notifier.snapshot(&nkey);
@@ -4011,7 +4623,7 @@ async fn sse_response_scoped(
         queue: initial.into_iter().collect(),
         snapshot_bytes: state.config.http.connect_snapshot_bytes,
         _permit: Some(permit),
-        agent_system_id: Some(agent_system_id),
+        aimail_client_id: Some(aimail_client_id),
         guard: SlotGuard::new(state.delivery_slot.clone(), slot_key, client_id.as_str()),
     };
     // Audit: "is the agent connected?" used to be answerable only from the SDK's stderr line, which
@@ -4020,7 +4632,7 @@ async fn sse_response_scoped(
     let initial_count = st.queue.len();
     tracing::info!(
         operation = "stream_opened",
-        agent_system_id = %st.agent_system_id.clone().unwrap_or_default(),
+        aimail_client_id = %st.aimail_client_id.clone().unwrap_or_default(),
         client = %client_id,
         queued = initial_count,
         heartbeat_s = heartbeat.as_secs(),
@@ -4322,7 +4934,7 @@ mod tests {
             body.0
                 .detail
                 .unwrap_or_default()
-                .contains("/api/v1/agent-system/pending"),
+                .contains("/api/v1/aimail-client/pending"),
             "the refusal must point at the surviving transport"
         );
     }
@@ -4334,10 +4946,10 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
             .await
             .unwrap();
-        db.bind_agent_system_address("as-agg", "a@x.com", "sys1")
+        db.bind_aimail_client_address("as-agg", "a@x.com", "sys1")
             .await
             .unwrap();
-        db.bind_agent_system_address("as-agg", "b@x.com", "sys1")
+        db.bind_aimail_client_address("as-agg", "b@x.com", "sys1")
             .await
             .unwrap();
         db.set_address_anchor("a@x.com", &"a".repeat(64))
@@ -4346,11 +4958,8 @@ mod tests {
         seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-1").await;
         seed_pending(&db, "sys1", "a@x.com", "a@x.com", "hello-a").await;
         seed_pending(&db, "sys1", "b@x.com", "b@x.com", "hello-b").await;
-        let key = db.get_api_key_by_email("a@x.com").await.unwrap().unwrap();
-
         let resp = super::sse_response_scoped(
             State(state.clone()),
-            key.clone(),
             Duration::from_secs(5),
             Duration::from_secs(10),
             "agg-1".to_string(),
@@ -4363,12 +4972,11 @@ mod tests {
             "text/event-stream"
         );
 
-        // A different client on the same AgentSystemId is refused while the stream is HELD
+        // A different client on the same AimailClientId is refused while the stream is HELD
         // (single consumer). Asked before consuming the body, because dropping the stream
         // releases the slot.
         let err = super::sse_response_scoped(
             State(state.clone()),
-            key.clone(),
             Duration::from_secs(5),
             Duration::from_secs(10),
             "agg-stranger".to_string(),
@@ -4393,14 +5001,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aggregate_pending_and_ack_stay_inside_the_agent_system() {
+    async fn aggregate_pending_and_ack_stay_inside_the_aimail_client() {
         use axum::extract::{Extension, State};
         let (db, state, _rx, dir) = probe_fixture("agg-pending").await;
         db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
             .await
             .unwrap();
         for (asid, email) in [("as-agg", "a@x.com"), ("as-other", "z@x.com")] {
-            db.bind_agent_system_address(asid, email, "sys1")
+            db.bind_aimail_client_address(asid, email, "sys1")
                 .await
                 .unwrap();
             db.set_address_anchor(email, &"a".repeat(64)).await.unwrap();
@@ -4408,14 +5016,14 @@ mod tests {
         seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-2").await;
         seed_pending(&db, "sys1", "a@x.com", "a@x.com", "mine").await;
         seed_pending(&db, "sys1", "z@x.com", "z@x.com", "theirs").await;
-        let key = db.get_api_key_by_email("a@x.com").await.unwrap().unwrap();
-
         let mut headers = anchor_header(&[("a@x.com", &"a".repeat(64))]);
-        headers.insert("x-agent-system-id", "as-agg".parse().unwrap());
+        headers.insert("x-aimail-client-id", "as-agg".parse().unwrap());
         let req = super::PendingPollRequest { limit: 20 };
-        let listed = super::list_agent_system_pending(
+        let listed = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(key.clone()),
+            Extension(super::ClientPrincipal {
+                client_id: "as-agg".to_string(),
+            }),
             headers.clone(),
             super::ClientId("agg-p".to_string()),
             axum::Json(req),
@@ -4431,26 +5039,28 @@ mod tests {
             .flat_map(|b| b["deliveries"].as_array().unwrap().clone())
             .map(|d| d["id"].as_i64().unwrap())
             .collect();
-        let _acked = super::ack_agent_system_pending(
+        let _acked = super::ack_aimail_client_pending(
             State(state.clone()),
-            Extension(key),
+            Extension(super::ClientPrincipal {
+                client_id: "as-agg".to_string(),
+            }),
             headers,
             axum::Json(super::AckRequest { ids }),
         )
         .await
         .expect("ack");
         assert!(db
-            .list_pending_for_agent_system("as-agg", 20)
+            .list_pending_for_aimail_client("as-agg", 20)
             .await
             .unwrap()
             .is_empty());
         assert_eq!(
-            db.list_pending_for_agent_system("as-other", 20)
+            db.list_pending_for_aimail_client("as-other", 20)
                 .await
                 .unwrap()
                 .len(),
             1,
-            "another AgentSystemId keeps its mail"
+            "another AimailClientId keeps its mail"
         );
         std::fs::remove_dir_all(dir).ok();
     }
@@ -4466,20 +5076,21 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
             .await
             .unwrap();
-        db.bind_agent_system_address("as-agg", "a@x.com", "sys1")
+        db.bind_aimail_client_address("as-agg", "a@x.com", "sys1")
             .await
             .unwrap();
         db.set_address_anchor("a@x.com", &"a".repeat(64))
             .await
             .unwrap();
         seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-slot").await;
-        let key = db.get_api_key_by_email("a@x.com").await.unwrap().unwrap();
         let mut headers = anchor_header(&[("a@x.com", &"a".repeat(64))]);
-        headers.insert("x-agent-system-id", "as-agg".parse().unwrap());
+        headers.insert("x-aimail-client-id", "as-agg".parse().unwrap());
 
-        let _ = super::list_agent_system_pending(
+        let _ = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(key.clone()),
+            Extension(super::ClientPrincipal {
+                client_id: "as-agg".to_string(),
+            }),
             headers.clone(),
             super::ClientId("poll-a".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -4487,9 +5098,11 @@ mod tests {
         .await
         .expect("the holder's first poll takes the slot");
 
-        let err = super::list_agent_system_pending(
+        let err = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(key.clone()),
+            Extension(super::ClientPrincipal {
+                client_id: "as-agg".to_string(),
+            }),
             headers.clone(),
             super::ClientId("poll-b".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -4498,9 +5111,11 @@ mod tests {
         .expect_err("a stranger must be refused while the poll lease is live (C1.5)");
         assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
 
-        let _ = super::list_agent_system_pending(
+        let _ = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(key),
+            Extension(super::ClientPrincipal {
+                client_id: "as-agg".to_string(),
+            }),
             headers,
             super::ClientId("poll-a".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -4510,20 +5125,238 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    fn client_identity_for_test(seed: [u8; 32]) -> (String, ed25519_dalek::SigningKey) {
+        use ed25519_dalek::SigningKey;
+        let signing = SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let mut data = vec![0xed, 0x01];
+        data.extend_from_slice(&public);
+        (format!("z{}", bs58::encode(data).into_string()), signing)
+    }
+
+    #[tokio::test]
+    async fn client_rebind_moves_one_system_and_rejects_multi_without_platform_approval() {
+        use axum::extract::{Extension, State};
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+
+        let (db, state, _rx, dir) = probe_fixture("client-rebind").await;
+        db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
+            .await
+            .unwrap();
+        let (old, old_signing) = client_identity_for_test([11u8; 32]);
+        let (new, new_signing) = client_identity_for_test([12u8; 32]);
+        db.bind_aimail_client_address(&old, "a@x.com", "sys1")
+            .await
+            .unwrap();
+        let rows = db.list_aimail_client_addresses(&old).await.unwrap();
+        let membership = crate::core::client::membership_hash(&rows);
+        let systems = vec!["sys1".to_string()];
+        let ts = crate::core::api::auth::now_ms();
+        let nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
+        let preimage = crate::core::client::client_rebind_preimage(
+            &systems,
+            &membership,
+            &old,
+            &new,
+            &nonce,
+            ts,
+        );
+        let sign = |key: &ed25519_dalek::SigningKey| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.sign(&preimage).to_bytes())
+        };
+        let request = super::ClientRebindRequest {
+            old_client_id: old.clone(),
+            new_client_id: new.clone(),
+            system_ids: systems.clone(),
+            membership_hash: membership.clone(),
+            client_rebind_nonce: nonce.clone(),
+            client_rebind_ts: ts,
+            old_client_proof_signature: sign(&old_signing),
+            new_client_proof_signature: sign(&new_signing),
+        };
+        let result = super::rebind_aimail_client(
+            State(state.clone()),
+            Extension(super::ClientPrincipal {
+                client_id: old.clone(),
+            }),
+            Extension(super::ClientRequestBytes(std::sync::Arc::new(Vec::new()))),
+            axum::http::HeaderMap::new(),
+            "/api/v1/aimail-client/rebind".parse().unwrap(),
+            axum::Json(request.clone()),
+        )
+        .await
+        .expect("single-system rebind");
+        assert_eq!(result.0["status"], "rebound");
+        assert!(db
+            .list_aimail_client_addresses(&old)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_aimail_client_addresses(&new).await.unwrap().len(),
+            1
+        );
+
+        // Two systems require platform approval; without the approval headers the handler refuses.
+        let old2 = new.clone();
+        let (new2, _) = client_identity_for_test([13u8; 32]);
+        db.bind_aimail_client_address("sys2", "b@x.com", "sys2")
+            .await
+            .unwrap();
+        db.bind_aimail_client_address(&old2, "b@x.com", "sys2")
+            .await
+            .unwrap();
+        let rows2 = db.list_aimail_client_addresses(&new).await.unwrap();
+        let membership2 = crate::core::client::membership_hash(&rows2);
+        let systems2 = vec!["sys1".to_string(), "sys2".to_string()];
+        let request2 = super::ClientRebindRequest {
+            old_client_id: new.clone(),
+            new_client_id: new2.clone(),
+            system_ids: systems2,
+            membership_hash: membership2,
+            client_rebind_nonce: aimail_protocol::httpsig::fresh_nonce().unwrap(),
+            client_rebind_ts: crate::core::api::auth::now_ms(),
+            old_client_proof_signature: String::new(),
+            new_client_proof_signature: String::new(),
+        };
+        let err = super::rebind_aimail_client(
+            State(state),
+            Extension(super::ClientPrincipal {
+                client_id: new.clone(),
+            }),
+            Extension(super::ClientRequestBytes(std::sync::Arc::new(Vec::new()))),
+            axum::http::HeaderMap::new(),
+            "/api/v1/aimail-client/rebind".parse().unwrap(),
+            axum::Json(request2),
+        )
+        .await
+        .expect_err("multi-system needs platform approval");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn administrator_can_rebind_after_old_key_loss() {
+        use axum::extract::{Extension, State};
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+
+        let (db, state, _rx, dir) = probe_fixture("admin-rebind").await;
+        db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
+            .await
+            .unwrap();
+        let (old, _) = client_identity_for_test([21u8; 32]);
+        let (new, new_signing) = client_identity_for_test([22u8; 32]);
+        db.bind_aimail_client_address(&old, "a@x.com", "sys1")
+            .await
+            .unwrap();
+        let rows = db.list_aimail_client_addresses(&old).await.unwrap();
+        let membership = crate::core::client::membership_hash(&rows);
+        let systems = vec!["sys1".to_string()];
+        let ts = crate::core::api::auth::now_ms();
+        let nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
+        let preimage = crate::core::client::client_rebind_preimage(
+            &systems,
+            &membership,
+            &old,
+            &new,
+            &nonce,
+            ts,
+        );
+        let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(new_signing.sign(&preimage).to_bytes());
+        let platform_key = crate::core::storage::ApiKeyRecord {
+            id: 42,
+            system_id: "platform".to_string(),
+            email_address: String::new(),
+            key_hash: String::new(),
+            key_prefix: "platform".to_string(),
+            scopes: vec!["platform".to_string()],
+            is_active: true,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+            last_used_at: None,
+            category: "platform".to_string(),
+            activation_code_hash: None,
+            activation_expires_at: None,
+            claimed_at: None,
+        };
+        let result = super::admin_rebind_aimail_client(
+            State(state.clone()),
+            Extension(platform_key),
+            axum::Json(super::AdminClientRebindRequest {
+                old_client_id: old.clone(),
+                new_client_id: new.clone(),
+                system_ids: systems,
+                membership_hash: membership,
+                client_rebind_nonce: nonce,
+                client_rebind_ts: ts,
+                new_client_proof_signature: proof,
+                reason: "old key lost; approved break-glass".to_string(),
+            }),
+        )
+        .await
+        .expect("admin recovery");
+        assert_eq!(result.0["status"], "rebound");
+        assert!(db
+            .list_aimail_client_addresses(&old)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_aimail_client_addresses(&new).await.unwrap().len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn client_can_leave_a_member_without_deleting_address_state() {
+        use axum::extract::{Extension, State};
+        let (db, state, _rx, dir) = probe_fixture("client-leave").await;
+        db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
+            .await
+            .unwrap();
+        let owner = "z6MkLeaveClient";
+        db.bind_aimail_client_address(owner, "a@x.com", "sys1")
+            .await
+            .unwrap();
+        let left = super::leave_aimail_client(
+            State(state.clone()),
+            Extension(super::ClientPrincipal {
+                client_id: owner.to_string(),
+            }),
+            axum::Json(super::ClientLeaveRequest {
+                address: "a@x.com".to_string(),
+                system_id: "sys1".to_string(),
+            }),
+        )
+        .await
+        .expect("leave");
+        assert_eq!(left.0["status"], "left");
+        assert!(db
+            .list_aimail_client_addresses(owner)
+            .await
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn aggregate_stream_is_woken_by_ingest_not_by_the_clock() {
-        // The whole point of the AgentSystem notify key: a stream sitting on a 30 s heartbeat must
+        // The whole point of the AimailClient notify key: a stream sitting on a 30 s heartbeat must
         // hand the mail over as soon as ingest commits it, not on the next tick.
         use super::{sse_stream_step, SseStreamState};
         use crate::core::api::types::SlotGuard;
         use crate::core::pending_notifier::{NotifyKey, PendingNotifier};
 
         let (db, state, _rx, dir) = probe_fixture("sse-wake").await;
-        db.bind_agent_system_address("as-wake", "w@test.local", "shared_addr_1")
+        db.bind_aimail_client_address("as-wake", "w@test.local", "shared_addr_1")
             .await
             .unwrap();
         let notifier = PendingNotifier::global();
-        let key = NotifyKey::AgentSystem("as-wake".to_string());
+        let key = NotifyKey::AimailClient("as-wake".to_string());
         let since = notifier.snapshot(&key);
 
         let st = SseStreamState {
@@ -4538,7 +5371,7 @@ mod tests {
             queue: std::collections::VecDeque::new(),
             snapshot_bytes: 32 * 1024,
             _permit: None,
-            agent_system_id: Some("as-wake".to_string()),
+            aimail_client_id: Some("as-wake".to_string()),
             guard: SlotGuard::new(state.delivery_slot.clone(), 1, "wake-test"),
         };
 
@@ -4554,7 +5387,7 @@ mod tests {
         )
         .await
         .unwrap();
-        notifier.notify_agent_system("as-wake");
+        notifier.notify_aimail_client("as-wake");
 
         let (item, _st) = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
             .await
@@ -5752,7 +6585,7 @@ mod anchor_enforcement_tests {
     }
 
     async fn seed(db: &Database) {
-        db.bind_agent_system_address("as-1", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-1", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("a@example.com", &hash('a'))
@@ -5773,7 +6606,7 @@ mod anchor_enforcement_tests {
     #[tokio::test]
     async fn refuses_an_address_whose_activation_registered_no_anchor() {
         let db = temp_db();
-        db.bind_agent_system_address("as-1", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-1", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         // No set_address_anchor: the address could be moved by editing the binding file.
@@ -5803,7 +6636,7 @@ mod anchor_enforcement_tests {
     async fn refuses_when_one_address_of_the_group_is_missing_from_the_claims() {
         let db = temp_db();
         seed(&db).await;
-        db.bind_agent_system_address("as-1", "b@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-1", "b@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("b@example.com", &hash('b'))
@@ -5848,7 +6681,7 @@ mod anchor_enforcement_tests {
     async fn accepts_a_pull_that_proves_every_anchor() {
         let db = temp_db();
         seed(&db).await;
-        db.bind_agent_system_address("as-1", "b@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-1", "b@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("b@example.com", &hash('b'))

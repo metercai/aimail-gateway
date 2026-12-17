@@ -13,8 +13,6 @@ use crate::core::config::Config;
 use crate::core::errors::{AppError, AppResult};
 use crate::core::storage::ApiKeyParams;
 use hex;
-use rand::Rng;
-
 pub fn spawn_smtp<H: mailin::Handler + Clone + Send + 'static>(
     http_state: &HttpState,
     handler: H,
@@ -289,6 +287,24 @@ pub async fn setup_admin_key(
     system_store: std::sync::Arc<dyn crate::core::strategy::SystemStore>,
     provision_system_key: bool,
 ) -> crate::core::errors::AppResult<AdminKeys> {
+    setup_admin_key_with_credentials(db, config, system_store, provision_system_key, None, None)
+        .await
+}
+
+/// Like [`setup_admin_key`], but uses caller-provided admin/system credentials
+/// when present instead of minting random ones.
+///
+/// The Advanced/standalone target derives both credentials from its ServiceDID.
+/// Supplying them here keeps the existing API-key persistence/announcement flow
+/// unchanged while removing the independent random deployment root.
+pub async fn setup_admin_key_with_credentials(
+    db: &crate::core::storage::Database,
+    config: &crate::core::config::Config,
+    system_store: std::sync::Arc<dyn crate::core::strategy::SystemStore>,
+    provision_system_key: bool,
+    provided_admin_key: Option<&str>,
+    provided_system_key: Option<&str>,
+) -> crate::core::errors::AppResult<AdminKeys> {
     let db_arc = std::sync::Arc::new(db.clone());
     let factory = crate::core::factory::EnvFactory::new(db_arc, system_store);
 
@@ -324,9 +340,10 @@ pub async fn setup_admin_key(
             "Admin key already exists, skipping bootstrap"
         );
     } else {
-        let mut rng = rand::thread_rng();
-        let raw_bytes: [u8; 32] = rng.gen();
-        let raw_key = hex::encode(raw_bytes);
+        let raw_key = match provided_admin_key {
+            Some(key) if !key.trim().is_empty() => key.trim().to_string(),
+            _ => mint_api_key().0,
+        };
         let key_hash =
             crate::core::api::seal::store_hash(&crate::core::api::auth::sha256_hex(&raw_key));
         let key_prefix = &raw_key[..8];
@@ -363,7 +380,14 @@ pub async fn setup_admin_key(
             .await
             .map_err(|e| AppError::Internal(format!("check system key: {e}")))?;
         if existing_system.is_empty() {
-            let (raw_system_key, system_prefix) = mint_api_key();
+            let (raw_system_key, system_prefix) = match provided_system_key {
+                Some(key) if !key.trim().is_empty() => {
+                    let key = key.trim().to_string();
+                    let prefix = key[..key.len().min(8)].to_string();
+                    (key, prefix)
+                }
+                _ => mint_api_key(),
+            };
             factory
                 .create_api_key(ApiKeyParams::new(
                     &bootstrap_id,

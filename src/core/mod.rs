@@ -1,6 +1,7 @@
 pub mod anchor;
 pub mod api;
 pub mod cli;
+pub mod client;
 pub mod config;
 pub mod did;
 pub mod did_auth;

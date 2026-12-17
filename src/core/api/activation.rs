@@ -443,21 +443,40 @@ pub async fn activate_address_handler(
         .get("email_address")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let agent_system_id = headers
-        .get("x-agent-system-id")
+    let aimail_client_id = headers
+        .get("x-aimail-client-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| {
             !v.is_empty()
-                && v.len() <= 80
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && v.len() <= 512
+                && v.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.'
+                })
         })
         .map(str::to_string);
+    let Some(aimail_client_id) = aimail_client_id else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "X-Aimail-Client-Id is required".to_string(),
+                detail: None,
+            }),
+        ));
+    };
+    let Some(aimail_client_id) = crate::core::client::canonical_client_id(&aimail_client_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "X-Aimail-Client-Id must be a client did:key".to_string(),
+                detail: None,
+            }),
+        ));
+    };
     // Read the code's system before activation consumes it. This is returned
     // as `system_id` (GatewaySystemId) even when the client did not send an
-    // AgentSystemId, so every activation path carries the ownership key.
-    let agent_system_sid = {
+    // AimailClientId, so every activation path carries the ownership key.
+    let aimail_client_sid = {
         let h = crate::core::api::auth::sha256_hex(code);
         state
             .factories
@@ -470,6 +489,117 @@ pub async fn activate_address_handler(
             .flatten()
             .map(|(sid, _)| sid)
     };
+    let legacy_did_api = body
+        .get("did_api")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let legacy_anchor_id = body
+        .get("anchor_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let legacy_client_proof_signature = body
+        .get("client_proof_signature")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let legacy_client_proof_ts = body
+        .get("client_proof_ts")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let legacy_client_proof_nonce = body
+        .get("client_proof_nonce")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let Some(legacy_system_id) = aimail_client_sid.as_deref() else {
+        record_activation_failure(ip);
+        return Err((
+            StatusCode::GONE,
+            Json(ErrorResponse {
+                error: "invalid or expired activation code".to_string(),
+                detail: None,
+            }),
+        ));
+    };
+    if legacy_client_proof_signature.is_empty()
+        || legacy_client_proof_nonce.is_empty()
+        || legacy_client_proof_ts == 0
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client membership proof is required".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let legacy_now_secs = chrono::Utc::now().timestamp();
+    if (legacy_now_secs - legacy_client_proof_ts).abs() > 300 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client membership proof timestamp is outside the window".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let legacy_code_hash = crate::core::api::auth::sha256_hex(code);
+    if !crate::core::client::verify_client_join_proof(
+        legacy_system_id,
+        &aimail_client_id,
+        email,
+        &legacy_did_api,
+        &legacy_code_hash,
+        &legacy_anchor_id,
+        &legacy_client_proof_nonce,
+        legacy_client_proof_ts,
+        &legacy_client_proof_signature,
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "client membership proof does not verify".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let legacy_now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let legacy_consumed = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .consume_did_nonce(
+            &aimail_client_id,
+            &legacy_client_proof_nonce,
+            legacy_now_ms,
+            600_000,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    if !legacy_consumed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "replay_detected".to_string(),
+                detail: Some("client membership nonce already used".to_string()),
+            }),
+        ));
+    }
     let email_domain = email.rsplit('@').next().unwrap_or("");
     if !email_domain.is_empty() {
         // Domain-anchor lookup mirrors register_address: non-shared keys
@@ -544,33 +674,31 @@ pub async fn activate_address_handler(
 
     clear_activation_limit(ip);
 
-    if let (Some(agent_system_id), Some(system_id)) =
-        (agent_system_id.as_deref(), agent_system_sid.as_deref())
-    {
+    if let Some(system_id) = aimail_client_sid.as_deref() {
         state
             .factories
             .email
             .env_factory
             .db
-            .bind_agent_system_address(agent_system_id, email, system_id)
+            .bind_aimail_client_address(&aimail_client_id, email, system_id)
             .await
             .map_err(|e| {
                 tracing::warn!(
-                    operation = "agent_system_bind_failed",
-                    agent_system_id = %agent_system_id,
+                    operation = "aimail_client_bind_failed",
+                    aimail_client_id = %aimail_client_id,
                     %e,
-                    "activation succeeded but AgentSystemId ownership bind failed"
+                    "activation succeeded but AimailClientId ownership bind failed"
                 )
             })
             .map(|_| {
                 // Counterpart of the warn above: until now "did the address actually join the
-                // AgentSystemId?" could only be inferred from the api_keys table.
+                // AimailClientId?" could only be inferred from the api_keys table.
                 tracing::info!(
-                    operation = "agent_system_bound",
-                    agent_system_id = %agent_system_id,
+                    operation = "aimail_client_bound",
+                    aimail_client_id = %aimail_client_id,
                     email = %email,
                     system_id = %system_id,
-                    "address bound to an AgentSystemId"
+                    "address bound to an AimailClientId"
                 )
             })
             .ok();
@@ -578,8 +706,8 @@ pub async fn activate_address_handler(
 
     let body = Json(serde_json::json!({
         "status": "activated", "raw_key": raw_key, "api_key_id": api_key_id, "email_address": email,
-        "system_id": agent_system_sid.as_deref().unwrap_or(""),
-        "agent_system_id": agent_system_id,
+        "system_id": aimail_client_sid.as_deref().unwrap_or(""),
+        "aimail_client_id": aimail_client_id,
     }));
     Ok((StatusCode::OK, body))
 }
@@ -868,6 +996,48 @@ pub async fn activate_address_code_compat_handler(
             None,
         ));
     }
+    let client_claim = headers
+        .get("x-aimail-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 512
+                && v.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.'
+                })
+        })
+        .map(str::to_string);
+    let Some(client_claim) = client_claim else {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "X-Aimail-Client-Id is required",
+            None,
+        ));
+    };
+    let Some(client_claim) = crate::core::client::canonical_client_id(&client_claim) else {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "X-Aimail-Client-Id must be a client did:key",
+            None,
+        ));
+    };
+    let client_proof_signature = body
+        .get("client_proof_signature")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let client_proof_ts = body
+        .get("client_proof_ts")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let client_proof_nonce = body
+        .get("client_proof_nonce")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
 
     // ── M2 DID issuance inputs ────────────────────────────────────────────────
     // A caller that brings a DID must prove it controls it, over a preimage that pins the code,
@@ -1075,6 +1245,75 @@ pub async fn activate_address_code_compat_handler(
             None,
         ));
     }
+    if !client_claim.is_empty() {
+        let client_id = client_claim.as_str();
+        {
+            if client_proof_signature.is_empty()
+                || client_proof_nonce.is_empty()
+                || client_proof_ts == 0
+            {
+                return Err(activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "client membership requires client_proof_signature, client_proof_nonce and client_proof_ts",
+                    None,
+                ));
+            }
+            if (chrono::Utc::now().timestamp() - client_proof_ts).abs() > 300 {
+                return Err(activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "client membership proof timestamp is outside the window",
+                    None,
+                ));
+            }
+            if client_proof_nonce.len() > 128 {
+                return Err(activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "client membership nonce is too long",
+                    None,
+                ));
+            }
+            let code_hash = crate::core::api::auth::sha256_hex(code);
+            if !crate::core::client::verify_client_join_proof(
+                &sid,
+                client_id,
+                &email,
+                &did_api,
+                &code_hash,
+                &anchor_id,
+                &client_proof_nonce,
+                client_proof_ts,
+                &client_proof_signature,
+            ) {
+                return Err(activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "client membership proof does not verify",
+                    None,
+                ));
+            }
+            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+            let consumed = state
+                .factories
+                .email
+                .env_factory
+                .db
+                .consume_did_nonce(client_id, &client_proof_nonce, now_ms, 600_000)
+                .await
+                .map_err(|e| {
+                    activation_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "database error",
+                        Some(e.to_string()),
+                    )
+                })?;
+            if !consumed {
+                return Err(activation_error(
+                    StatusCode::CONFLICT,
+                    "replay_detected",
+                    Some("client membership nonce already used".to_string()),
+                ));
+            }
+        }
+    }
     // A live agent key for the same address means this redemption rotates it.
     let already_active = state
         .factories
@@ -1094,40 +1333,41 @@ pub async fn activate_address_code_compat_handler(
     )
     .await
     .map_err(|e| activation_error(e.status(), "activation failed", Some(e.to_string())))?;
-    let agent_system_id = headers
-        .get("x-agent-system-id")
+    let aimail_client_id = headers
+        .get("x-aimail-client-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| {
             !v.is_empty()
-                && v.len() <= 80
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && v.len() <= 512
+                && v.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.'
+                })
         })
         .map(str::to_string);
-    if let Some(agent_system_id) = agent_system_id.as_deref() {
+    if let Some(aimail_client_id) = aimail_client_id.as_deref() {
         state
             .factories
             .email
             .env_factory
             .db
-            .bind_agent_system_address(agent_system_id, &email, &sid)
+            .bind_aimail_client_address(aimail_client_id, &email, &sid)
             .await
             .map_err(|e| {
                 tracing::warn!(
-                    operation = "agent_system_bind_failed",
-                    agent_system_id = %agent_system_id,
+                    operation = "aimail_client_bind_failed",
+                    aimail_client_id = %aimail_client_id,
                     %e,
-                    "activation succeeded but AgentSystemId ownership bind failed"
+                    "activation succeeded but AimailClientId ownership bind failed"
                 )
             })
             .map(|_| {
                 tracing::info!(
-                    operation = "agent_system_bound",
-                    agent_system_id = %agent_system_id,
+                    operation = "aimail_client_bound",
+                    aimail_client_id = %aimail_client_id,
                     email = %email,
                     system_id = %sid,
-                    "address bound to an AgentSystemId"
+                    "address bound to an AimailClientId"
                 )
             })
             .ok();
@@ -1229,6 +1469,7 @@ pub async fn activate_address_code_compat_handler(
                         chain_sdk::AnchorCreateOptions {
                             subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
                             public_payload: None,
+                            service_id: None,
                         },
                     )
                     .await
@@ -1288,6 +1529,7 @@ pub async fn activate_address_code_compat_handler(
                             chain_sdk::AnchorCreateOptions {
                                 subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
                                 public_payload: None,
+                                service_id: None,
                             },
                         )
                         .await
@@ -1349,6 +1591,7 @@ pub async fn activate_address_code_compat_handler(
                         public_payload: Some(
                             serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did}),
                         ),
+                        service_id: None,
                     },
                 )
                 .await
@@ -1390,7 +1633,7 @@ pub async fn activate_address_code_compat_handler(
             "email_address": email,
             "kind": if already_active { "rotation" } else { "new" },
             "expires_at": expires_at,
-            "agent_system_id": agent_system_id,
+            "aimail_client_id": aimail_client_id,
             "manager_address": manager_address,
             // Echo what the gateway now holds, so a client can confirm the registration instead of
             // assuming it (and so a re-anchor is observable in the response).

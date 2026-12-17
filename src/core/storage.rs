@@ -1,6 +1,6 @@
 //! SQLite storage layer — connection pool, schema, and CRUD operations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -22,23 +22,23 @@ use crate::core::whitelist::{is_whitelisted_wildcard, WhitelistCache};
 /// Cached domain lookups: `domain -> (fetched_at, record)`.
 pub type DomainCacheMap = Arc<RwLock<HashMap<String, (Instant, Option<SystemDomainRecord>)>>>;
 
-/// One AgentSystemId's anchor witnesses: `(address, Some(anchor_id) | None)`.
+/// One AimailClientId's anchor witnesses: `(address, Some(anchor_id) | None)`.
 pub type AnchorWitnesses = Arc<Vec<(String, Option<String>)>>;
 
-/// Per-AgentSystemId anchor witnesses: `(insertion seq, witnesses)`.
+/// Per-AimailClientId anchor witnesses: `(insertion seq, witnesses)`.
 ///
 /// `enforce_anchor_binding` runs on EVERY aggregate pull — SSE connect, every long-poll round and
 /// every ack — and the pull loop is the gateway's steady-state traffic. The witness set only changes
-/// when a writer touches `address_anchor` or `agent_system_addresses` (activation / re-anchoring /
+/// when a writer touches `address_anchor` or `aimail_client_addresses` (activation / re-anchoring /
 /// unbinding), and those writers PATCH the cached entry in place instead of dropping it, so an
 /// activation costs no re-read at all.
 ///
-/// Bounded: a gateway that served many AgentSystemIds over its lifetime must not keep growing, so the
+/// Bounded: a gateway that served many AimailClientIds over its lifetime must not keep growing, so the
 /// map is capped and the oldest INSERTION is evicted on overflow. The hot path never takes the write
 /// lock (no hit-refresh), so eviction is approximate-LRU; a miss costs one indexed statement.
 pub type AnchorCacheMap = Arc<RwLock<HashMap<String, (u64, AnchorWitnesses)>>>;
 
-/// Upper bound on cached witness sets (see [`AnchorCacheMap`]). One entry per AgentSystemId that has
+/// Upper bound on cached witness sets (see [`AnchorCacheMap`]). One entry per AimailClientId that has
 /// actually pulled; a 3-address group is ~200 B, so the cap is well under 1 MiB even for a gateway
 /// that has rotated through thousands of agents.
 pub const ANCHOR_CACHE_MAX: usize = 4096;
@@ -53,7 +53,7 @@ pub struct Database {
     pub whitelist_cache: Arc<WhitelistCache>,
     /// Domain lookup cache.
     pub domain_cache: DomainCacheMap,
-    /// Anchor witnesses per AgentSystemId (see [`AnchorCacheMap`]).
+    /// Anchor witnesses per AimailClientId (see [`AnchorCacheMap`]).
     pub anchor_cache: AnchorCacheMap,
     /// Monotonic insertion counter for the approximate-LRU eviction of `anchor_cache`.
     anchor_cache_seq: Arc<AtomicU64>,
@@ -540,18 +540,49 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         -- without this index that half of the OR was a full table scan.
         CREATE INDEX IF NOT EXISTS idx_api_keys_system_id ON api_keys(system_id, is_active);
 
-        -- AgentSystemId aggregation ownership: one address belongs to exactly
-        -- one local Agent-system instance. Re-activation by another instance
+        -- AimailClientId aggregation ownership: one address belongs to exactly
+        -- one local AIMail Client instance. Re-activation by another instance
         -- transfers ownership (upsert on address), while the SSE/pending query
-        -- is scoped by agent_system_id.
-        CREATE TABLE IF NOT EXISTS agent_system_addresses (
+        -- is scoped by aimail_client_id.
+        CREATE TABLE IF NOT EXISTS aimail_client_addresses (
             address          TEXT PRIMARY KEY,
-            agent_system_id  TEXT NOT NULL,
+            aimail_client_id  TEXT NOT NULL,
             system_id        TEXT NOT NULL,
             created_at       TEXT NOT NULL DEFAULT (datetime('now'))
         );
-        CREATE INDEX IF NOT EXISTS idx_agent_system_addresses_owner
-            ON agent_system_addresses(agent_system_id);
+        CREATE INDEX IF NOT EXISTS idx_aimail_client_addresses_owner
+            ON aimail_client_addresses(aimail_client_id);
+
+        -- Address transfer audit: a valid activation code may move an existing member.
+        CREATE TABLE IF NOT EXISTS aimail_client_transfers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            address TEXT NOT NULL,
+            old_client_id TEXT NOT NULL,
+            new_client_id TEXT NOT NULL,
+            system_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        -- Client member-leave audit (no DID/anchor material is deleted).
+        CREATE TABLE IF NOT EXISTS aimail_client_leaves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            aimail_client_id TEXT NOT NULL,
+            address TEXT NOT NULL,
+            system_id TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        -- Client rebind audit (old/new client id, member systems, hash, approver).
+        CREATE TABLE IF NOT EXISTS aimail_client_rebinds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            old_client_id TEXT NOT NULL,
+            new_client_id TEXT NOT NULL,
+            system_ids TEXT NOT NULL,
+            membership_hash TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
 
         -- Remaining tables
         CREATE TABLE IF NOT EXISTS activation_codes (
@@ -1853,19 +1884,19 @@ impl<'a> ApiKeyParams<'a> {
 }
 
 impl Database {
-    /// Bind an address to the local AgentSystemId that activated it.
-    pub async fn bind_agent_system_address(
+    /// Bind an address to the local AimailClientId that activated it.
+    pub async fn bind_aimail_client_address(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
         address: &str,
         system_id: &str,
     ) -> AppResult<()> {
-        let id = agent_system_id.trim().to_string();
+        let id = aimail_client_id.trim().to_string();
         let cache_key = id.clone(); // survives the closure move; the group we patch
         let addr = address.trim().to_lowercase();
         let bind_addr = addr.clone();
         let sid = system_id.trim().to_string();
-        // The address may be TRANSFERRED from another AgentSystemId (upsert on the address PK), in
+        // The address may be TRANSFERRED from another AimailClientId (upsert on the address PK), in
         // which case both groups' witness sets change.
         let previous_owner: Option<String> = self
             .call(move |conn| {
@@ -1873,19 +1904,29 @@ impl Database {
                 let addr_for_read = addr.clone();
                 let previous = conn
                     .query_row(
-                        "SELECT agent_system_id FROM agent_system_addresses WHERE address = ?1",
+                        "SELECT aimail_client_id FROM aimail_client_addresses WHERE address = ?1",
                         params![addr_for_read],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?;
                 conn.execute(
-                    "INSERT INTO agent_system_addresses (address, agent_system_id, system_id)
+                    "INSERT INTO aimail_client_addresses (address, aimail_client_id, system_id)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(address) DO UPDATE SET
-                       agent_system_id = excluded.agent_system_id,
+                       aimail_client_id = excluded.aimail_client_id,
                        system_id = excluded.system_id",
                     params![addr, id_for_write, sid],
                 )?;
+                if let Some(previous_owner) = previous.as_deref() {
+                    if previous_owner != id_for_write {
+                        conn.execute(
+                            "INSERT INTO aimail_client_transfers
+                             (address, old_client_id, new_client_id, system_id)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![addr, previous_owner, id_for_write, sid],
+                        )?;
+                    }
+                }
                 Ok(previous)
             })
             .await?;
@@ -1901,11 +1942,129 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically move every member row of `old_client_id` to `new_client_id`.
+    ///
+    /// The transaction re-reads the old rows and rejects any membership change or duplicate new
+    /// client membership; address DIDs, anchors, systems and pending mail are untouched.
+    pub async fn rebind_aimail_client_addresses(
+        &self,
+        old_client_id: &str,
+        new_client_id: &str,
+        system_ids: &[String],
+        membership_hash: &str,
+        actor: &str,
+    ) -> AppResult<u64> {
+        let old = old_client_id.trim().to_string();
+        let new = new_client_id.trim().to_string();
+        let mut wanted_systems: Vec<String> = system_ids
+            .iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        wanted_systems.sort();
+        wanted_systems.dedup();
+        let expected_hash = membership_hash.trim().to_string();
+        let actor = actor.trim().to_string();
+        self.call_tx(move |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT address, system_id FROM aimail_client_addresses
+                 WHERE aimail_client_id = ?1 ORDER BY address",
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map(params![&old], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Err(AppError::NotFound("old client has no members".to_string()));
+            }
+            if crate::core::client::membership_hash(&rows) != expected_hash {
+                return Err(AppError::Conflict(
+                    "membership hash no longer matches the client".to_string(),
+                ));
+            }
+            let actual_systems: Vec<String> = rows
+                .iter()
+                .map(|(_, system_id)| system_id.trim().to_string())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if actual_systems != wanted_systems {
+                return Err(AppError::Conflict(
+                    "system_ids do not match the client membership".to_string(),
+                ));
+            }
+            let new_members: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM aimail_client_addresses WHERE aimail_client_id = ?1",
+                params![&new],
+                |r| r.get(0),
+            )?;
+            if new_members > 0 {
+                return Err(AppError::Conflict(
+                    "new client already has members".to_string(),
+                ));
+            }
+            let moved = tx.execute(
+                "UPDATE aimail_client_addresses SET aimail_client_id = ?1
+                 WHERE aimail_client_id = ?2",
+                params![&new, &old],
+            )?;
+            if moved != rows.len() {
+                return Err(AppError::Internal(
+                    "client membership changed during rebind".to_string(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO aimail_client_rebinds
+                 (old_client_id, new_client_id, system_ids, membership_hash, actor)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&old, &new, actual_systems.join(","), &expected_hash, &actor],
+            )?;
+            Ok(moved as u64)
+        })
+        .await
+    }
+
+    /// Remove one member from a client. Address DID/anchor/API-key state is deliberately untouched.
+    pub async fn leave_aimail_client_member(
+        &self,
+        aimail_client_id: &str,
+        address: &str,
+        system_id: &str,
+        actor: &str,
+    ) -> AppResult<bool> {
+        let client = aimail_client_id.trim().to_string();
+        let address = address.trim().to_lowercase();
+        let system_id = system_id.trim().to_string();
+        let actor = actor.trim().to_string();
+        let cache_address = address.clone();
+        let removed = self
+            .call_tx(move |tx| {
+                let changed = tx.execute(
+                    "DELETE FROM aimail_client_addresses
+                     WHERE aimail_client_id = ?1 AND address = ?2 AND system_id = ?3",
+                    params![&client, &address, &system_id],
+                )?;
+                if changed > 0 {
+                    tx.execute(
+                        "INSERT INTO aimail_client_leaves
+                         (aimail_client_id, address, system_id, actor)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![&client, &address, &system_id, &actor],
+                    )?;
+                }
+                Ok(changed > 0)
+            })
+            .await?;
+        if removed {
+            self.anchor_cache_remove_address(aimail_client_id, cache_address.as_str());
+        }
+        Ok(removed)
+    }
+
     /// Remove the ASID ownership row for an address once its LAST active
     /// agent key is gone. Re-activation by another instance still upserts the
     /// row; this only cleans up after deregistration so a deleted address can
     /// never keep receiving aggregate deliveries.
-    pub async fn remove_agent_system_address_if_unowned(
+    pub async fn remove_aimail_client_address_if_unowned(
         &self,
         system_id: &str,
         address: &str,
@@ -1916,14 +2075,14 @@ impl Database {
             .call(move |conn| {
                 let owner = conn
                     .query_row(
-                        "SELECT agent_system_id FROM agent_system_addresses
+                        "SELECT aimail_client_id FROM aimail_client_addresses
                          WHERE system_id = ?1 AND address = ?2",
                         params![&sid, &addr],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?;
                 let n = conn.execute(
-                    "DELETE FROM agent_system_addresses
+                    "DELETE FROM aimail_client_addresses
                      WHERE system_id = ?1 AND address = ?2
                        AND NOT EXISTS (
                          SELECT 1 FROM api_keys
@@ -1943,16 +2102,16 @@ impl Database {
         Ok(removed_owner.is_some())
     }
 
-    /// Addresses owned by one AgentSystemId on this gateway.
-    pub async fn list_agent_system_addresses(
+    /// Addresses owned by one AimailClientId on this gateway.
+    pub async fn list_aimail_client_addresses(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
     ) -> AppResult<Vec<(String, String)>> {
-        let id = agent_system_id.trim().to_string();
+        let id = aimail_client_id.trim().to_string();
         self.call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT address, system_id FROM agent_system_addresses
-                 WHERE agent_system_id = ?1 ORDER BY address",
+                "SELECT address, system_id FROM aimail_client_addresses
+                 WHERE aimail_client_id = ?1 ORDER BY address",
             )?;
             let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let mut out = Vec::new();
@@ -1989,7 +2148,7 @@ impl Database {
                 // Not bound yet (activation order) ⇒ nothing cached for it; the bind patches.
                 let asid = conn
                     .query_row(
-                        "SELECT agent_system_id FROM agent_system_addresses WHERE address = ?1",
+                        "SELECT aimail_client_id FROM aimail_client_addresses WHERE address = ?1",
                         params![email],
                         |r| r.get::<_, String>(0),
                     )
@@ -2423,9 +2582,9 @@ impl Database {
 
     /// Which local agent instance owns this address (`None` = not bound anywhere).
     ///
-    /// One primary-key lookup on `agent_system_addresses`; the ingest path uses it to wake the
+    /// One primary-key lookup on `aimail_client_addresses`; the ingest path uses it to wake the
     /// AGGREGATE stream that can actually serve the mail (per-address notifier keys cannot).
-    pub async fn agent_system_id_for_address(&self, address: &str) -> AppResult<Option<String>> {
+    pub async fn aimail_client_id_for_address(&self, address: &str) -> AppResult<Option<String>> {
         let addr = address.trim().to_lowercase();
         if addr.is_empty() {
             return Ok(None);
@@ -2433,7 +2592,7 @@ impl Database {
         self.call(move |conn| {
             let asid = conn
                 .query_row(
-                    "SELECT agent_system_id FROM agent_system_addresses WHERE address = ?1",
+                    "SELECT aimail_client_id FROM aimail_client_addresses WHERE address = ?1",
                     params![addr],
                     |r| r.get::<_, String>(0),
                 )
@@ -2443,21 +2602,21 @@ impl Database {
         .await
     }
 
-    /// Cached view of [`Self::list_agent_system_address_anchors`] — the hot path's accessor.
+    /// Cached view of [`Self::list_aimail_client_address_anchors`] — the hot path's accessor.
     ///
     /// A hit costs one `RwLock` read + an `Arc` clone (no pool, no query); a miss costs one indexed
     /// statement on the blocking pool and stores the result.
-    pub async fn agent_system_address_anchors_cached(
+    pub async fn aimail_client_address_anchors_cached(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
     ) -> AppResult<AnchorWitnesses> {
-        let key = agent_system_id.trim().to_string();
+        let key = aimail_client_id.trim().to_string();
         if let Ok(cache) = self.anchor_cache.read() {
             if let Some((_, hit)) = cache.get(&key) {
                 return Ok(hit.clone());
             }
         }
-        let rows = Arc::new(self.list_agent_system_address_anchors(&key).await?);
+        let rows = Arc::new(self.list_aimail_client_address_anchors(&key).await?);
         self.anchor_cache_store(key, rows.clone());
         Ok(rows)
     }
@@ -2485,11 +2644,11 @@ impl Database {
     /// A brand-new address in an EXISTING group does change what that group must prove (the strict
     /// rule demands an anchor for every bound address), so the entry is patched rather than ignored —
     /// patching keeps it correct without the 30 µs re-read an invalidation would cause.
-    fn anchor_cache_add_address(&self, agent_system_id: &str, address: &str) {
+    fn anchor_cache_add_address(&self, aimail_client_id: &str, address: &str) {
         let Ok(mut cache) = self.anchor_cache.write() else {
             return;
         };
-        let Some((_, entry)) = cache.get_mut(agent_system_id.trim()) else {
+        let Some((_, entry)) = cache.get_mut(aimail_client_id.trim()) else {
             return; // not cached ⇒ the next pull reads the truth
         };
         let rows = Arc::make_mut(entry);
@@ -2505,11 +2664,11 @@ impl Database {
     ///
     /// When the entry does not know the address at all, the cache and the DB have drifted apart —
     /// drop the entry (one re-read) rather than guess.
-    fn anchor_cache_set_anchor(&self, agent_system_id: &str, address: &str, anchor: &str) {
+    fn anchor_cache_set_anchor(&self, aimail_client_id: &str, address: &str, anchor: &str) {
         let Ok(mut cache) = self.anchor_cache.write() else {
             return;
         };
-        let key = agent_system_id.trim();
+        let key = aimail_client_id.trim();
         let Some((_, entry)) = cache.get_mut(key) else {
             return;
         };
@@ -2524,11 +2683,11 @@ impl Database {
     }
 
     /// Remove one address from a cached group (unbind). Entry without it ⇒ drop it (drift).
-    fn anchor_cache_remove_address(&self, agent_system_id: &str, address: &str) {
+    fn anchor_cache_remove_address(&self, aimail_client_id: &str, address: &str) {
         let Ok(mut cache) = self.anchor_cache.write() else {
             return;
         };
-        let key = agent_system_id.trim();
+        let key = aimail_client_id.trim();
         let Some((_, entry)) = cache.get_mut(key) else {
             return;
         };
@@ -2542,23 +2701,23 @@ impl Database {
         }
     }
 
-    /// Every address of an AgentSystemId WITH its registered anchor (`None` = never registered).
+    /// Every address of an AimailClientId WITH its registered anchor (`None` = never registered).
     ///
     /// ONE statement on purpose: this feeds the per-pull anchor enforcement (§7.1), which runs on
     /// every SSE connect, every long-poll and every ack — a second round-trip here would double the
-    /// hot path's DB cost. Both sides are indexed: the `agent_system_addresses(agent_system_id)`
+    /// hot path's DB cost. Both sides are indexed: the `aimail_client_addresses(aimail_client_id)`
     /// index bounds the scan, and `address_anchor.email_address` is the primary key of the join.
-    pub async fn list_agent_system_address_anchors(
+    pub async fn list_aimail_client_address_anchors(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
     ) -> AppResult<Vec<(String, Option<String>)>> {
-        let id = agent_system_id.trim().to_string();
+        let id = aimail_client_id.trim().to_string();
         self.call(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT a.address, m.anchor_id
-                 FROM agent_system_addresses a
+                 FROM aimail_client_addresses a
                  LEFT JOIN address_anchor m ON m.email_address = lower(a.address)
-                 WHERE a.agent_system_id = ?1 ORDER BY a.address",
+                 WHERE a.aimail_client_id = ?1 ORDER BY a.address",
             )?;
             let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let mut out = Vec::new();
@@ -2570,16 +2729,16 @@ impl Database {
         .await
     }
 
-    /// Anchor identifiers for every address of an AgentSystemId (only the ones registered).
+    /// Anchor identifiers for every address of an AimailClientId (only the ones registered).
     ///
-    /// Thin filter over [`Self::list_agent_system_address_anchors`] so there is exactly one SQL
+    /// Thin filter over [`Self::list_aimail_client_address_anchors`] so there is exactly one SQL
     /// statement for this shape (no drift between the two views of the same rows).
-    pub async fn list_agent_system_anchors(
+    pub async fn list_aimail_client_anchors(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
     ) -> AppResult<Vec<(String, String)>> {
         let rows = self
-            .list_agent_system_address_anchors(agent_system_id)
+            .list_aimail_client_address_anchors(aimail_client_id)
             .await?;
         Ok(rows
             .into_iter()
@@ -3351,10 +3510,10 @@ impl Database {
         .await
     }
 
-    /// AgentSystemId aggregation: pending rows for every address owned by the
-    /// local Agent-system instance. The join is on BOTH address and system id
+    /// AimailClientId aggregation: pending rows for every address owned by the
+    /// local AIMail Client instance. The join is on BOTH address and system id
     /// so a coincidentally same-named address in another system is excluded.
-    /// Like [`Self::list_pending_for_agent_system`], but bounded by BYTES as well as rows.
+    /// Like [`Self::list_pending_for_aimail_client`], but bounded by BYTES as well as rows.
     ///
     /// A stream materialises whatever it is about to hand the client, so the connect-time snapshot
     /// is the one place where "20 rows" can mean hundreds of megabytes (20 × up to
@@ -3362,13 +3521,13 @@ impl Database {
     /// id order until the accumulated `payload + headers` would exceed it, and always at least one
     /// row so an oversized mail still moves. Everything left is still pending in the store — it
     /// arrives on the next tick, so no mail is dropped by this budget.
-    pub async fn list_pending_for_agent_system_budgeted(
+    pub async fn list_pending_for_aimail_client_budgeted(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
         limit: i64,
         byte_budget: usize,
     ) -> AppResult<Vec<PendingDeliveryRecord>> {
-        let id = agent_system_id.to_string();
+        let id = aimail_client_id.to_string();
         let lim = limit.clamp(1, 200);
         let budget = byte_budget;
         self.call(move |conn| {
@@ -3376,9 +3535,9 @@ impl Database {
                 "SELECT p.id, p.system_id, p.domain_addr, p.email, p.headers, p.payload,
                         p.status, p.created_at
                  FROM pending_deliveries p
-                 JOIN agent_system_addresses a
+                 JOIN aimail_client_addresses a
                    ON a.address = p.email AND a.system_id = p.system_id
-                 WHERE a.agent_system_id = ?1 AND p.status = 'pending'
+                 WHERE a.aimail_client_id = ?1 AND p.status = 'pending'
                  ORDER BY p.id ASC LIMIT ?2",
             )?;
             let mut rows = stmt.query(rusqlite::params![id, lim])?;
@@ -3408,21 +3567,21 @@ impl Database {
         .await
     }
 
-    pub async fn list_pending_for_agent_system(
+    pub async fn list_pending_for_aimail_client(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
         limit: i64,
     ) -> AppResult<Vec<PendingDeliveryRecord>> {
-        let id = agent_system_id.to_string();
+        let id = aimail_client_id.to_string();
         let lim = limit.clamp(1, 200);
         self.call(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT p.id, p.system_id, p.domain_addr, p.email, p.headers, p.payload,
                         p.status, p.created_at
                  FROM pending_deliveries p
-                 JOIN agent_system_addresses a
+                 JOIN aimail_client_addresses a
                    ON a.address = p.email AND a.system_id = p.system_id
-                 WHERE a.agent_system_id = ?1 AND p.status = 'pending'
+                 WHERE a.aimail_client_id = ?1 AND p.status = 'pending'
                  ORDER BY p.id ASC LIMIT ?2",
             )?;
             let rows = stmt
@@ -3445,17 +3604,17 @@ impl Database {
         .await
     }
 
-    /// AgentSystemId-scoped ack: only rows whose address is owned by this
-    /// Agent-system instance can be deleted.
-    pub async fn ack_pending_for_agent_system(
+    /// AimailClientId-scoped ack: only rows whose address is owned by this
+    /// AIMail Client instance can be deleted.
+    pub async fn ack_pending_for_aimail_client(
         &self,
-        agent_system_id: &str,
+        aimail_client_id: &str,
         ids: &[i64],
     ) -> AppResult<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let id = agent_system_id.to_string();
+        let id = aimail_client_id.to_string();
         let id_list = ids.to_vec();
         self.call(move |conn| {
             let placeholders: Vec<String> =
@@ -3464,8 +3623,8 @@ impl Database {
                 "DELETE FROM pending_deliveries
                  WHERE id IN ({})
                    AND EXISTS (
-                     SELECT 1 FROM agent_system_addresses a
-                     WHERE a.agent_system_id = ?1
+                     SELECT 1 FROM aimail_client_addresses a
+                     WHERE a.aimail_client_id = ?1
                        AND a.address = pending_deliveries.email
                        AND a.system_id = pending_deliveries.system_id
                    )",
@@ -3682,7 +3841,7 @@ mod tests {
                 !tables.contains(&"mock_inbox".to_string()),
                 "mock_inbox must not exist (test fixtures live in files, not the product DB)"
             );
-            assert!(tables.contains(&"agent_system_addresses".to_string()));
+            assert!(tables.contains(&"aimail_client_addresses".to_string()));
             assert_advanced_aligned(conn);
             Ok(())
         })
@@ -4913,12 +5072,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_system_pending_is_isolated_and_ackable() {
+    async fn aimail_client_pending_is_isolated_and_ackable() {
         let db = temp_db();
-        db.bind_agent_system_address("asid_a", "a@x.test", "sys_a")
+        db.bind_aimail_client_address("asid_a", "a@x.test", "sys_a")
             .await
             .unwrap();
-        db.bind_agent_system_address("asid_b", "b@x.test", "sys_b")
+        db.bind_aimail_client_address("asid_b", "b@x.test", "sys_b")
             .await
             .unwrap();
         let a = db
@@ -4931,31 +5090,31 @@ mod tests {
             .unwrap();
 
         let only_a = db
-            .list_pending_for_agent_system("asid_a", 50)
+            .list_pending_for_aimail_client("asid_a", 50)
             .await
             .unwrap();
         assert_eq!(only_a.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a]);
         let only_b = db
-            .list_pending_for_agent_system("asid_b", 50)
+            .list_pending_for_aimail_client("asid_b", 50)
             .await
             .unwrap();
         assert_eq!(only_b.iter().map(|r| r.id).collect::<Vec<_>>(), vec![b]);
 
         // Cross-owner ack must affect 0 rows.
         assert_eq!(
-            db.ack_pending_for_agent_system("asid_a", &[b])
+            db.ack_pending_for_aimail_client("asid_a", &[b])
                 .await
                 .unwrap(),
             0
         );
         assert_eq!(
-            db.ack_pending_for_agent_system("asid_a", &[a])
+            db.ack_pending_for_aimail_client("asid_a", &[a])
                 .await
                 .unwrap(),
             1
         );
         assert!(db
-            .list_pending_for_agent_system("asid_b", 50)
+            .list_pending_for_aimail_client("asid_b", 50)
             .await
             .unwrap()
             .iter()
@@ -4963,9 +5122,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_system_ownership_is_removed_only_after_last_agent_key() {
+    async fn aimail_client_ownership_is_removed_only_after_last_agent_key() {
         let db = temp_db();
-        db.bind_agent_system_address("asid_x", "x@x.test", "sys_x")
+        db.bind_aimail_client_address("asid_x", "x@x.test", "sys_x")
             .await
             .unwrap();
         let key = db
@@ -4982,11 +5141,11 @@ mod tests {
             .unwrap();
         // A live agent key still owns the address: keep the mapping.
         assert!(!db
-            .remove_agent_system_address_if_unowned("sys_x", "x@x.test")
+            .remove_aimail_client_address_if_unowned("sys_x", "x@x.test")
             .await
             .unwrap());
         assert_eq!(
-            db.list_agent_system_addresses("asid_x")
+            db.list_aimail_client_addresses("asid_x")
                 .await
                 .unwrap()
                 .len(),
@@ -4995,26 +5154,26 @@ mod tests {
         // Last key removed ⇒ ownership row is deleted.
         db.delete_api_key(key.id).await.unwrap();
         assert!(db
-            .remove_agent_system_address_if_unowned("sys_x", "x@x.test")
+            .remove_aimail_client_address_if_unowned("sys_x", "x@x.test")
             .await
             .unwrap());
         assert!(db
-            .list_agent_system_addresses("asid_x")
+            .list_aimail_client_addresses("asid_x")
             .await
             .unwrap()
             .is_empty());
     }
 
     #[tokio::test]
-    async fn agent_system_pending_is_isolated_across_gateway_databases() {
-        // Two Gateways are independent databases; the same AgentSystemId and
+    async fn aimail_client_pending_is_isolated_across_gateway_databases() {
+        // Two Gateways are independent databases; the same AimailClientId and
         // address must not leak pending rows across them.
         let a = temp_db();
         let b = temp_db();
-        a.bind_agent_system_address("asid_same", "same@x.test", "sys_a")
+        a.bind_aimail_client_address("asid_same", "same@x.test", "sys_a")
             .await
             .unwrap();
-        b.bind_agent_system_address("asid_same", "same@x.test", "sys_b")
+        b.bind_aimail_client_address("asid_same", "same@x.test", "sys_b")
             .await
             .unwrap();
         let id_a = a
@@ -5027,7 +5186,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            a.list_pending_for_agent_system("asid_same", 50)
+            a.list_pending_for_aimail_client("asid_same", 50)
                 .await
                 .unwrap()
                 .iter()
@@ -5036,7 +5195,7 @@ mod tests {
             vec![id_a]
         );
         assert_eq!(
-            b.list_pending_for_agent_system("asid_same", 50)
+            b.list_pending_for_aimail_client("asid_same", 50)
                 .await
                 .unwrap()
                 .iter()
@@ -5047,13 +5206,13 @@ mod tests {
         // Ack ids are local to each Gateway's database; acking A's row must
         // not clear B's row.
         assert_eq!(
-            a.ack_pending_for_agent_system("asid_same", &[id_a])
+            a.ack_pending_for_aimail_client("asid_same", &[id_a])
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            b.list_pending_for_agent_system("asid_same", 50)
+            b.list_pending_for_aimail_client("asid_same", 50)
                 .await
                 .unwrap()
                 .len(),
@@ -5137,24 +5296,24 @@ mod anchor_tests {
         // stays cached and is patched; what changes is only its content (the new address appears as
         // "bound, unanchored" until `set_address_anchor` runs, which the strict rule must see).
         let db = temp_db();
-        db.bind_agent_system_address("as-a", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-a", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("a@example.com", &"1".repeat(64))
             .await
             .unwrap();
         let before = db
-            .agent_system_address_anchors_cached("as-a")
+            .aimail_client_address_anchors_cached("as-a")
             .await
             .unwrap();
         assert_eq!(before.len(), 1);
 
         // Second address on the SAME group (activation order: bind, then anchor).
-        db.bind_agent_system_address("as-a", "b@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-a", "b@example.com", "shared_addr_1")
             .await
             .unwrap();
         let mid = db
-            .agent_system_address_anchors_cached("as-a")
+            .aimail_client_address_anchors_cached("as-a")
             .await
             .unwrap();
         assert_eq!(mid.len(), 2, "the warm entry gained the new address");
@@ -5165,13 +5324,13 @@ mod anchor_tests {
             .await
             .unwrap();
         let after = db
-            .agent_system_address_anchors_cached("as-a")
+            .aimail_client_address_anchors_cached("as-a")
             .await
             .unwrap();
         assert_eq!(after.len(), 2);
         assert_eq!(after[1].1.as_deref(), Some("2".repeat(64).as_str()));
         // The cache and the DB agree (what the pull will actually be checked against).
-        let truth = db.list_agent_system_address_anchors("as-a").await.unwrap();
+        let truth = db.list_aimail_client_address_anchors("as-a").await.unwrap();
         assert_eq!(&*after, &truth);
     }
 
@@ -5189,7 +5348,7 @@ mod anchor_tests {
         }
         // One more group is served ⇒ capacity is exceeded ⇒ the oldest insertion is evicted.
         let _ = db
-            .agent_system_address_anchors_cached("as-new")
+            .aimail_client_address_anchors_cached("as-new")
             .await
             .unwrap();
         let cache = db.anchor_cache.read().unwrap();
@@ -5213,7 +5372,7 @@ mod anchor_tests {
         // A stream materialises what it is about to hand out; this is the knob that keeps "20 rows"
         // from meaning "20 x up to smtp.max_message_size" for thousands of streams at once.
         let db = temp_db();
-        db.bind_agent_system_address("asid_x", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         let payload = format!("{{\"body\":\"{}\"}}", "x".repeat(10_000));
@@ -5231,14 +5390,14 @@ mod anchor_tests {
 
         // 0 = count-only (historical): the row limit decides.
         let all = db
-            .list_pending_for_agent_system_budgeted("asid_x", 20, 0)
+            .list_pending_for_aimail_client_budgeted("asid_x", 20, 0)
             .await
             .unwrap();
         assert_eq!(all.len(), 20);
 
         // 31 KiB ⇒ three ~10 KiB payloads (30 066 B); the fourth would exceed it and stays pending.
         let budgeted = db
-            .list_pending_for_agent_system_budgeted("asid_x", 20, 31 * 1024)
+            .list_pending_for_aimail_client_budgeted("asid_x", 20, 31 * 1024)
             .await
             .unwrap();
         assert_eq!(
@@ -5250,7 +5409,7 @@ mod anchor_tests {
 
         // Nothing is lost: the remaining rows are still pending and still returned by a bigger read.
         let next = db
-            .list_pending_for_agent_system_budgeted("asid_x", 20, 1)
+            .list_pending_for_aimail_client_budgeted("asid_x", 20, 1)
             .await
             .unwrap();
         assert_eq!(
@@ -5265,14 +5424,14 @@ mod anchor_tests {
         // The cache is what makes the hot path cheap; a stale entry would accept a MOVED address,
         // so the write path must drop it every time (no TTL to hide behind).
         let db = temp_db();
-        db.bind_agent_system_address("asid_x", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("a@example.com", &"1".repeat(64))
             .await
             .unwrap();
         let first = db
-            .agent_system_address_anchors_cached("asid_x")
+            .aimail_client_address_anchors_cached("asid_x")
             .await
             .unwrap();
         assert_eq!(first.len(), 1);
@@ -5282,7 +5441,7 @@ mod anchor_tests {
             .await
             .unwrap();
         let second = db
-            .agent_system_address_anchors_cached("asid_x")
+            .aimail_client_address_anchors_cached("asid_x")
             .await
             .unwrap();
         assert_eq!(
@@ -5293,18 +5452,18 @@ mod anchor_tests {
     }
 
     #[tokio::test]
-    async fn invalidation_is_scoped_to_the_affected_agent_system() {
+    async fn invalidation_is_scoped_to_the_affected_aimail_client() {
         // Owner question 2026-11-25: an activation must not cold-start EVERY other group. One address
-        // belongs to exactly one AgentSystemId, so the blast radius is that group — pinned here by
+        // belongs to exactly one AimailClientId, so the blast radius is that group — pinned here by
         // comparing the cached Arc identity (same Arc ⇒ no re-read happened).
         let db = temp_db();
-        db.bind_agent_system_address("as-a", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-a", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("a@example.com", &"1".repeat(64))
             .await
             .unwrap();
-        db.bind_agent_system_address("as-b", "b@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-b", "b@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("b@example.com", &"2".repeat(64))
@@ -5312,11 +5471,11 @@ mod anchor_tests {
             .unwrap();
 
         let a1 = db
-            .agent_system_address_anchors_cached("as-a")
+            .aimail_client_address_anchors_cached("as-a")
             .await
             .unwrap();
         let b1 = db
-            .agent_system_address_anchors_cached("as-b")
+            .aimail_client_address_anchors_cached("as-b")
             .await
             .unwrap();
 
@@ -5325,22 +5484,22 @@ mod anchor_tests {
             .await
             .unwrap();
         let a2 = db
-            .agent_system_address_anchors_cached("as-a")
+            .aimail_client_address_anchors_cached("as-a")
             .await
             .unwrap();
         let b2 = db
-            .agent_system_address_anchors_cached("as-b")
+            .aimail_client_address_anchors_cached("as-b")
             .await
             .unwrap();
         assert!(!Arc::ptr_eq(&a1, &a2), "the affected group must re-read");
         assert!(Arc::ptr_eq(&b1, &b2), "an unrelated group must stay warm");
 
         // A gains an address; B still keeps its entry.
-        db.bind_agent_system_address("as-a", "a2@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("as-a", "a2@example.com", "shared_addr_1")
             .await
             .unwrap();
         let b3 = db
-            .agent_system_address_anchors_cached("as-b")
+            .aimail_client_address_anchors_cached("as-b")
             .await
             .unwrap();
         assert!(
@@ -5348,7 +5507,7 @@ mod anchor_tests {
             "an unrelated group must survive a bind elsewhere"
         );
         assert_eq!(
-            db.agent_system_address_anchors_cached("as-a")
+            db.aimail_client_address_anchors_cached("as-a")
                 .await
                 .unwrap()
                 .len(),
@@ -5357,16 +5516,41 @@ mod anchor_tests {
     }
 
     #[tokio::test]
+    async fn address_transfer_records_old_and_new_client() {
+        let db = temp_db();
+        db.bind_aimail_client_address("z6MkOldClient", "a@example.com", "shared_addr_1")
+            .await
+            .unwrap();
+        db.bind_aimail_client_address("z6MkNewClient", "a@example.com", "shared_addr_1")
+            .await
+            .unwrap();
+
+        let conn = db.pool.get().unwrap();
+        let (address, old_client, new_client, system_id): (String, String, String, String) = conn
+            .query_row(
+                "SELECT address, old_client_id, new_client_id, system_id
+                 FROM aimail_client_transfers",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(address, "a@example.com");
+        assert_eq!(old_client, "z6MkOldClient");
+        assert_eq!(new_client, "z6MkNewClient");
+        assert_eq!(system_id, "shared_addr_1");
+    }
+
+    #[tokio::test]
     async fn cached_witnesses_are_invalidated_by_binding_and_unbinding() {
         let db = temp_db();
-        db.bind_agent_system_address("asid_x", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1")
             .await
             .unwrap();
         db.set_address_anchor("a@example.com", &"a".repeat(64))
             .await
             .unwrap();
         assert_eq!(
-            db.agent_system_address_anchors_cached("asid_x")
+            db.aimail_client_address_anchors_cached("asid_x")
                 .await
                 .unwrap()
                 .len(),
@@ -5374,22 +5558,22 @@ mod anchor_tests {
         );
 
         // A newly bound address joins the group unanchored ⇒ the group's set must grow.
-        db.bind_agent_system_address("asid_x", "b@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("asid_x", "b@example.com", "shared_addr_1")
             .await
             .unwrap();
         let grown = db
-            .agent_system_address_anchors_cached("asid_x")
+            .aimail_client_address_anchors_cached("asid_x")
             .await
             .unwrap();
         assert_eq!(grown.len(), 2);
         assert_eq!(grown[1].1, None, "new address has no anchor yet");
 
         // Unbinding (no active agent key) shrinks it again.
-        db.remove_agent_system_address_if_unowned("shared_addr_1", "b@example.com")
+        db.remove_aimail_client_address_if_unowned("shared_addr_1", "b@example.com")
             .await
             .unwrap();
         assert_eq!(
-            db.agent_system_address_anchors_cached("asid_x")
+            db.aimail_client_address_anchors_cached("asid_x")
                 .await
                 .unwrap()
                 .len(),
@@ -5413,18 +5597,18 @@ mod anchor_tests {
     }
 
     #[tokio::test]
-    async fn list_for_agent_system_only_returns_registered_addresses() {
+    async fn list_for_aimail_client_only_returns_registered_addresses() {
         let db = temp_db();
-        db.bind_agent_system_address("asid_x", "a@example.com", "sys-1")
+        db.bind_aimail_client_address("asid_x", "a@example.com", "sys-1")
             .await
             .unwrap();
-        db.bind_agent_system_address("asid_x", "b@example.com", "sys-1")
+        db.bind_aimail_client_address("asid_x", "b@example.com", "sys-1")
             .await
             .unwrap();
         db.set_address_anchor("a@example.com", &"a".repeat(64))
             .await
             .unwrap();
-        let got = db.list_agent_system_anchors("asid_x").await.unwrap();
+        let got = db.list_aimail_client_anchors("asid_x").await.unwrap();
         assert_eq!(
             got.len(),
             1,

@@ -6,10 +6,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::SelfIdentityManager;
+use chain_sdk::keyvault_core::KeyNamespace;
 use chain_sdk::{
-    build_centralized_chain_sdk, verify_attested_anchor, AnchorCreateOptions, AnchorRecord,
-    AnchorType, AttestedAnchor, ChainSdk, ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig,
-    KeyVaultConfig, KeyVaultKeys, ParticipantConfig, SdkRole,
+    build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
+    AnchorCreateOptions, AnchorRecord, AnchorType, AttestedAnchor, ChainSdk, ChainSdkConfig,
+    ChainSdkError, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
+    SdkRole,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -17,6 +20,16 @@ use chain_sdk::{
 pub trait AnchorSource: Send + Sync {
     /// The gateway Issuer participant DID.
     fn participant_did(&self) -> &str;
+
+    /// Optional stable ServiceID context.
+    fn service_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// Optional ServiceDID context (instance identity).
+    fn service_did(&self) -> Option<&str> {
+        None
+    }
 
     /// Create a new anchor in chain-owner.
     async fn create_anchor(
@@ -68,9 +81,11 @@ pub fn from_config(
     if config.controller_did.trim().is_empty()
         || config.operator_key.trim().is_empty()
         || config.participant_did_key.trim().is_empty()
+        || config.service_id.trim().is_empty()
+        || config.service_did_key.trim().is_empty()
     {
         return Err(crate::core::errors::AppError::Config(
-            "chain_anchor requires controller_did, operator_key and participant_did_key".into(),
+            "chain_anchor requires controller_did, operator_key, participant_did_key, service_id and service_did_key".into(),
         ));
     }
     let resolved_password = resolve_keystore_password(config)?;
@@ -101,11 +116,31 @@ pub fn from_config(
         resolved_password,
         ..Default::default()
     };
-    let sdk = build_centralized_chain_sdk(&sdk_config)
+    let vault = build_key_vault(&sdk_config)
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
+    let sdk = build_centralized_chain_sdk_with_vault(&sdk_config, vault.clone())
+        .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
+    let service_did = if config.service_did_key.trim().is_empty() {
+        None
+    } else {
+        let manager = SelfIdentityManager::new(vault, KeyNamespace::ServiceDid, None);
+        let identity = manager
+            .list()
+            .into_iter()
+            .find(|identity| identity.key_id.0 == config.service_did_key)
+            .ok_or_else(|| {
+                crate::core::errors::AppError::Config(format!(
+                    "service_did_key {} is not in the service-did namespace",
+                    config.service_did_key
+                ))
+            })?;
+        Some(identity.active_did)
+    };
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
         config.attestation_trust_root.clone(),
+        config.service_id.clone(),
+        service_did,
     ))))
 }
 
@@ -141,14 +176,26 @@ fn resolve_keystore_password(
 pub struct ChainSdkAnchorClient {
     sdk: Arc<dyn ChainSdk>,
     trust_root: Option<String>,
+    service_id: String,
+    service_did: Option<String>,
 }
 
 impl ChainSdkAnchorClient {
     /// Build a source from a chain-sdk client. `trust_root` is the pinned attestation signer
     /// (`did:key`); when present, every attestation is verified before leaving the gateway.
     #[must_use]
-    pub fn new(sdk: Arc<dyn ChainSdk>, trust_root: Option<String>) -> Self {
-        Self { sdk, trust_root }
+    pub fn new(
+        sdk: Arc<dyn ChainSdk>,
+        trust_root: Option<String>,
+        service_id: String,
+        service_did: Option<String>,
+    ) -> Self {
+        Self {
+            sdk,
+            trust_root,
+            service_id,
+            service_did,
+        }
     }
 
     /// Underlying chain-sdk client.
@@ -164,13 +211,24 @@ impl AnchorSource for ChainSdkAnchorClient {
         self.sdk.participant_did()
     }
 
+    fn service_id(&self) -> Option<&str> {
+        (!self.service_id.trim().is_empty()).then_some(self.service_id.as_str())
+    }
+
+    fn service_did(&self) -> Option<&str> {
+        self.service_did.as_deref()
+    }
+
     async fn create_anchor(
         &self,
         anchor_type: AnchorType,
         payload_hash: &str,
         valid_until: u64,
-        options: AnchorCreateOptions,
+        mut options: AnchorCreateOptions,
     ) -> Result<String, ChainSdkError> {
+        if options.service_id.is_none() && !self.service_id.trim().is_empty() {
+            options.service_id = Some(self.service_id.clone());
+        }
         self.sdk
             .create_anchor_with_options(anchor_type, payload_hash, valid_until, options)
             .await

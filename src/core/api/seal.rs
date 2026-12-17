@@ -118,6 +118,15 @@ pub fn init(admin_key: &str) {
     let _ = SEAL.set(derive_seal_key(admin_key.trim()));
 }
 
+/// Load a pre-derived sealing key at startup.
+///
+/// Used by Advanced/standalone where the Seal key is derived directly from the
+/// ServiceDID rather than from the admin Bearer key. The first call wins;
+/// repeat calls are harmless.
+pub fn init_key(seal_key: [u8; 32]) {
+    let _ = SEAL.set(seal_key);
+}
+
 /// Whether the sealing subkey is loaded.
 pub fn loaded() -> bool {
     SEAL.get().is_some()

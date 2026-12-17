@@ -211,6 +211,7 @@ pub async fn enroll_did_binding(
             chain_sdk::AnchorCreateOptions {
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await
@@ -392,6 +393,7 @@ pub async fn renew_binding(
             chain_sdk::AnchorCreateOptions {
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await

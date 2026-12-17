@@ -1665,6 +1665,7 @@ mod trusted_tests {
             valid_until: 0,
             subject: None,
             public_payload: None,
+            service_id: None,
         };
         (raw.into_bytes(), record)
     }
