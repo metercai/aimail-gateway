@@ -13,6 +13,7 @@ pub mod pending_notifier;
 pub mod scheduler;
 pub mod scope;
 pub mod server;
+pub mod service_identity;
 pub mod smtp;
 pub mod storage;
 pub mod stranger_interceptor;

@@ -73,13 +73,35 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         "Starting"
     );
 
+    // The ServiceDID is the sole startup root for every deployment shape
+    // (base Gateway, Advanced Gateway, Advanced/standalone). It must be loaded
+    // before the database is opened: DB, Seal, Code, admin and system keys are
+    // all derived from it.
+    let service_identity = aimail_base::core::service_identity::ServiceIdentity::load(
+        &config,
+        true,
+        aimail_base::core::service_identity::RootDomain::Gateway,
+    )
+    .await?;
+    tracing::info!(
+        operation = "service_identity_loaded",
+        service_did = %service_identity.service_did,
+        domain = "gateway",
+        "ServiceDID runtime root loaded"
+    );
+    let root_keys = service_identity.derive_runtime_keys().await?;
+    // Seal is a ServiceDID leaf. Initialise it before provisioning credentials.
+    aimail_base::core::api::seal::init_key(root_keys.seal_key);
+
     // Write PID and log
     daemon::write_pid_and_log(&cli.pid_file, &config)?;
 
     // Create server
     let db_path = config.storage.db_path();
-    // platform admin-key file: in production point it outside the DB directory (e.g. /etc/aimail/admin.key, 0600 root);
-    // when unset, the historical location <db>.admin_key is kept (tests/CI only).
+    // Platform admin API-key file (a ServiceDID-derived Bearer leaf, not a
+    // root): in production point it outside the DB directory (e.g.
+    // /etc/aimail/admin.key, 0600 root); when unset, the historical location
+    // <db>.admin_key is kept (tests/CI only).
     let key_path: std::path::PathBuf =
         config.storage.admin_key_file.clone().unwrap_or_else(|| {
             std::path::PathBuf::from(format!("{}.admin_key", db_path.display()))
@@ -88,39 +110,15 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         tracing::warn!(
             operation = "admin_key_colocated",
             path = %key_path.display(),
-            "platform admin key sits in the same directory as the database — a backup of that              directory would leak both; move it (e.g. /etc/aimail/admin.key, 0600 root)"
+            "platform admin API key sits in the same directory as the database — a backup of that directory would leak the administrative Bearer; move it (e.g. /etc/aimail/admin.key, 0600 root)"
         );
     }
 
-    // Derive DB encryption key from admin key via HMAC-SHA256.
-    // Only when SQLCipher is enabled (storage.encryption = true); base defaults
-    // to false, so the DB stays plaintext unless explicitly opted in.
+    // DB encryption uses the ServiceDID-derived DB leaf. The root is already
+    // available before the database is opened, so there is no plaintext-window
+    // fallback when encryption is enabled.
     let db_key: Option<String> = if config.storage.encryption {
-        // The encryption key is derived from the admin key, which is minted on the FIRST
-        // start. Enabling encryption on a host that has no key file yet would otherwise
-        // open (and write) a PLAINTEXT database and only migrate on the next restart —
-        // a silent plaintext window. Refuse instead: the operator starts once with
-        // encryption disabled (key minted + plaintext DB), then flips it on and the
-        // database is migrated in place on the next start.
-        let raw = std::fs::read_to_string(&key_path)
-            .ok()
-            .filter(|k| !k.trim().is_empty());
-        let Some(raw) = raw else {
-            return Err(AppError::Config(format!(
-                "storage.encryption = true requires an existing admin key file ({}): the \
-                 database key is derived from it, and the file is created by the first start. \
-                 Start once with storage.encryption = false, then set it to true — the \
-                 database is migrated to encrypted in place on the next start.",
-                key_path.display()
-            )));
-        };
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-        type HmacSha256 = Hmac<Sha256>;
-        let mut mac =
-            HmacSha256::new_from_slice(raw.as_bytes()).expect("HMAC-SHA256 key derivation");
-        mac.update(b"aimail-gateway:db:encryption:v1");
-        Some(hex::encode(mac.finalize().into_bytes()))
+        Some(root_keys.db_key_hex.clone())
     } else {
         None
     };
@@ -132,10 +130,12 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
     let db_path_owned = db_path.clone();
 
     let server = server::Server::new(config, db_path, db_key.as_deref())?;
+    let _ = server.base_key.set(root_keys.code_key);
 
-    // Provision admin API key and persist to {db_path}.admin_key
-    let keys = server.setup_admin_key().await?;
-    let admin_key = keys.admin_key.clone();
+    // Provision admin/system API Bearer leaves from the ServiceDID root.
+    let keys = server
+        .setup_admin_key_with_credentials(&root_keys.admin_key, &root_keys.system_key)
+        .await?;
     // Config bootstrap domains: insert missing rows only; never overwrite API state.
     let seeded = server.seed_config_domains(&keys.system_id).await?;
     if seeded > 0 {
@@ -157,23 +157,14 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         print!("{banner}");
     }
 
-    // ── stored credential material sealing (2026-09-22 hardening) ──────────────────────────────
-    // root secret = the platform admin-key; subkey = HMAC-SHA256(admin_key, "aimail-gateway:key-seal:v1").
-    // goal: someone with only the DB (backup/read-only replica/logical export/SQL injection) can no longer impersonate signatures with key_hash.
-    let admin_for_seal = if !admin_key.is_empty() {
-        admin_key.clone()
-    } else {
-        std::fs::read_to_string(&key_path).unwrap_or_default()
-    };
-    aimail_base::core::api::seal::init(&admin_for_seal);
+    // ── stored credential material sealing (ServiceDID seal leaf) ─────────────────────────────
     if !aimail_base::core::api::seal::loaded() {
         tracing::warn!(
             operation = "seal_key_unavailable",
-            path = %key_path.display(),
-            "no platform admin key available — credential material cannot be sealed or opened"
+            "ServiceDID seal key unavailable — credential material cannot be sealed or opened"
         );
     }
-    // fail closed: the DB already holds sealed material but the admin-key is unobtainable => refuse to start (otherwise every signature 401s)
+    // fail closed: the DB already holds sealed material but the ServiceDID key is unavailable => refuse to start
     let sealed_rows = server.count_sealed_credentials().await?;
     if let Err(e) = aimail_base::core::api::seal::ensure_loaded(sealed_rows > 0) {
         tracing::error!(operation = "seal_fail_closed", error = %e, "refusing to start");

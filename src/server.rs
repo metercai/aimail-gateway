@@ -30,7 +30,7 @@ impl Server {
 
         if db_key.is_some() {
             info!(
-                "Database encryption enabled (SQLCipher AES-256-CBC, key derived from admin_key)"
+                "Database encryption enabled (SQLCipher AES-256-CBC, key derived from ServiceDID)"
             );
         }
 
@@ -54,14 +54,22 @@ impl Server {
         &self.db
     }
 
-    /// Provision the startup keys: gateway-side admin key + (single-system build)
-    /// agent-side system key. See `aimail_base::core::server::setup_admin_key`.
-    pub async fn setup_admin_key(&self) -> AppResult<aimail_base::core::server::AdminKeys> {
-        aimail_base::core::server::setup_admin_key(
+    /// Provision the startup API-key leaves from ServiceDID-derived credentials.
+    ///
+    /// Base Gateway uses this path so its `admin_key`/`system_key` are leaves of
+    /// the same ServiceDID root as the DB/Seal/Code keys.
+    pub async fn setup_admin_key_with_credentials(
+        &self,
+        admin_key: &str,
+        system_key: &str,
+    ) -> AppResult<aimail_base::core::server::AdminKeys> {
+        aimail_base::core::server::setup_admin_key_with_credentials(
             &self.db,
             &self.config,
             Arc::new(aimail_base::base::strategy::BaseSystemStore),
             true,
+            admin_key,
+            system_key,
         )
         .await
     }

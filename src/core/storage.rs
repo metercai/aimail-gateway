@@ -200,7 +200,7 @@ impl Database {
                     if format!("{}", e).contains("file is not a database") {
                         tracing::warn!(
                             "DB appears unencrypted — migrating to encrypted (one-time). \
-                             This happens on first restart after admin key provisioning."
+                             This happens on the first encrypted start after the ServiceDID root is available."
                         );
                         drop(conn);
                         drop(pool);
@@ -328,7 +328,7 @@ fn init_connection(conn: &Connection) -> AppResult<()> {
 
 /// Encrypt a plaintext database with SQLCipher.
 /// Encrypt an existing plaintext database in place (one-time, opt-in via
-/// `storage.encryption = true` after the admin key exists).
+/// `storage.encryption = true`; the key is derived from the ServiceDID).
 ///
 /// `PRAGMA rekey` cannot turn a plaintext database into an encrypted one — it only
 /// changes the key of a database that is already encrypted (SQLCipher 4 returns
@@ -2801,7 +2801,7 @@ impl Database {
         .await
     }
 
-    /// Count sealed credential rows (used by the startup fail-closed check: sealed material present but admin-key unavailable => refuse to start).
+    /// Count sealed credential rows (used by the startup fail-closed check: sealed material present but the ServiceDID seal leaf unavailable => refuse to start).
     pub async fn count_sealed_api_keys(&self) -> AppResult<usize> {
         self.call_tx(|conn| {
             let n: i64 = conn.query_row(

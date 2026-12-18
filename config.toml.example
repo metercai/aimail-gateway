@@ -69,11 +69,10 @@ path = "./data"                           # data directory. DB → {path}/aimail
 #                                         # Needs a binary built with `--features sqlcipher`; the
 #                                         # default build has no SQLCipher and refuses to start with
 #                                         # `true` (it would otherwise write a plaintext database).
-#                                         # The key is derived from the admin key file, so start once
-#                                         # with `false`, then flip to `true`: the existing database
-#                                         # is migrated in place on the next start.
-# admin_key_file = "/etc/aimail/admin.key"   # platform admin key file (default {path}/aimail.db.admin_key); keep it off the DB directory
-# system_key_file = "/etc/aimail/system.key" # agent-side system key file (default {path}/<system id>.system.key); written 0600
+#                                         # The DB key is derived from the ServiceDID (see
+#                                         # [chain_anchor]); no admin-key file prerequisite.
+# admin_key_file = "/etc/aimail/admin.key"   # ServiceDID-derived admin Bearer leaf (default {path}/aimail.db.admin_key); keep it off the DB directory
+# system_key_file = "/etc/aimail/system.key" # ServiceDID-derived agent system key (default {path}/<system id>.system.key); written 0600
 # attachment_max_size = 20971520          # max single attachment size in bytes (default 20 MB)
 # attachment_lifetime_hours = 720         # attachment cleanup age in hours (default 720 = 30 days)
 # attachment_max_attachments = 5          # max attachments per inbound email (default 5)
@@ -105,6 +104,11 @@ path = "./data"                           # data directory. DB → {path}/aimail
 # ── Chain-owner anchor client (M3.0b) ───────────────────────────────────
 
 [chain_anchor]
+# The ServiceDID is the sole runtime root for DB/Seal/Code/admin/system keys in
+# base Gateway, Advanced Gateway and Advanced/standalone. Configure an explicit
+# identity here, or leave this disabled/empty to let the gateway create a local
+# KeyVault under <storage>/service-identity-keys. Chain-owner connectivity is
+# only required when `enabled = true`.
 # enabled = false                          # true makes chain-owner the anchor authority (M3)
 # endpoint = "http://127.0.0.1:18080"     # chain-owner centralized endpoint
 # participant_id = 0                      # gateway Issuer participant id in chain-owner
@@ -117,7 +121,7 @@ path = "./data"                           # data directory. DB → {path}/aimail
 # operator_key = "chain-account/..."      # chain-account sr25519 key id
 # participant_did_key = "participant-did/..." # participant-did/ or issuer-did/ ed25519 key id
 # service_id = "svc:base"                 # stable ServiceID for service-scoped anchors
-# service_did_key = "service-did/..."     # required ServiceDID key id
+# service_did_key = "service-did/..."     # ServiceDID key id (required when enabled; empty => local generated identity)
 # vc_storage_path = "./aimail-gateway-chain-vc"
 # attestation_trust_root = "did:key:..."  # pinned chain-owner attestation signer
 

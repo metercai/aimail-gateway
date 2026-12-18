@@ -85,7 +85,13 @@ pub struct DidConfig {
     pub recipient_binding: RecipientBinding,
 }
 
-/// `[chain_anchor]` — chain-owner anchor client (M3.0b).
+/// `[chain_anchor]` — chain-owner anchor client (M3.0b) and shared ServiceDID
+/// identity configuration.
+///
+/// When this section's identity is not configured, the gateway creates a local
+/// KeyVault under the storage directory and uses its ServiceDID as the runtime
+/// key root. The same identity is the anchor's ServiceDID context when
+/// chain-owner anchoring is enabled.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct ChainAnchorConfig {
@@ -293,18 +299,18 @@ pub struct StorageConfig {
     pub pool_size: u32,
     #[serde(default = "default_encryption_enabled")]
     pub encryption: bool,
-    /// Platform admin-key file location (2026-09-22 hardening).
+    /// Platform admin API-key file location (a ServiceDID-derived Bearer leaf).
     ///
-    /// In production point it **outside** the DB directory (e.g. `/etc/aimail/admin.key`, 0600 root): it is simultaneously that deployment's
-    /// root secret (derives the DB encryption key and the credential sealing key); sharing the DB directory means any directory-level backup leaks both the DB and the root key.
+    /// In production point it **outside** the DB directory (e.g. `/etc/aimail/admin.key`, 0600 root): it is the administrative Bearer leaf
+    /// (derived from the ServiceDID, never a root); sharing the DB directory means any directory-level backup leaks that administrative credential.
     /// When unset, the historical location `<db_path>.admin_key` is kept (tests/CI only).
     #[serde(default)]
     pub admin_key_file: Option<PathBuf>,
     /// Agent-side integration key file (2026-09-26).
     ///
     /// Separate from `admin_key_file` by design: the bootstrap admin key stays on the gateway
-    /// side (it is also the deployment root secret — credential sealing and DB encryption are
-    /// derived from it), while this SYSTEM-scoped key is what an agent host uses to integrate
+    /// side (a ServiceDID-derived Bearer leaf, not the deployment root), while this SYSTEM-scoped
+    /// key is what an agent host uses to integrate
     /// (`aimail install -k`). Same hardening advice as the admin key: keep it out of the DB
     /// directory (0600). Unset ⇒ `<storage dir>/<bootstrap system id>.system.key`.
     #[serde(default)]

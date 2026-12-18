@@ -4,8 +4,8 @@
 //! (`sig = HMAC-SHA256(key = key_hash, msg = signature_base)`). So anyone with DB read access
 //! (backup/read-only replica/logical export/SQL injection) can impersonate any key's signatures without brute force.
 //!
-//! This module turns "what is stored in the DB" into "usable only with the platform admin-key":
-//!   seal_key      = HMAC-SHA256(key = admin_key, msg = "aimail-gateway:key-seal:v1")
+//! This module turns "what is stored in the DB" into "usable only with the ServiceDID seal leaf":
+//!   seal_key      = ServiceDID derive_key("AIMail:<domain>:seal:v1")
 //!   stored(key)   = "v1:" + base64( nonce(12) || AES-256-GCM(seal_key, sha256(raw_key)) )
 //!   legacy        = not prefixed with "v1:" => treated as a historical plaintext hash, used as-is
 //!
@@ -13,9 +13,9 @@
 //!  * **Wire protocol unchanged** => zero client changes: the client still computes sha256(raw_key) offline; the server, before verifying a signature,
 //!    first unseals the stored ciphertext back to sha256(raw_key).
 //!  * **Dual form coexistence** => the migration can be paused/rolled back anytime; there is no "half-migrated and the whole site returns 401" window.
-//!  * **Derivation follows the existing pattern** (same as the DB encryption key in `core/server.rs`): one root secret + a domain-separation constant,
-//!    introducing no new secret that needs independent generation/backup/rotation. The label differs from existing constants; cross-purpose reuse is forbidden.
-//!  * **fail closed**: at startup, if the DB already holds sealed material but the admin-key is unavailable => refuse to serve (see `ensure_loaded`).
+//!  * **One root**: startup passes the ServiceDID-derived seal leaf via [`init_key`].
+//!    Seal is never derived from the admin API Bearer.
+//!  * **fail closed**: at startup, if the DB already holds sealed material but the seal leaf is unavailable => refuse to serve (see `ensure_loaded`).
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -24,24 +24,10 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::sync::OnceLock;
 
-/// Domain-separation label. Must differ from existing constants (current: `aimail-gateway:code:encryption:v1`, `aimail-gateway:db:encryption:v1`).
-pub const SEAL_CONTEXT: &[u8] = b"aimail-gateway:key-seal:v1";
-
 /// Version prefix of a sealed value.
 pub const SEAL_PREFIX: &str = "v1:";
 
 const NONCE_LEN: usize = 12;
-
-/// Derive a 32-byte sealing subkey from the platform admin-key (HMAC-SHA256 domain-separated derivation, same construction as the DB encryption key).
-pub fn derive_seal_key(admin_key: &str) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(admin_key.as_bytes())
-        .expect("HMAC accepts any key len");
-    mac.update(SEAL_CONTEXT);
-    let out = mac.finalize().into_bytes();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&out);
-    key
-}
 
 /// Whether a value is already sealed (storage-form check; does not involve keys).
 pub fn is_sealed(stored: &str) -> bool {
@@ -96,27 +82,19 @@ pub fn open(seal_key: &[u8; 32], stored: &str) -> Result<String, String> {
 
 /// Get "material usable for signature verification": sealed value => unseal; historical plaintext => return as-is.
 ///
-/// When `seal_key = None` (admin-key unavailable), any sealed value fails outright - never silently used as plaintext.
+/// When `seal_key = None` (seal leaf unavailable), any sealed value fails outright - never silently used as plaintext.
 pub fn signing_material(seal_key: Option<&[u8; 32]>, stored: &str) -> Result<String, String> {
     if !is_sealed(stored) {
         return Ok(stored.to_string());
     }
     let key = seal_key.ok_or_else(|| {
-        "credential is sealed but no platform admin key is available to open it".to_string()
+        "credential is sealed but no ServiceDID seal key is available to open it".to_string()
     })?;
     open(key, stored)
 }
 
 // ── process-level loading (single-instance service: decided once at startup) ──────────────────────
 static SEAL: OnceLock<[u8; 32]> = OnceLock::new();
-
-/// Load the sealing subkey at startup (repeat calls are harmless; the first one wins).
-pub fn init(admin_key: &str) {
-    if admin_key.trim().is_empty() {
-        return;
-    }
-    let _ = SEAL.set(derive_seal_key(admin_key.trim()));
-}
 
 /// Load a pre-derived sealing key at startup.
 ///
@@ -142,14 +120,14 @@ pub fn seal_if_loaded(plaintext: &str) -> Option<String> {
     SEAL.get().and_then(|k| seal(k, plaintext).ok())
 }
 
-/// For DB writes: seal when the admin-key exists, otherwise keep the historical plaintext form and **warn** (degraded mode; production must have an admin-key).
+/// For DB writes: seal when the seal leaf exists, otherwise keep the historical plaintext form and **warn** (degraded mode; production must provide the ServiceDID root).
 pub fn store_hash(raw_hash: &str) -> String {
     match seal_if_loaded(raw_hash) {
         Some(v) => v,
         None => {
             tracing::warn!(
                 operation = "credential_unsealed",
-                "platform admin key unavailable — storing credential hash unsealed (degraded mode)"
+                "ServiceDID seal key unavailable — storing credential hash unsealed (degraded mode)"
             );
             raw_hash.to_string()
         }
@@ -161,12 +139,12 @@ pub fn signing_material_env(stored: &str) -> Result<String, String> {
     signing_material(SEAL.get(), stored)
 }
 
-/// Fail-closed check: when the DB holds sealed material but there is no admin-key, the service must not start.
+/// Fail-closed check: when the DB holds sealed material but there is no seal leaf, the service must not start.
 pub fn ensure_loaded(sealed_rows_exist: bool) -> Result<(), String> {
     if sealed_rows_exist && SEAL.get().is_none() {
         return Err(
-            "database contains sealed credential material but the platform admin key is unavailable \
-             (check the admin key file) — refusing to start rather than failing every signature"
+            "database contains sealed credential material but the ServiceDID seal key is unavailable \
+             (check the ServiceDID KeyVault) — refusing to start rather than failing every signature"
                 .to_string(),
         );
     }
@@ -178,7 +156,7 @@ mod tests {
     use super::*;
 
     fn k() -> [u8; 32] {
-        derive_seal_key("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        [0x42; 32]
     }
 
     #[test]
@@ -206,8 +184,7 @@ mod tests {
     #[test]
     fn wrong_key_fails_closed() {
         let sealed = seal(&k(), "secret-hash").unwrap();
-        let other =
-            derive_seal_key("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        let other = [0x5a; 32];
         assert!(
             open(&other, &sealed).is_err(),
             "a different admin-key must not be able to unseal"
@@ -243,23 +220,8 @@ mod tests {
         let sealed = seal(&k(), "legacy").unwrap();
         let err = signing_material(None, &sealed).unwrap_err();
         assert!(
-            err.contains("no platform admin key"),
+            err.contains("no ServiceDID seal key"),
             "must fail explicitly instead of being treated as plaintext: {err}"
-        );
-    }
-
-    #[test]
-    fn derived_labels_are_domain_separated() {
-        let admin = "some-admin-key";
-        let seal_key = derive_seal_key(admin);
-        // must differ from existing purposes (DB encryption / code encryption): same IKM, different label => different subkey
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(admin.as_bytes()).unwrap();
-        mac.update(b"aimail-gateway:db:encryption:v1");
-        let db_key = mac.finalize().into_bytes();
-        assert_ne!(
-            &seal_key[..],
-            &db_key[..],
-            "the seal subkey must not equal the DB encryption key"
         );
     }
 

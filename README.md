@@ -165,7 +165,7 @@ curl -sf http://127.0.0.1:8080/health
 | `max_attempts` | `[retry]` | Max delivery retry attempts |
 | `manager_default` | `[admin]` | Default manager (safety officer) for agent address registration when neither the request nor the system provides one; empty by default |
 | `domains` | `[admin]` | Bootstrap **bare domain** list (e.g. `["mail.example.com"]`). Each entry is seeded into `system_domains` at startup when absent; create/update/deactivate and every other attribute (webhook, ownership) go through the domain API. Removing an entry never deletes a row |
-| `encryption` | `[storage]` | SQLCipher page-level encryption, default `false`. Requires a binary built with `--features sqlcipher` (the default build has none and refuses `true`). Two-step: start once with `false` (the admin key is minted), then set `true` — the database migrates in place on the next start |
+| `encryption` | `[storage]` | SQLCipher page-level encryption, default `false`. Requires a binary built with `--features sqlcipher` (the default build has none and refuses `true`). The DB key is derived from the ServiceDID, so no admin-key file is required. |
 
 ### Example config.toml
 
@@ -213,9 +213,9 @@ hostname = "mail.example.com"           # Required: EHLO/PTR name, must match th
 [storage]
 path = "./data"
 # pool_size = 25
-# encryption = false                    # SQLCipher page encryption; needs a SQLCipher build (default off)
-# admin_key_file = "/etc/aimail/admin.key"
-# system_key_file = "/etc/aimail/system.key"
+# encryption = false                    # SQLCipher page encryption; DB key derived from ServiceDID
+# admin_key_file = "/etc/aimail/admin.key"   # ServiceDID-derived admin Bearer leaf
+# system_key_file = "/etc/aimail/system.key" # ServiceDID-derived agent system key
 # attachment_max_size = 20971520
 # attachment_lifetime_hours = 720
 # attachment_max_attachments = 5

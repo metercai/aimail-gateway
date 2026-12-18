@@ -151,7 +151,7 @@ curl -sf http://127.0.0.1:8080/health
 | `max_attempts` | `[retry]` | 投递失败最大重试次数 |
 | `manager_default` | `[admin]` | agent 地址注册时，请求与系统都没提供 manager 的兜底安全员地址；默认空 |
 | `domains` | `[admin]` | 启动时补齐的**裸域名**列表（如 `["mail.example.com"]`）。仅在 `system_domains` 中缺失时插入；新增/修改/停用及其他属性（webhook、归属）走域名 API。删除配置项不会删除数据库记录 |
-| `encryption` | `[storage]` | SQLCipher 页级加密，默认 `false`；需用 `--features sqlcipher` 构建（默认构建无 SQLCipher，会拒绝 `true`）。两段式：先以 `false` 启动一次（生成 admin key），再改为 `true`，下次启动在原地迁移为加密库 |
+| `encryption` | `[storage]` | SQLCipher 页级加密，默认 `false`；需用 `--features sqlcipher` 构建（默认构建无 SQLCipher，会拒绝 `true`）。DB 密钥由 ServiceDID 派生，不再依赖 admin-key 文件 |
 
 ### config.toml 示例
 
@@ -199,9 +199,9 @@ hostname = "mail.example.com"           # 必填：EHLO/PTR 名，须与 VPS 的
 [storage]
 path = "./data"
 # pool_size = 25
-# encryption = false                    # SQLCipher 页级加密；需 SQLCipher 构建（默认关闭）
-# admin_key_file = "/etc/aimail/admin.key"
-# system_key_file = "/etc/aimail/system.key"
+# encryption = false                    # SQLCipher 页级加密；DB 密钥由 ServiceDID 派生
+# admin_key_file = "/etc/aimail/admin.key"   # ServiceDID 派生的 admin Bearer 叶子
+# system_key_file = "/etc/aimail/system.key" # ServiceDID 派生的 agent system key
 # attachment_max_size = 20971520
 # attachment_lifetime_hours = 720
 # attachment_max_attachments = 5

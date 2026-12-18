@@ -12,7 +12,6 @@ use crate::core::api::types::HttpState;
 use crate::core::config::Config;
 use crate::core::errors::{AppError, AppResult};
 use crate::core::storage::ApiKeyParams;
-use hex;
 pub fn spawn_smtp<H: mailin::Handler + Clone + Send + 'static>(
     http_state: &HttpState,
     handler: H,
@@ -217,8 +216,8 @@ pub fn spawn_retry_worker(
 ///
 /// Two distinct keys by design:
 ///   * `admin_key`  — gateway-side only, `category="platform"`, scopes `["platform","system"]`.
-///     It is ALSO the deployment root secret (credential sealing + DB encryption derive from
-///     it), so it must never be handed to an agent host.
+///     It is a ServiceDID-derived Bearer leaf, not a deployment root; it must never be handed
+///     to an agent host.
 ///   * `system_key` — agent-side integration key, `category="system"`, scopes `["system"]`,
 ///     same `system_id`. This is what `aimail install -k` uses on a host: integrating an
 ///     agent never requires platform authority.
@@ -228,9 +227,9 @@ pub fn spawn_retry_worker(
 /// agent hosts instead obtain a system key from `POST /api/v1/activate-system`).
 #[derive(Clone, Debug, Default)]
 pub struct AdminKeys {
-    /// Freshly minted gateway-side admin key (empty ⇒ already existed).
+    /// ServiceDID-derived gateway-side admin key (empty ⇒ already existed).
     pub admin_key: String,
-    /// Freshly minted agent-side system key (empty ⇒ already existed / not requested).
+    /// ServiceDID-derived agent-side system key (empty ⇒ already existed / not requested).
     pub system_key: String,
     /// The instance's bootstrap system id (`<storage>/system.id`) — both keys carry it as
     /// their `system_id`, i.e. it is the identity a client must declare for them.
@@ -280,31 +279,26 @@ fn write_secret_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result
     }
 }
 
-/// Generate and persist the API keys. Returns the cleartext keys (one-time display).
-pub async fn setup_admin_key(
-    db: &crate::core::storage::Database,
-    config: &crate::core::config::Config,
-    system_store: std::sync::Arc<dyn crate::core::strategy::SystemStore>,
-    provision_system_key: bool,
-) -> crate::core::errors::AppResult<AdminKeys> {
-    setup_admin_key_with_credentials(db, config, system_store, provision_system_key, None, None)
-        .await
-}
-
-/// Like [`setup_admin_key`], but uses caller-provided admin/system credentials
-/// when present instead of minting random ones.
+/// Provision the API-key leaves from the caller-supplied ServiceDID-derived
+/// credentials.
 ///
-/// The Advanced/standalone target derives both credentials from its ServiceDID.
-/// Supplying them here keeps the existing API-key persistence/announcement flow
-/// unchanged while removing the independent random deployment root.
+/// Base Gateway, Advanced Gateway and Advanced/standalone derive both leaves
+/// from their ServiceDID and use this path. There is no random bootstrap
+/// fallback here: the admin key is an API Bearer leaf, not an independent
+/// deployment root.
 pub async fn setup_admin_key_with_credentials(
     db: &crate::core::storage::Database,
     config: &crate::core::config::Config,
     system_store: std::sync::Arc<dyn crate::core::strategy::SystemStore>,
     provision_system_key: bool,
-    provided_admin_key: Option<&str>,
-    provided_system_key: Option<&str>,
+    admin_key: &str,
+    system_key: &str,
 ) -> crate::core::errors::AppResult<AdminKeys> {
+    if admin_key.trim().is_empty() || (provision_system_key && system_key.trim().is_empty()) {
+        return Err(AppError::Config(
+            "ServiceDID-derived admin/system credentials are required for bootstrap".into(),
+        ));
+    }
     let db_arc = std::sync::Arc::new(db.clone());
     let factory = crate::core::factory::EnvFactory::new(db_arc, system_store);
 
@@ -329,7 +323,8 @@ pub async fn setup_admin_key_with_credentials(
     };
 
     // ── Gateway-side admin key (category=platform, scopes=[platform,system]) ──
-    // Stays on the gateway: it is the deployment root secret (sealing + DB encryption).
+    // Stays on the gateway as an API Bearer leaf; the ServiceDID is the
+    // deployment root for DB encryption, sealing and the code key.
     let existing = factory
         .list_api_keys_by_system(&bootstrap_id, "platform")
         .await
@@ -340,10 +335,7 @@ pub async fn setup_admin_key_with_credentials(
             "Admin key already exists, skipping bootstrap"
         );
     } else {
-        let raw_key = match provided_admin_key {
-            Some(key) if !key.trim().is_empty() => key.trim().to_string(),
-            _ => mint_api_key().0,
-        };
+        let raw_key = admin_key.trim().to_string();
         let key_hash =
             crate::core::api::seal::store_hash(&crate::core::api::auth::sha256_hex(&raw_key));
         let key_prefix = &raw_key[..8];
@@ -380,14 +372,8 @@ pub async fn setup_admin_key_with_credentials(
             .await
             .map_err(|e| AppError::Internal(format!("check system key: {e}")))?;
         if existing_system.is_empty() {
-            let (raw_system_key, system_prefix) = match provided_system_key {
-                Some(key) if !key.trim().is_empty() => {
-                    let key = key.trim().to_string();
-                    let prefix = key[..key.len().min(8)].to_string();
-                    (key, prefix)
-                }
-                _ => mint_api_key(),
-            };
+            let raw_system_key = system_key.trim().to_string();
+            let system_prefix = raw_system_key[..raw_system_key.len().min(8)].to_string();
             factory
                 .create_api_key(ApiKeyParams::new(
                     &bootstrap_id,
@@ -419,17 +405,6 @@ pub async fn setup_admin_key_with_credentials(
     }
 
     Ok(keys)
-}
-
-/// Mint a fresh 32-byte API key (hex) + its display prefix. No configuration override —
-/// there is deliberately no way to supply a key from config.
-fn mint_api_key() -> (String, String) {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let raw_bytes: [u8; 32] = rng.gen();
-    let raw_key = hex::encode(raw_bytes);
-    let prefix = raw_key[..8].to_string();
-    (raw_key, prefix)
 }
 
 /// Align a legacy single-system admin key to the platform-category shape (2026-09-26).
@@ -751,6 +726,11 @@ fn generate_and_save_bootstrap_id(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{system_key_action, SystemKeyAction};
+    use super::setup_admin_key_with_credentials;
+    use crate::base::strategy::BaseSystemStore;
+    use crate::core::config::Config;
+    use crate::core::storage::Database;
+    use std::sync::Arc;
 
     // Regression (2026-09-26, found live on a cloud fixture): the persistence step used to
     // compute the agent-side key path unconditionally, so a multi-system cloud deployment
@@ -781,5 +761,39 @@ mod tests {
             SystemKeyAction::ExpectExisting,
             "idempotent restart: the raw value only exists in the file"
         );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_accepts_only_supplied_service_did_derived_leaves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path().join("aimail.db"), 2, None).expect("open db");
+        let mut config = Config::default();
+        config.storage.path = dir.path().to_path_buf();
+        let admin = "a1".repeat(32);
+        let system = "b2".repeat(32);
+
+        let keys = setup_admin_key_with_credentials(
+            &db,
+            &config,
+            Arc::new(BaseSystemStore),
+            true,
+            &admin,
+            &system,
+        )
+        .await
+        .expect("bootstrap");
+        assert_eq!(keys.admin_key, admin);
+        assert_eq!(keys.system_key, system);
+
+        let empty = setup_admin_key_with_credentials(
+            &db,
+            &config,
+            Arc::new(BaseSystemStore),
+            true,
+            "",
+            &system,
+        )
+        .await;
+        assert!(empty.is_err(), "empty root-derived leaves must be rejected");
     }
 }
