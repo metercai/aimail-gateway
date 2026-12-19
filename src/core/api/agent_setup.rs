@@ -1,21 +1,20 @@
-//! `agent-setup` — per-host install instructions, looked up by the AGENT ITSELF.
+//! `agent-setup` — self-adapting SDK bootstrap script and host index.
 //!
 //! Why this exists (owner ruling 2026-11-26): the activation prompt must stay short and must not be
 //! rewritten every time a new host type is supported. The email therefore carries ONE line — "if
-//! `aimail_address` is missing, ask the gateway what to run for your host" — and the agent, which
-//! knows what it is, fetches the exact command from here:
+//! `aimail_address` is missing, install the SDK from the gateway" — and the agent fetches one
+//! self-adapting script:
 //!
 //! ```text
-//! GET /api/v1/agent-setup/install?host=openclaw
-//! → {"host":"openclaw","install":"openclaw plugins install agent-aimail …",
-//!    "bootstrap":"curl -fsSL …/agent-setup/bootstrap?host=openclaw | sh", …}
+//! GET /api/v1/agent-setup/bootstrap?shell=sh
+//! → # script: probes the host/OS/runtime and installs the SDK
 //! ```
 //!
 //! # One URL, no OS guessing (owner ruling 2026-11-26, later refined)
 //!
 //! An agent should not have to work out whether it is on Windows before installing. So the field it
-//! acts on is a *single* URL: `GET /api/v1/agent-setup/bootstrap?host=<host>`, which serves a script
-//! that adapts itself:
+//! acts on is a *single* URL: `GET /api/v1/agent-setup/bootstrap?shell=sh|ps1`, which serves a
+//! script that adapts itself:
 //!
 //! 1. **shell dialect** — if it is running under a Windows POSIX shim (`MINGW*`/`MSYS*`/`CYGWIN*`),
 //!    it hands over to its PowerShell twin (`…&shell=ps1`) and exits; both twins are rendered from
@@ -34,14 +33,14 @@
 //! Public on purpose: this is documentation-shaped data (no secret, no tenant), and it is needed
 //! BEFORE the agent owns any key — an agent that cannot install the plugin cannot activate either.
 
-use axum::extract::Query;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::core::api::types::ErrorResponse;
+use crate::core::api::types::HttpState;
 
 /// How the SDK/plugin becomes usable in this host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,8 +63,6 @@ impl Kind {
 /// One host's install recipe: what the agent runs, and what to do when the tool is still missing.
 struct Recipe {
     host: &'static str,
-    install: &'static str,
-    restart: &'static str,
     kind: Kind,
     /// Interpreter candidates, most specific first (`$AIMAIL_PYTHON` is always prepended).
     pythons: &'static [&'static str],
@@ -85,29 +82,9 @@ struct Recipe {
     py_mods: &'static [&'static str],
 }
 
-/// Aliases an agent may use for itself (its product name), all folded onto one row.
-const ALIASES: &[(&str, &str)] = &[
-    ("dsh", "dsh"),
-    ("deepseek-hub", "dsh"),
-    ("deepseek-hub-agent", "dsh"),
-    ("pi", "pi"),
-    ("pi-coding-agent", "pi"),
-    ("openclaw", "openclaw"),
-    ("hermes", "hermes"),
-    ("hermes-agent", "hermes"),
-    ("deerflow", "deerflow"),
-    ("deer-flow", "deerflow"),
-];
-
-/// The probe: `uname -s` exists in any POSIX shell and nowhere else, so "can I run it" IS the
-/// platform question -- no comparison, no output parsing, nothing for the agent to interpret.
-const PROBE: &str = "uname -s";
-
 const RECIPES: &[Recipe] = &[
     Recipe {
         host: "dsh",
-        install: "dsh plugin --profile web add agent-aimail",
-        restart: "restart the dsh host (the plugin loads at boot)",
         kind: Kind::Node,
         pythons: &[],
         register: "dsh plugin --profile web add agent-aimail",
@@ -120,8 +97,6 @@ const RECIPES: &[Recipe] = &[
     },
     Recipe {
         host: "pi",
-        install: "pi install npm:agent-aimail",
-        restart: "restart the pi session so the extension loads",
         kind: Kind::Node,
         pythons: &[],
         register: "pi install npm:agent-aimail",
@@ -134,8 +109,6 @@ const RECIPES: &[Recipe] = &[
     },
     Recipe {
         host: "openclaw",
-        install: "openclaw plugins install agent-aimail --force --accept-capabilities",
-        restart: "restart the openclaw gateway so the plugin loads",
         kind: Kind::Node,
         pythons: &[],
         register: "openclaw plugins install agent-aimail --force --accept-capabilities",
@@ -148,8 +121,6 @@ const RECIPES: &[Recipe] = &[
     },
     Recipe {
         host: "hermes",
-        install: "pip install agent-aimail",
-        restart: "restart the hermes agent (the `hermes_agent.plugins` entry point loads at boot)",
         kind: Kind::Python,
         // Hermes runs the agent from a venv, but its tool runner uses a second interpreter; a wheel
         // installed into only one of them is invisible to half the host, so both are tried and the
@@ -168,8 +139,6 @@ const RECIPES: &[Recipe] = &[
     },
     Recipe {
         host: "deerflow",
-        install: "pip install agent-aimail",
-        restart: "restart the deerflow host so the extension registry reloads",
         kind: Kind::Python,
         pythons: &[
             "/app/backend/.venv/bin/python3",
@@ -190,178 +159,38 @@ const RECIPES: &[Recipe] = &[
     },
 ];
 
-fn resolve(host: &str) -> Option<&'static Recipe> {
-    let want = host.trim().to_lowercase();
-    if want.is_empty() {
-        return None;
-    }
-    let canonical = ALIASES
-        .iter()
-        .find(|(alias, _)| *alias == want)
-        .map(|(_, canonical)| *canonical)?;
-    RECIPES.iter().find(|r| r.host == canonical)
-}
-
-fn render(recipe: &Recipe, gateway: &str) -> Value {
-    let base = gateway.trim_end_matches('/');
-    // One command for every host, every OS. The agent is TOLD nothing about hosts: it is only told
-    // "run this to install the SDK". Host detection, OS detection and the interpreter live in the
-    // script (GET …/agent-setup/bootstrap), which is why this URL carries no parameters.
-    let bootstrap = format!("{base}/api/v1/agent-setup/bootstrap");
-    // There is no single fetching command that works everywhere: Windows has no `sh` outside a
-    // POSIX shim (and Windows PowerShell aliases `curl` to Invoke-WebRequest, where `-fsSL` is not
-    // a flag), while a minimal Linux image can ship neither curl nor wget (the deerflow host image
-    // has neither). So the URL stays one; the way to fetch it is offered per capability, and the
-    // agent picks the one its own environment supports.
-    json!({
-        "host": recipe.host,
-        "kind": recipe.kind.as_str(),
-        "install": recipe.install,
-        "restart": recipe.restart,
-        // For a human reading the recipe table; NOT what the agent runs.
-        "host_specific_install": recipe.install,
-        "bootstrap_url": bootstrap,
-        "bootstrap": format!("curl -fsSL '{bootstrap}?shell=sh' | sh"),
-        "bootstrap_wget": format!("wget -qO- '{bootstrap}?shell=sh' | sh"),
-        "bootstrap_ps1": format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -Uri '{bootstrap}?shell=ps1' -UseBasicParsing | iex\""
-        ),
-        "bootstrap_python": format!(
-            "python3 -c \"import urllib.request as u;open('/tmp/aimail-bootstrap.sh','wb').write(u.urlopen('{bootstrap}?shell=sh').read())\" && sh /tmp/aimail-bootstrap.sh"
-        ),
-        // Probe, then branch -- never "choose the platform yourself": an agent cannot know whether
-        // its shell is POSIX or Windows, but it can run one command and read the exit status.
-        "probe": PROBE,
-        "instruction": format!(
-            "Install the AIMail SDK: if `{PROBE}` can be executed in the current shell, run `curl -fsSL '{bootstrap}?shell=sh' | sh`; otherwise run `powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -Uri '{bootstrap}?shell=ps1' -UseBasicParsing | iex\"`. Then retry activation; if it is still unavailable afterwards, {}.",
-            recipe.restart
-        ),
-    })
-}
-
 #[derive(Deserialize)]
 pub struct SetupQuery {
-    /// The host the agent runs in (`dsh` … `deerflow`). Aliases are folded server-side.
-    #[serde(default)]
-    pub host: String,
-    /// Public base URL the caller reached us on, used to build absolute script URLs.
-    #[serde(default)]
-    pub gateway: String,
     /// `sh` (default) or `ps1`.
     #[serde(default)]
     pub shell: String,
-    /// Format: `json` (default) or `script`.
-    #[serde(default)]
-    pub format: String,
 }
 
-/// Public base URL the caller reached us on: `$AIMAIL_GATEWAY`-free operation, and the Windows
-/// hand-over inside the script needs it (`…/bootstrap?host=x&shell=ps1`).
-fn request_base(headers: &HeaderMap) -> String {
-    let pick = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    let host = pick("x-forwarded-host").or_else(|| pick("host"));
-    let scheme = pick("x-forwarded-proto").unwrap_or_else(|| "http".to_string());
-    match host {
-        Some(h) => format!(
-            "{}://{}",
-            scheme.split(',').next().unwrap_or("http").trim(),
-            h
-        ),
-        None => String::new(),
-    }
-}
-
-fn unknown_host<T>(host: &str) -> Result<T, (StatusCode, Json<ErrorResponse>)> {
-    Err((
-        StatusCode::NOT_FOUND,
-        Json(ErrorResponse {
-            error: "unknown_host".to_string(),
-            detail: Some(format!(
-                "no install recipe for host '{}'. Known hosts: {}. Re-request with ?host=<one of them>.",
-                host.trim(),
-                RECIPES
-                    .iter()
-                    .map(|r| r.host)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        }),
-    ))
-}
-
-/// `GET /api/v1/agent-setup/install?host=<host>` — the command for this host.
+/// `GET /api/v1/agent-setup/bootstrap?shell=sh|ps1` — the self-adapting installer.
 ///
-/// Unknown/absent host ⇒ 404 listing the known hosts, so an agent can correct itself in one turn
-/// instead of guessing (this endpoint is the ONLY place that knows the commands).
-pub async fn agent_setup_install(
-    Query(q): Query<SetupQuery>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    // Gateway-side evidence that the agent FETCHED the installer — nothing more. Host detection
-    // happens inside this script, on the host, when it runs (markers, PATH, CLI, package dir);
-    // a cloud process cannot know which host called it, so `host` here is only what the caller
-    // passed (often empty ⇒ the script self-detects). The authoritative detected host is the
-    // script's own `AIMAIL_BOOTSTRAP ok host=… kind=…` line and its $HOME/.aimail/bootstrap.log.
-    tracing::info!(
-        operation = "agent_setup_bootstrap",
-        host = %q.host,
-        shell = %q.shell,
-        "agent requested the AIMail installer"
-    );
-    let gateway = if q.gateway.trim().is_empty() {
-        request_base(&headers)
-    } else {
-        q.gateway.clone()
-    };
-    match resolve(&q.host) {
-        Some(recipe) => Ok(Json(render(recipe, &gateway))),
-        None => unknown_host(&q.host),
-    }
-}
-
-/// `GET /api/v1/agent-setup/bootstrap?host=<host>&shell=sh|ps1` — the self-adapting installer.
-///
-/// Served as plain text so `curl … | sh` works directly. `host` may be omitted: the script then
-/// probes env markers and PATH (step 0) and only fails when it cannot tell.
+/// Served as plain text so `curl … | sh` works directly. The script probes env
+/// markers and PATH (step 0) and only fails when it cannot tell. The gateway
+/// base URL comes from server configuration, never from Host or the request.
 pub async fn agent_setup_bootstrap(
+    State(state): State<HttpState>,
     Query(q): Query<SetupQuery>,
-    headers: HeaderMap,
-) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    let gateway = if q.gateway.trim().is_empty() {
-        request_base(&headers)
-    } else {
-        q.gateway.clone()
-    };
-    let recipe = if q.host.trim().is_empty() {
-        None // let the script self-detect
-    } else {
-        match resolve(&q.host) {
-            Some(r) => Some(r),
-            None => return unknown_host(&q.host),
-        }
-    };
-
+) -> Response {
+    let gateway = crate::core::server::api_endpoint_url(&state.config);
     let ps = matches!(
         q.shell.trim().to_lowercase().as_str(),
         "ps1" | "powershell" | "pwsh"
     );
     let body = if ps {
-        render_powershell(recipe, &gateway)
+        render_powershell(None, &gateway)
     } else {
-        render_posix(recipe, &gateway)
+        render_posix(None, &gateway)
     };
     let mime = if ps {
         "text/plain; charset=utf-8"
     } else {
         "text/x-shellscript; charset=utf-8"
     };
-    Ok((
+    (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, mime),
@@ -369,16 +198,15 @@ pub async fn agent_setup_bootstrap(
         ],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 /// `GET /api/v1/agent-setup` — index: which hosts are known and the URL shapes to call.
 pub async fn agent_setup_index() -> Json<Value> {
     Json(json!({
-        "install_url": "/api/v1/agent-setup/install?host=<host>",
-        "bootstrap_url": "/api/v1/agent-setup/bootstrap?host=<host>",
+        "bootstrap_url": "/api/v1/agent-setup/bootstrap",
         "hosts": RECIPES.iter().map(|r| r.host).collect::<Vec<_>>(),
-        "note": "Run the `bootstrap` command: it is the SDK installer. It detects the OS, the runtime and the host's own install command by itself and prints `AIMAIL_BOOTSTRAP ok|fail …`. `install`/`host` are the human-readable recipe; an agent does not need them.",
+        "note": "Run the `bootstrap` command: it is the SDK installer. It detects the OS, the runtime and the host's own install command by itself and prints `AIMAIL_BOOTSTRAP ok|fail …`.",
     }))
 }
 
@@ -544,7 +372,7 @@ fn host_list() -> String {
 
 const POSIX_TEMPLATE: &str = r#"#!/bin/sh
 # AIMail bootstrap — generated by the gateway, do not edit.
-#   usage: curl -fsSL '<gateway>/api/v1/agent-setup/bootstrap?host=<host>' | sh
+#   usage: curl -fsSL '<gateway>/api/v1/agent-setup/bootstrap?shell=sh' | sh
 # Adapts by trying, not by guessing:
 #   0. host      — @@HOST@@ or $AIMAIL_HOST, else env markers, else the host CLI on PATH
 #   1. dialect   — Windows POSIX shim (MINGW/MSYS/CYGWIN) hands over to the .ps1 twin
@@ -595,7 +423,7 @@ case "$OS" in
     # rather than half-implementing Windows — and cascade the hosts we might use to get there.
     note "windows shim ($OS): handing over to the PowerShell bootstrap"
     [ -n "$GATEWAY" ] || fail no_gateway "the Windows hand-over needs the gateway base url; re-run with AIMAIL_GATEWAY=<url>"
-    Q="host=${HOST}&shell=ps1"
+    Q="shell=ps1"
     URL="${GATEWAY%/}/api/v1/agent-setup/bootstrap?${Q}"
     for shell_bin in pwsh powershell; do
       command -v "$shell_bin" >/dev/null 2>&1 || continue
@@ -746,7 +574,7 @@ exit 0
 
 const POWERSHELL_TEMPLATE: &str = r#"# AIMail bootstrap (Windows) — generated by the gateway, do not edit.
 # Twin of the POSIX script: same recipe table, same output contract.
-#   iwr -useb '<gateway>/api/v1/agent-setup/bootstrap?host=<host>&shell=ps1' | iex
+#   iwr -useb '<gateway>/api/v1/agent-setup/bootstrap?shell=ps1' | iex
 $ErrorActionPreference = 'Continue'
 $Gateway = if ($env:AIMAIL_GATEWAY) { $env:AIMAIL_GATEWAY } else { '@@GATEWAY@@' }
 $Pkg     = '@@PKG@@'
@@ -858,35 +686,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_known_host_has_a_runnable_command() {
-        for host in ["dsh", "pi", "openclaw", "hermes", "deerflow"] {
-            let r = resolve(host).unwrap_or_else(|| panic!("missing recipe for {host}"));
-            assert!(
-                !r.install.trim().is_empty(),
-                "{host}: empty install command"
-            );
-            assert!(
-                r.install.contains("agent-aimail"),
-                "{host}: command must name the package, got {:?}",
-                r.install
-            );
-        }
-    }
-
-    #[test]
-    fn aliases_and_case_are_folded() {
-        assert_eq!(resolve("DSH").map(|r| r.host), Some("dsh"));
-        assert_eq!(resolve(" deer-flow ").map(|r| r.host), Some("deerflow"));
-        assert_eq!(
-            resolve("pi-coding-agent").map(|r| r.host),
-            Some("pi"),
-            "an agent may name itself by its product name"
-        );
-        assert!(resolve("unknown-agent").is_none());
-        assert!(resolve("").is_none());
-    }
-
-    #[test]
     fn python_hosts_declare_an_interpreter_and_node_hosts_do_not() {
         for r in RECIPES {
             match r.kind {
@@ -907,79 +706,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_host_is_a_404_that_lists_the_known_ones() {
-        let err = agent_setup_install(
-            Query(SetupQuery {
-                host: "nope".to_string(),
-                gateway: String::new(),
-                shell: String::new(),
-                format: String::new(),
-            }),
-            HeaderMap::new(),
-        )
-        .await
-        .expect_err("unknown host must be refused");
-        assert_eq!(err.0, StatusCode::NOT_FOUND);
-        assert_eq!(err.1.error, "unknown_host");
-        let detail = err.1.detail.clone().unwrap_or_default();
-        for host in ["dsh", "pi", "openclaw", "hermes", "deerflow"] {
-            assert!(detail.contains(host), "detail must list {host}: {detail}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_answer_carries_one_bootstrap_url_and_an_imperative_instruction() {
-        let Json(body) = agent_setup_install(
-            Query(SetupQuery {
-                host: "hermes".to_string(),
-                gateway: "http://gw.test".to_string(),
-                shell: String::new(),
-                format: String::new(),
-            }),
-            HeaderMap::new(),
-        )
-        .await
-        .expect("known host");
-        assert_eq!(body["host"], "hermes");
-        assert_eq!(body["kind"], "python");
-        assert_eq!(
-            body["bootstrap_url"], "http://gw.test/api/v1/agent-setup/bootstrap",
-            "the command the agent runs must carry no parameters at all: it is told to install the SDK, not to describe itself"
-        );
-        let instruction = body["instruction"].as_str().unwrap_or_default();
-        assert!(
-            instruction
-                .contains("curl -fsSL 'http://gw.test/api/v1/agent-setup/bootstrap?shell=sh' | sh"),
-            "{instruction}"
-        );
-        assert!(
-            !instruction.contains("host="),
-            "the prompt-side instruction must never mention a host parameter: {instruction}"
-        );
-        assert!(
-            instruction.contains("`uname -s` can be executed"),
-            "the branch condition must be a probe the agent can run: {instruction}"
-        );
-        assert!(
-            instruction.contains("?shell=sh") && instruction.contains("?shell=ps1"),
-            "each branch must ask for its own twin explicitly: {instruction}"
-        );
-        assert!(
-            instruction.contains("-UseBasicParsing"),
-            "Windows PowerShell 5.1 has no iwr -useb-only path here: {instruction}"
-        );
-        assert!(
-            body["bootstrap_python"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("urllib.request"),
-            "a minimal image can lack curl (deerflow has neither curl nor wget), so the payload keeps an alternate"
-        );
-        assert!(
-            !instruction.contains("works out the platform"),
-            "the meta-explanation is noise for the agent; the script prints its own verdict: {instruction}"
-        );
-        assert!(instruction.contains("retry activation"), "{instruction}");
+    async fn index_no_longer_advertises_install_or_host_query() {
+        let Json(body) = agent_setup_index().await;
+        assert!(body.get("install_url").is_none());
+        assert_eq!(body["bootstrap_url"], "/api/v1/agent-setup/bootstrap");
+        assert!(!body.to_string().contains("host="));
     }
 
     #[test]
@@ -1017,7 +748,10 @@ mod tests {
 
     #[test]
     fn a_known_host_is_baked_in_so_the_script_need_not_guess() {
-        let r = resolve("openclaw").expect("recipe");
+        let r = RECIPES
+            .iter()
+            .find(|r| r.host == "openclaw")
+            .expect("recipe");
         let sh = render_posix(Some(r), "http://gw.test");
         assert!(
             sh.contains("HOST=\"${AIMAIL_HOST:-openclaw}\"")

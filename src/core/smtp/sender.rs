@@ -20,6 +20,180 @@ use crate::core::smtp::mx_deliverer::MxDelivererImpl;
 use crate::core::smtp::transport::{build_transport, SmtpTransportMode};
 use crate::core::strategy::OutboundTransform;
 
+// ── H-11: outbound recipient classification ──────────────────────
+
+/// Classification of one outbound recipient, using the same rules as the send
+/// API's internal/external split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecipientClass {
+    /// Delivered internally (webhook / board / unregistered same-system
+    /// address); must never appear in an SMTP envelope.
+    Internal,
+    /// Deliverable over SMTP/MX.
+    External,
+}
+
+/// Normalize a domain for internal/external matching: trim, lowercase, drop
+/// trailing dots, and convert an IDN to its ASCII (punycode) form via the URL
+/// host parser (the same normalization the webhook target parser relies on).
+pub(crate) fn normalize_domain_for_classification(domain: &str) -> String {
+    let lowered = domain.trim().trim_end_matches('.').to_lowercase();
+    if lowered.is_ascii() {
+        return lowered;
+    }
+    reqwest::Url::parse(&format!("http://{lowered}/"))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .map(|h| h.trim_end_matches('.').to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or(lowered)
+}
+
+/// Normalize a full email address for internal/external matching: trim,
+/// lowercase, strip a trailing dot from the domain, and IDN→ASCII the domain.
+pub(crate) fn normalize_address_for_classification(addr: &str) -> String {
+    let trimmed = addr.trim().to_lowercase();
+    match trimmed.rsplit_once('@') {
+        Some((local, domain)) => {
+            format!("{}@{}", local, normalize_domain_for_classification(domain))
+        }
+        None => normalize_domain_for_classification(&trimmed),
+    }
+}
+
+fn raw_lower_without_trailing_dot(addr: &str) -> String {
+    let lower = addr.trim().to_lowercase();
+    match lower.rsplit_once('@') {
+        Some((local, domain)) => format!("{}@{}", local, domain.trim_end_matches('.')),
+        None => lower.trim_end_matches('.').to_string(),
+    }
+}
+
+fn push_unique(out: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !out.iter().any(|v| v == &value) {
+        out.push(value);
+    }
+}
+
+/// Candidate lookup keys for an outbound recipient.
+///
+/// The send API strips a persona prefix before classifying (all addresses for
+/// non-shared systems, only two-or-more-dot locals for shared systems) and
+/// lowercases recipients on the way in. Records created before `rcpt` existed
+/// (or with a stale `rcpt`) may still hold the un-stripped, mixed-case,
+/// trailing-dot or IDN form, so we check every normalized representation and
+/// the persona-stripped base form.
+fn classification_address_candidates(addr: &str, system_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let raw_lower = addr.trim().to_lowercase();
+    let raw_no_dot = raw_lower_without_trailing_dot(addr);
+    let normalized = normalize_address_for_classification(addr);
+
+    push_unique(&mut out, normalized.clone());
+    push_unique(&mut out, raw_lower.clone());
+    push_unique(&mut out, raw_no_dot);
+
+    // Persona-prefixed forms: mirror the send API's persona stripping rule.
+    let shared_system = system_id.starts_with("shared-");
+    for variant in [normalized, raw_lower] {
+        if crate::board::addr::is_board_address(&variant) {
+            continue;
+        }
+        let dots = variant
+            .rsplit_once('@')
+            .map(|(local, _)| local.matches('.').count())
+            .unwrap_or(0);
+        let should_strip = if shared_system { dots >= 2 } else { dots >= 1 };
+        if !should_strip {
+            continue;
+        }
+        let (base, persona) = crate::core::email::utils::strip_persona(&variant);
+        if persona.is_empty() {
+            continue;
+        }
+        push_unique(&mut out, normalize_address_for_classification(&base));
+        push_unique(&mut out, raw_lower_without_trailing_dot(&base));
+    }
+    out
+}
+
+fn classification_domain_candidates(addresses: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in addresses {
+        if let Some((_, domain)) = key.rsplit_once('@') {
+            push_unique(&mut out, domain.to_string());
+        }
+    }
+    out
+}
+
+/// H-11: classify an outbound recipient as internal (never put it in the SMTP
+/// envelope) or external, using the same rules as the send API:
+///
+/// 1. board addresses (`*.a2a@`) are always internal;
+/// 2. exact full-address match (normalized, plus persona-stripped base):
+///    active and owned by `system_id` **or** by any `shared-*` system → internal;
+/// 3. domain-level fallback: active bare domain owned by `system_id` →
+///    internal (send API's "unregistered" bucket — auto-reply, not MX);
+/// 4. otherwise external.
+///
+/// Database errors are propagated (fail closed: callers retry instead of
+/// silently dropping or mis-classifying recipients).
+pub(crate) async fn classify_outbound_recipient(
+    env: &crate::core::factory::EnvFactory,
+    recipient: &str,
+    system_id: &str,
+) -> AppResult<RecipientClass> {
+    if crate::board::addr::is_board_address(recipient) {
+        return Ok(RecipientClass::Internal);
+    }
+
+    let candidates = classification_address_candidates(recipient, system_id);
+    for key in &candidates {
+        match env.lookup_domain_addr(key).await {
+            Ok(Some(record))
+                if record.is_active
+                    && (record.system_id == system_id
+                        || record.system_id.starts_with("shared-")) =>
+            {
+                return Ok(RecipientClass::Internal);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    operation = "loopback_db_error",
+                    recipient = %recipient,
+                    key = %key,
+                    error = %e,
+                    "Database error during loopback lookup — failing closed"
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    for key in classification_domain_candidates(&candidates) {
+        match env.lookup_domain_addr(&key).await {
+            Ok(Some(record)) if record.is_active && record.system_id == system_id => {
+                return Ok(RecipientClass::Internal);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    operation = "loopback_db_error",
+                    recipient = %recipient,
+                    key = %key,
+                    error = %e,
+                    "Database error during loopback lookup — failing closed"
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(RecipientClass::External)
+}
+
 // ── SmtpRelay ─────────────────────────────────────────────────────
 
 /// Outbound SMTP relay — supports both upstream relay and direct MX modes.
@@ -138,7 +312,9 @@ impl SmtpRelay {
         let recipients = record.recipients_parsed();
         // Envelope (RCPT TO) = external recipients only — internal
         // recipients are delivered via webhook, never over SMTP.
-        let external = self.filter_external_recipients(&recipients).await?;
+        let external = self
+            .filter_external_recipients(&recipients, &record.system_id)
+            .await?;
 
         if external.is_empty() {
             info!(
@@ -369,45 +545,310 @@ impl SmtpRelay {
     async fn filter_external_recipients(
         &self,
         recipients: &crate::core::email::storage::Recipients,
+        system_id: &str,
     ) -> AppResult<Vec<Address>> {
         let mut external = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for r in recipients.to.iter().chain(recipients.cc.iter()) {
-            let lower = r.to_lowercase();
-            if !seen.insert(lower.clone()) {
+        // H-11: the authoritative delivery set is `rcpt` when present, falling
+        // back to to+cc for records written before `rcpt` existed. Never derive
+        // the envelope classification from the bare domain alone.
+        let system_sender = normalize_address_for_classification(&self.system_sender);
+        for r in recipients.delivery() {
+            let normalized = normalize_address_for_classification(r);
+            if !seen.insert(normalized.clone()) {
                 continue;
             }
             // System sender (noreply@{domain}) as a recipient is a sink,
             // never deliverable — exclude from the envelope unconditionally
             // (see `system_sender` field docs for the storm rationale).
-            if lower == self.system_sender {
+            if normalized == system_sender {
                 info!(operation="system_sender_sink", recipient = %r,
                       "System sender as recipient — excluded from SMTP envelope");
                 continue;
             }
-            let addr = match parse_address(r) {
+            // Board addresses are command-flow targets, always internal.
+            if crate::board::addr::is_board_address(r) {
+                info!(operation="loopback_skip", recipient = %r,
+                      "Board address — excluded from SMTP envelope");
+                continue;
+            }
+            // Full-address + domain + shared-system classification, same as
+            // the send API, passing the record's owning system.
+            match classify_outbound_recipient(&self.email_factory.env_factory, r, system_id).await?
+            {
+                RecipientClass::Internal => {
+                    info!(operation="loopback_skip", recipient = %r,
+                          "Loopback prevention: skipping internal recipient");
+                    continue;
+                }
+                RecipientClass::External => {}
+            }
+            // Envelope address is the normalized full address (case-folded,
+            // trailing dot removed, IDN punycoded); never the persona-stripped
+            // base, which is only a classification key.
+            let addr = match parse_address(&normalized) {
                 Ok(a) => a,
                 Err(_) => continue,
             };
-            match self
-                .email_factory
-                .env_factory
-                .lookup_domain_addr(r.rsplit('@').next().unwrap_or(r))
-                .await
-            {
-                Ok(Some(_)) => {
-                    info!(operation="loopback_skip", recipient = %r, "Loopback prevention: skipping internal-domain recipient")
-                }
-                Ok(None) => external.push(addr),
-                Err(e) => {
-                    // Fail closed: a DB error here must not silently drop
-                    // external recipients — propagate so delivery is retried
-                    // instead of losing mail.
-                    warn!(operation="loopback_db_error", recipient = %r, error = %e, "Database error during loopback lookup — failing closed");
-                    return Err(e);
-                }
-            }
+            external.push(addr);
         }
         Ok(external)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::strategy::{BaseSystemStore, NoopOutboundTransform};
+    use crate::core::email::factory::EmailFactory;
+    use crate::core::email::storage::Recipients;
+    use crate::core::storage::Database;
+
+    /// Build a relay with an isolated temp DB. No SMTP connection is made;
+    /// only `filter_external_recipients` is exercised.
+    fn test_relay() -> SmtpRelay {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aimailgw-sender-h11-{}-{ts}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(Database::open(dir.join("aimail.db"), 1, None).unwrap());
+        let ef = std::sync::Arc::new(EmailFactory::new(
+            db,
+            dir.join("att"),
+            std::sync::Arc::new(BaseSystemStore),
+        ));
+        let cfg = RelayConfig {
+            smtp_server: Some("smtp://127.0.0.1:1".to_string()),
+            ..Default::default()
+        };
+        SmtpRelay::from_config(
+            &cfg,
+            ef,
+            Some("test"),
+            std::sync::Arc::new(NoopOutboundTransform),
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn seed_domains(relay: &SmtpRelay) {
+        let env = &relay.email_factory.env_factory;
+        // Same-system full-address agent.
+        env.create_domain("d-agent", "sys1", "agent@test.com", None, None, None)
+            .await
+            .unwrap();
+        // Shared-system full address (persona/shared system).
+        env.create_domain(
+            "d-shared-persona",
+            "shared-team",
+            "persona@shared.test",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Same-system bare domain => unregistered addresses are internal.
+        env.create_domain("d-corp", "sys1", "corp.test", None, None, None)
+            .await
+            .unwrap();
+        // IDN address stored in punycode.
+        env.create_domain(
+            "d-idn",
+            "sys1",
+            "user@xn--bcher-kva.example",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Shared-system bare domain: the send API's domain fallback only treats
+        // same-system domains as internal, so this must NOT mark every
+        // `@shared.test` address internal by itself.
+        env.create_domain(
+            "d-shared-domain",
+            "shared-team",
+            "shared.test",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn recipients(to: &[&str], cc: &[&str], rcpt: &[&str]) -> Recipients {
+        Recipients {
+            to: to.iter().map(|s| s.to_string()).collect(),
+            cc: cc.iter().map(|s| s.to_string()).collect(),
+            rcpt: rcpt.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn envelope(ext: &[Address]) -> Vec<String> {
+        ext.iter().map(|a| a.to_string().to_lowercase()).collect()
+    }
+
+    #[tokio::test]
+    async fn h11_persona_and_shared_system_internal_addresses_are_not_enveloped() {
+        let relay = test_relay();
+        seed_domains(&relay).await;
+
+        // Full-address registered agent, shared-system full address,
+        // persona-prefixed form of the agent, and a same-system domain-level
+        // (unregistered) address. No rcpt => to+cc is the delivery set.
+        let r = recipients(
+            &["agent@test.com", "support.agent@test.com"],
+            &["persona@shared.test", "anyone@corp.test"],
+            &[],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert!(
+            ext.is_empty(),
+            "all internal recipients must be filtered: {:?}",
+            envelope(&ext)
+        );
+
+        // Shared-system sender: single-dot locals are profile.system names
+        // (not persona prefixes) and the registered shared full address is
+        // still internal; two-dot persona form strips to the full address.
+        // A bare shared-system domain is same-system for this sender, so the
+        // domain fallback also classifies it internal.
+        let r = recipients(
+            &[
+                "persona@shared.test",
+                "support.sys.persona@shared.test",
+                "bob@shared.test",
+            ],
+            &[],
+            &[],
+        );
+        let ext = relay
+            .filter_external_recipients(&r, "shared-team")
+            .await
+            .unwrap();
+        assert!(
+            ext.is_empty(),
+            "shared-system sender must classify full-address/domain matches internal: {:?}",
+            envelope(&ext)
+        );
+
+        // The shared bare domain is NOT internal for a different (non-shared)
+        // system: the send API's domain fallback requires same-system owner.
+        let r = recipients(&["bob@shared.test"], &[], &[]);
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(envelope(&ext), vec!["bob@shared.test"]);
+    }
+
+    #[tokio::test]
+    async fn h11_rcpt_is_authoritative_when_present() {
+        let relay = test_relay();
+        seed_domains(&relay).await;
+
+        // to/cc include internals, but rcpt is already external-only. The
+        // envelope must be exactly rcpt; internals in headers are ignored.
+        let r = recipients(
+            &["agent@test.com", "ext@outside.example"],
+            &["persona@shared.test"],
+            &["ext@outside.example"],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(envelope(&ext), vec!["ext@outside.example"]);
+
+        // rcpt is still classified: an internal address in rcpt (bad / stale
+        // data) must be dropped; a mixed rcpt yields only the external.
+        let r = recipients(
+            &[
+                "agent@test.com",
+                "ext@outside.example",
+                "persona@shared.test",
+            ],
+            &[],
+            &[
+                "ext@outside.example",
+                "agent@test.com",
+                "persona@shared.test",
+                "support.agent@test.com",
+            ],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(envelope(&ext), vec!["ext@outside.example"]);
+    }
+
+    #[tokio::test]
+    async fn h11_rcpt_missing_falls_back_to_to_plus_cc() {
+        let relay = test_relay();
+        seed_domains(&relay).await;
+
+        let r = recipients(
+            &["agent@test.com", "ext1@outside.example"],
+            &["persona@shared.test", "ext2@outside.example"],
+            &[],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(
+            envelope(&ext),
+            vec!["ext1@outside.example", "ext2@outside.example"]
+        );
+    }
+
+    #[tokio::test]
+    async fn h11_case_trailing_dot_and_idn_normalization() {
+        let relay = test_relay();
+        seed_domains(&relay).await;
+
+        // Case + trailing dot on full address/domain, and IDN supplied in
+        // Unicode while the registry stores punycode.
+        let r = recipients(
+            &["AGENT@TEST.COM.", "user@BÜCHER.EXAMPLE."],
+            &["Persona@Shared.Test.", "USER@XN--BCHER-KVA.EXAMPLE"],
+            &[],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert!(
+            ext.is_empty(),
+            "normalized internal addresses must be filtered: {:?}",
+            envelope(&ext)
+        );
+
+        // External addresses are normalized in the envelope and deduped
+        // case-insensitively (including trailing dot).
+        let r = recipients(&["EXT@Outside.Example", "ext@outside.example."], &[], &[]);
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(envelope(&ext), vec!["ext@outside.example"]);
+    }
+
+    #[tokio::test]
+    async fn h11_mixed_internal_external_envelope_contains_only_external() {
+        let relay = test_relay();
+        seed_domains(&relay).await;
+
+        let r = recipients(
+            &["agent@test.com", "ext@outside.example"],
+            &["persona@shared.test", "cc-ext@outside.example"],
+            &[],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(
+            envelope(&ext),
+            vec!["ext@outside.example", "cc-ext@outside.example"]
+        );
+
+        // System sink and board addresses never enter the envelope.
+        let r = recipients(
+            &["noreply@test", "board.a2a@test.com", "ext@outside.example"],
+            &[],
+            &[],
+        );
+        let ext = relay.filter_external_recipients(&r, "sys1").await.unwrap();
+        assert_eq!(envelope(&ext), vec!["ext@outside.example"]);
     }
 }

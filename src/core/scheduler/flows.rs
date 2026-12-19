@@ -190,7 +190,7 @@ pub(crate) async fn periodic_inspection(
         "webhook" => {
             deliver_webhook(email_factory, http_client, config, record, metrics, trigger).await
         }
-        _ => deliver_smtp(smtp_relay, record, metrics, config, email_factory).await,
+        _ => deliver_smtp(smtp_relay, record, metrics, config, attachment_factory).await,
     };
 
     // Success → mark completed or delivered
@@ -299,7 +299,7 @@ pub(crate) async fn immediate_forward(
         "webhook" => {
             deliver_webhook(email_factory, http_client, config, record, metrics, trigger).await
         }
-        _ => deliver_smtp(smtp_relay, record, metrics, config, email_factory).await,
+        _ => deliver_smtp(smtp_relay, record, metrics, config, attachment_factory).await,
     };
 
     if last_error.is_none() {
@@ -417,14 +417,30 @@ pub(crate) async fn process_expired_attachments(
         let extension = attachment.file_extension();
 
         // ── Check if this attachment is shared across multiple emails ──
-        let mail_count = attachment_factory
-            .count_mail_ids(&attachment.id)
-            .await
-            .unwrap_or(1);
-        let perm_count = attachment_factory
-            .count_permissions(&attachment.id)
-            .await
-            .unwrap_or(0);
+        let mail_count = match attachment_factory.count_mail_ids(&attachment.id).await {
+            Ok(count) => count,
+            Err(e) => {
+                warn!(
+                    operation = "attachment_expiry_skipped",
+                    attachment_id = %attachment.id,
+                    error = %e,
+                    "mail reference count failed; not deleting attachment"
+                );
+                continue;
+            }
+        };
+        let perm_count = match attachment_factory.count_permissions(&attachment.id).await {
+            Ok(count) => count,
+            Err(e) => {
+                warn!(
+                    operation = "attachment_expiry_skipped",
+                    attachment_id = %attachment.id,
+                    error = %e,
+                    "permission count failed; not deleting attachment"
+                );
+                continue;
+            }
+        };
 
         // Collect mail_ids referenced by this attachment for later cascade
         if let Some(ref mail_ids) = attachment.mail_id {

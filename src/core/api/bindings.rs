@@ -4,15 +4,10 @@
 //! `AIMailDidBinding-v1` proves possession of the newly enrolled DID. Anchor creation is
 //! forwarded to chain-owner; the gateway never invents an EmailBinding authority.
 
-use axum::{
-    extract::{Extension, State},
-    http::StatusCode,
-    Json,
-};
+use axum::{extract::State, http::StatusCode, Json};
 use serde_json::Value;
 
 use crate::core::api::types::{ErrorResponse, HttpState};
-use crate::core::storage::ApiKeyRecord;
 
 fn binding_error(
     status: StatusCode,
@@ -36,7 +31,7 @@ fn now_unix() -> u64 {
 }
 
 fn scope_check(
-    principal: &ApiKeyRecord,
+    principal: &crate::core::authz::Principal,
     address: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     if principal.email_address.is_empty() || !principal.email_address.eq_ignore_ascii_case(address)
@@ -92,7 +87,7 @@ async fn require_binding_domain(
 /// `POST /api/v1/did/bindings` — enroll a new DID for the authenticated address.
 pub async fn enroll_did_binding(
     State(state): State<HttpState>,
-    Extension(principal): Extension<ApiKeyRecord>,
+    principal: crate::core::authz::Principal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let did = body
@@ -212,6 +207,7 @@ pub async fn enroll_did_binding(
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -258,7 +254,7 @@ pub async fn enroll_did_binding(
 /// `POST /api/v1/did/bindings/primary` — switch the primary binding for one purpose.
 pub async fn set_primary_binding(
     State(state): State<HttpState>,
-    Extension(principal): Extension<ApiKeyRecord>,
+    principal: crate::core::authz::Principal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let did = body
@@ -317,7 +313,7 @@ pub async fn set_primary_binding(
 /// `POST /api/v1/did/bindings/renew` — replace the EmailBinding anchor for one active binding.
 pub async fn renew_binding(
     State(state): State<HttpState>,
-    Extension(principal): Extension<ApiKeyRecord>,
+    principal: crate::core::authz::Principal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let did = body
@@ -394,6 +390,7 @@ pub async fn renew_binding(
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -434,7 +431,7 @@ pub async fn renew_binding(
 /// `POST /api/v1/did/bindings/revoke` — soft-revoke one binding (anchor history is retained).
 pub async fn revoke_binding(
     State(state): State<HttpState>,
-    Extension(principal): Extension<ApiKeyRecord>,
+    principal: crate::core::authz::Principal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let did = body

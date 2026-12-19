@@ -44,13 +44,12 @@ aimail-gateway 在原生收发邮件基础上，还针对 Agent 邮件的场景�
 - SMTP 协议出站 — 可直投目标邮件域，也可配置的外部邮件中继
 - 内地址转发 — 同网关收件人内转直投，避免在外部网络兜圈子
 - 发信调度 — 异步队列投递，失败自动重试，过期资源自动回收
-- 退信处理 — 兼容RFC 3464标准的发信后自动退信识别和处理
 
 **安全：**
 - 默认双向白名单 — 默认拒绝非授权发件人，出站内容无法外发未授权收件地址
 - 绑定安全员 — 为每 Agent 配置安全员地址，配套指令邮件管控关键操作，做安全兜底
-- API Key 认证 — 每 Agent 独立 Key，HMAC 请求签名，明文 Key 不过网
-- 分级API key — 区分 platform/system/agent 等不同级别的key，各场景独立，互不见面
+- Agent 身份认证 — 地址 DID 使用 `AIMail-HttpSig-v1` 签名请求；管理面使用 HMAC API key，明文不过网
+- 分级管理凭据 — platform / system / domain / agent_admin 目标边界；agent 地址侧 API key 已退役
 - 行为限定 — 基于角色和作用域的行为限定，规避行为风险
 - 回环阻断 — 内收件人地址不外发，内发件人地址不入站，自动回复邮件不重试，避免循环调用
 - 审计日志 — 关键操作全记录，可审计追溯
@@ -142,7 +141,10 @@ curl -sf http://127.0.0.1:8080/health
 |---------|--------|------|
 | `bind` | `[smtp]` | 入站 SMTP 监听地址，默认 `0.0.0.0:25` |
 | `hostname` | `[smtp]` | **必填**。EHLO 主机名与出站连接的 PTR 名，须与 VPS 的 PTR 记录一致（如 `mail.example.com`）；缺失将启动失败 |
+| `command_timeout_secs` / `data_timeout_secs` / `write_timeout_secs` | `[smtp]` | 入站 SMTP 有界时限（默认命令空闲 60 秒、DATA 总时限 600 秒、写超时 30 秒） |
+| `max_connections_per_ip` / `connection_rate_limit_per_minute` | `[smtp]` | 每 IP 入站连接数与连接速率上限（默认 10 个活跃、60 次/分钟） |
 | `bind` | `[http]` | HTTP API 监听地址，默认 `0.0.0.0:8080` |
+| `max_concurrent_requests` / `request_timeout_secs` / `max_requests_per_minute_per_ip` | `[http]` | 共享 HTTP 入口限制（默认 256 并发、30 秒总时限、每 IP 600 次/分钟） |
 | `smtp_server` | `[relay]` | 外部邮件中继地址（如 `smtp://smtp.example.com:587`） |
 | `username / password` | `[relay]` | 中继认证凭据 |
 | `path` | `[storage]` | 数据目录（数据库、附件），默认 `./data` |
@@ -224,10 +226,12 @@ path = "./data"
 # archive_retention_days = 90             # 归档看板保留天数（默认不限）
 ```
 
-### API 签名协议
+### API 认证
 
-`/api/v1/*` 的每个请求都带身份头 + HMAC-SHA256 签名（方法/路径/时间戳/正文），明文 Key 不过网，
-旧的 `X-Api-Key` 头已不再接受。头名称、key 分级与待签名字符串规范见签名协议参考文档（内部资料，可向维护者索取）。
+Agent/地址请求使用地址 DID（`X-Aimail-*` / `AIMail-HttpSig-v1`）。管理 API key 使用
+HMAC-SHA256（方法/路径/时间戳/正文），明文 Key 不过网，旧的 `X-Api-Key` 头已不再接受。
+base 只保留启动自举的 admin/system key、自身轮换（`POST /api/v1/key/rotate`）和 `/whoami`；
+管理面 API key CRUD 由 advanced 版提供。完整权限矩阵见 [PERMISSIONS.md](./PERMISSIONS.md)。
 
 ### 环境变量覆盖
 
@@ -236,7 +240,15 @@ path = "./data"
 | 环境变量 | 覆盖字段 |
 |---------|---------|
 | `AIMAILGW_HTTP_ADDR` | `[http] bind` |
+| `AIMAILGW_HTTP_MAX_CONCURRENT_REQUESTS` | `[http] max_concurrent_requests` |
+| `AIMAILGW_HTTP_REQUEST_TIMEOUT_SECS` | `[http] request_timeout_secs` |
+| `AIMAILGW_HTTP_MAX_REQUESTS_PER_MINUTE_PER_IP` | `[http] max_requests_per_minute_per_ip` |
 | `AIMAILGW_SMTP_ADDR` | `[smtp] bind` |
+| `AIMAILGW_SMTP_COMMAND_TIMEOUT_SECS` | `[smtp] command_timeout_secs` |
+| `AIMAILGW_SMTP_DATA_TIMEOUT_SECS` | `[smtp] data_timeout_secs` |
+| `AIMAILGW_SMTP_WRITE_TIMEOUT_SECS` | `[smtp] write_timeout_secs` |
+| `AIMAILGW_SMTP_MAX_CONNECTIONS_PER_IP` | `[smtp] max_connections_per_ip` |
+| `AIMAILGW_SMTP_CONNECTION_RATE_LIMIT_PER_MINUTE` | `[smtp] connection_rate_limit_per_minute` |
 | `AIMAILGW_STORAGE_PATH` | `[storage] path` |
 | `AIMAILGW_RELAY_SMTP_SERVER` | `[relay] smtp_server` |
 | `AIMAILGW_RELAY_USERNAME` | `[relay] username` |

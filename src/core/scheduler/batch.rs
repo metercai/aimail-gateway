@@ -243,21 +243,64 @@ async fn discard_partial_email(
     attachment_ids: &[String],
 ) {
     for attachment_id in attachment_ids {
-        let extension = attachment_factory
-            .get_meta(attachment_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|m| m.file_extension().to_string())
-            .unwrap_or_else(|| "bin".to_string());
-        let perm_count = attachment_factory
-            .count_permissions(attachment_id)
-            .await
-            .unwrap_or(0);
-        let mail_count = attachment_factory
-            .count_mail_ids(attachment_id)
-            .await
-            .unwrap_or(0);
+        let meta = match attachment_factory.get_meta(attachment_id).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                warn!(
+                    operation = "discard_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    "attachment metadata missing; not deleting"
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    operation = "discard_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "attachment metadata lookup failed; not deleting"
+                );
+                continue;
+            }
+        };
+        if !meta.sender_email.eq_ignore_ascii_case(&record.sender) {
+            warn!(
+                operation = "discard_attachment_skipped",
+                email_id = %record.id,
+                attachment_id,
+                "attachment metadata sender mismatch; not deleting"
+            );
+            continue;
+        }
+        let extension = meta.file_extension().to_string();
+        let perm_count = match attachment_factory.count_permissions(attachment_id).await {
+            Ok(count) => count,
+            Err(e) => {
+                warn!(
+                    operation = "discard_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "permission count failed; not deleting"
+                );
+                continue;
+            }
+        };
+        let mail_count = match attachment_factory.count_mail_ids(attachment_id).await {
+            Ok(count) => count,
+            Err(e) => {
+                warn!(
+                    operation = "discard_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "mail reference count failed; not deleting"
+                );
+                continue;
+            }
+        };
         cascade_delete_attachment(
             attachment_factory,
             email_factory,

@@ -68,23 +68,9 @@ pub struct BaseRouterHook(pub crate::core::api::types::HttpState);
 
 impl RouterHook for BaseRouterHook {
     fn mount(&self, router: axum::Router) -> axum::Router {
-        let api_env_factory = self.0.factories.email.env_factory.clone();
-        let body_caps = crate::core::api::auth::BodyCaps {
-            regular: crate::core::api::auth::REGULAR_API_BODY_CAP,
-            attachment: self.0.config.storage.attachment_max_size as u64 + 1024 * 1024,
-        };
-        let batch = axum::Router::new()
-            .route(
-                "/api/v1/admin/activation-codes/batch",
-                axum::routing::post(crate::core::api::activation::batch_generate_codes),
-            )
-            .with_state(self.0.clone())
-            .route_layer(axum::middleware::from_fn(move |req, next| {
-                let ef = api_env_factory.clone();
-                let caps = body_caps;
-                async move { crate::core::api::auth::auth_layer(ef, req, next, caps).await }
-            }));
-        router.merge(batch)
+        // Base has no edition-specific routes after Plan A: API key CRUD lives
+        // in Advanced and the legacy batch activation-code route was retired.
+        router
     }
 }
 

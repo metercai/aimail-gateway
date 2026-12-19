@@ -2,7 +2,7 @@
 
 use axum::{
     body::Body,
-    extract::{Extension, Multipart, Path, State},
+    extract::{Multipart, Path, State},
     http::StatusCode,
     response::Json,
     response::Response,
@@ -13,12 +13,11 @@ use uuid::Uuid;
 use crate::core::api::auth::require_scope;
 use crate::core::api::types::*;
 use crate::core::email::factory::AttachmentFactory;
-use crate::core::storage::ApiKeyRecord;
 
 /// POST /api/v1/upload — Upload an attachment for outbound email.
 pub async fn upload_attachment(
     state: State<HttpState>,
-    api_key: Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<UploadAttachmentResponse>), (StatusCode, Json<ErrorResponse>)> {
     require_scope(&api_key, "agent")?;
@@ -141,7 +140,7 @@ pub async fn upload_attachment(
 /// GET /api/v1/attachments/:id — Download an attachment.
 pub async fn download_attachment(
     state: State<HttpState>,
-    api_key: Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(id): Path<String>,
 ) -> Result<Response<Body>, (StatusCode, Json<ErrorResponse>)> {
     require_scope(&api_key, "agent")?;

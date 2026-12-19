@@ -421,6 +421,10 @@ impl EmailFactory {
     /// Parse MIME with full header extraction: subject, message_id, in-reply-to, references.
     /// Returns an 8-tuple for SMTP receiver usage.
     pub fn parse_mime_detailed(raw: &[u8]) -> AppResult<ParsedMimeDetailed> {
+        // H-08: never hand attacker-controlled raw bytes to mailparse's
+        // recursive parser before the shared structural guard accepts them.
+        crate::core::mime_guard::precheck_mime(raw)
+            .map_err(|e| AppError::Validation(format!("MIME structure rejected: {e}")))?;
         let parsed = mailparse::parse_mail(raw)
             .map_err(|e| AppError::Parse(format!("MIME parse failed: {}", e)))?;
         Self::parse_mime_detailed_from_parsed(&parsed)
@@ -527,13 +531,19 @@ impl EmailFactory {
         ))
     }
 
-    /// Recursively walk MIME parts, collecting body text and attachments.
+    /// Iteratively walk MIME parts, collecting body text and attachments.
+    ///
+    /// H-08: uses an explicit heap worklist instead of recursion so a
+    /// deeply-nested message cannot overflow the stack. Pre-order traversal
+    /// matches the previous recursive implementation.
     fn walk_mime_parts(
         parsed: &ParsedMail,
         body: &mut String,
         attachments: &mut Vec<MimeAttachment>,
     ) {
-        for sub in &parsed.subparts {
+        // Push in reverse so the first subpart is processed first.
+        let mut stack: Vec<&ParsedMail> = parsed.subparts.iter().rev().collect();
+        while let Some(sub) = stack.pop() {
             let cdisp = sub.get_content_disposition();
 
             // Check if this part is an attachment
@@ -584,9 +594,11 @@ impl EmailFactory {
                 }
             }
 
-            // Recurse into nested parts
+            // Continue into nested parts (iteratively, pre-order).
             if !sub.subparts.is_empty() {
-                EmailFactory::walk_mime_parts(sub, body, attachments);
+                for nested in sub.subparts.iter().rev() {
+                    stack.push(nested);
+                }
             }
         }
     }
@@ -737,6 +749,14 @@ impl AttachmentFactory {
             db,
             attachments_dir,
         }
+    }
+
+    /// On-disk hash-prefix directory for a sender, matching
+    /// [`EmailFactory::attachment_hash_dir`].
+    pub fn attachment_hash_dir(&self, sender_email: &str) -> PathBuf {
+        let hash = Sha256::digest(sender_email.as_bytes());
+        let hash_hex = hex::encode(hash);
+        self.attachments_dir.join(&hash_hex[..16])
     }
 
     /// Derive the on-disk extension from a filename — the single source of

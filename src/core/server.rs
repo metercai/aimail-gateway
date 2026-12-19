@@ -20,6 +20,11 @@ pub fn spawn_smtp<H: mailin::Handler + Clone + Send + 'static>(
     let listen_addr = http_state.config.smtp.bind.clone();
     let max_connections = http_state.config.smtp.max_connections;
     let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    // H-09: per-IP active-connection cap + connection-rate limit shared by
+    // every accepted connection on this listener.
+    let ip_limiter = Arc::new(crate::core::smtp::receiver::SmtpIpLimiter::from_config(
+        &http_state.config,
+    ));
     let metrics = http_state.metrics.clone();
 
     // Extract owned Arc values before entering async move
@@ -57,6 +62,15 @@ pub fn spawn_smtp<H: mailin::Handler + Clone + Send + 'static>(
                                     continue;
                                 }
                             };
+                            // H-09: per-IP active limit and connection rate limit.
+                            let ip_permit = match ip_limiter.try_acquire(peer_addr.ip()) {
+                                Some(p) => p,
+                                None => {
+                                    warn!(operation="smtp_ip_limit", peer_addr = %peer_addr, "SMTP per-IP connection/rate limit reached, dropping");
+                                    metrics.inc_smtp_connections_rejected();
+                                    continue;
+                                }
+                            };
                             let arc_config = arc_config.clone();
                             let handler = handler.clone();
                             // Convert tokio TcpStream → std TcpStream so we can run
@@ -87,10 +101,20 @@ pub fn spawn_smtp<H: mailin::Handler + Clone + Send + 'static>(
                                     if let Err(e) = s.set_nonblocking(false) {
                                         tracing::warn!(operation="set_blocking_failed", %e, "Failed to set blocking mode on SMTP stream");
                                     }
-                                    // Set read timeout to prevent slowloris — idle connections
-                                    // holding semaphore permits indefinitely.
-                                    if let Err(e) = s.set_read_timeout(Some(std::time::Duration::from_secs(120))) {
+                                    // H-09: configure bounded read/write timeouts from the
+                                    // [smtp] config (handle_smtp_session_blocking also sets
+                                    // them dynamically per read for DATA deadlines).
+                                    let read_timeout = std::time::Duration::from_secs(
+                                        arc_config.smtp.command_timeout_secs.max(1),
+                                    );
+                                    if let Err(e) = s.set_read_timeout(Some(read_timeout)) {
                                         tracing::warn!(operation="set_read_timeout_failed", %e, "Failed to set read timeout on SMTP stream");
+                                    }
+                                    let write_timeout = std::time::Duration::from_secs(
+                                        arc_config.smtp.write_timeout_secs.max(1),
+                                    );
+                                    if let Err(e) = s.set_write_timeout(Some(write_timeout)) {
+                                        tracing::warn!(operation="set_write_timeout_failed", %e, "Failed to set write timeout on SMTP stream");
                                     }
                                     s
                                 }
@@ -101,6 +125,7 @@ pub fn spawn_smtp<H: mailin::Handler + Clone + Send + 'static>(
                             };
                             tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
+                                let _ip_permit = ip_permit;
                                 crate::core::smtp::receiver::handle_smtp_session_blocking(std_stream, peer_addr, arc_config, handler);
                             });
                         }
@@ -219,12 +244,10 @@ pub fn spawn_retry_worker(
 ///     It is a ServiceDID-derived Bearer leaf, not a deployment root; it must never be handed
 ///     to an agent host.
 ///   * `system_key` — agent-side integration key, `category="system"`, scopes `["system"]`,
-///     same `system_id`. This is what `aimail install -k` uses on a host: integrating an
-///     agent never requires platform authority.
+///     same `system_id`: integrating an agent never requires platform authority.
 ///
 /// A field is empty when that key already existed (idempotent restart) or when provisioning
-/// was not requested (`provision_system_key == false` on multi-system cloud builds, where
-/// agent hosts instead obtain a system key from `POST /api/v1/activate-system`).
+/// was not requested (`provision_system_key == false` on multi-system cloud builds).
 #[derive(Clone, Debug, Default)]
 pub struct AdminKeys {
     /// ServiceDID-derived gateway-side admin key (empty ⇒ already existed).
@@ -235,8 +258,8 @@ pub struct AdminKeys {
     /// their `system_id`, i.e. it is the identity a client must declare for them.
     pub system_id: String,
     /// Whether this deployment provisions an agent-side system key AT ALL. False on
-    /// multi-system cloud builds (agent hosts get theirs from `POST /api/v1/activate-system`),
-    /// where the key file is neither written, nor announced, nor expected to exist.
+    /// multi-system cloud builds, where the key file is neither written, nor announced,
+    /// nor expected to exist.
     /// Callers persist/announce B only when this is true — otherwise a system-category key
     /// belonging to some other product (e.g. a shared-domain instance key) makes the
     /// persistence layer emit a bogus "file missing, delete that key" advisory.
@@ -392,7 +415,7 @@ pub async fn setup_admin_key_with_credentials(
                 operation = "system_key_provisioned",
                 key_prefix = %system_prefix,
                 system_id = %bootstrap_id,
-                "System key provisioned — agent-side integration key (`aimail install -k`); \
+                "System key provisioned — agent-side integration key; \
                  the admin key stays on the gateway side"
             );
             keys.system_key = raw_system_key;
@@ -493,9 +516,9 @@ pub fn persist_provisioned_keys(
     }
 
     // ── Agent-side system key ───────────────────────────────────────
-    // Cloud (multi-system) builds never provision one (agent hosts use
-    // `POST /api/v1/activate-system`), so there is neither a file to write or announce
-    // nor one expected to exist — and a system-category key owned by some other product
+    // Cloud (multi-system) builds never provision one, so there is neither a file
+    // to write or announce nor one expected to exist — and a system-category key
+    // owned by some other product
     // (e.g. a shared-domain instance key) must not trigger a bogus advisory.
     let action = system_key_action(keys.system_key_expected, !keys.system_key.is_empty());
     if action == SystemKeyAction::NotProvisioned {
@@ -521,7 +544,7 @@ pub fn persist_provisioned_keys(
                 tracing::warn!(operation = "system_key_write_failed", path = %system_path.display(), %e, "Failed to write system key file");
             }
             format!(
-                "\n── AIMail system key (agent-side integration) ──\n  system id : {}\n  key       : {}\n  file      : {}\n  use it on an agent host: aimail install -k <key>   (the admin key stays on the gateway side)\n",
+                "\n── AIMail system key (agent-side integration) ──\n  system id : {}\n  key       : {}\n  file      : {}\n  the admin key stays on the gateway side\n",
                 keys.system_id,
                 keys.system_key,
                 system_path.display()
@@ -536,8 +559,8 @@ pub fn persist_provisioned_keys(
                     path = %system_path.display(),
                     system_id = %keys.system_id,
                     "a system key exists in the database but its file is missing — the raw key cannot \
-                     be recovered; delete that key (POST /api/v1/admin/api-keys/:id) and restart to \
-                     mint a fresh one"
+                     be recovered; delete that key row through the advanced management surface (or \
+                     the database recovery procedure) and restart to mint a fresh one"
                 );
             }
             String::new()
@@ -725,8 +748,8 @@ fn generate_and_save_bootstrap_id(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{system_key_action, SystemKeyAction};
     use super::setup_admin_key_with_credentials;
+    use super::{system_key_action, SystemKeyAction};
     use crate::base::strategy::BaseSystemStore;
     use crate::core::config::Config;
     use crate::core::storage::Database;
@@ -737,7 +760,7 @@ mod tests {
     // logged `system_key_colocated` and — because some OTHER product's system-category key
     // (a shared-domain instance key) existed in the database — a bogus
     // `system_key_file_missing` advisory telling the operator to delete that key. Cloud
-    // builds never provision B (agent hosts use POST /api/v1/activate-system), so the
+    // builds never provision B, so the
     // decision must be a no-op for them no matter what is in the database.
     #[test]
     fn cloud_deployments_never_manage_the_system_key_file() {

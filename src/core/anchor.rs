@@ -6,13 +6,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::SelfIdentityManager;
-use chain_sdk::keyvault_core::KeyNamespace;
+use chain_sdk::keyvault_core::{KeyId, KeyNamespace, PublicKey};
 use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
-    AnchorCreateOptions, AnchorRecord, AnchorType, AttestedAnchor, ChainSdk, ChainSdkConfig,
-    ChainSdkError, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
-    SdkRole,
+    AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor, ChainSdk,
+    ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys,
+    ParticipantConfig, SdkRole,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -58,15 +57,15 @@ pub trait AnchorSource: Send + Sync {
         ))
     }
 
-    /// List anchors by type/submitter; the recipient-key lookup filters by subject.
-    async fn list_anchors(
+    /// Public, subject-scoped anchor discovery (the chain-owner service requires a subject).
+    async fn list_anchors_by_subject(
         &self,
+        subject: &str,
         anchor_type: Option<AnchorType>,
-        submitter_id: Option<u32>,
-    ) -> Result<Vec<AnchorRecord>, ChainSdkError> {
-        let _ = (anchor_type, submitter_id);
+    ) -> Result<Vec<AnchorSummary>, ChainSdkError> {
+        let _ = (subject, anchor_type);
         Err(ChainSdkError::InvalidArgument(
-            "anchor source does not implement listing".into(),
+            "anchor source does not implement subject-scoped listing".into(),
         ))
     }
 }
@@ -123,18 +122,30 @@ pub fn from_config(
     let service_did = if config.service_did_key.trim().is_empty() {
         None
     } else {
-        let manager = SelfIdentityManager::new(vault, KeyNamespace::ServiceDid, None);
-        let identity = manager
-            .list()
-            .into_iter()
-            .find(|identity| identity.key_id.0 == config.service_did_key)
-            .ok_or_else(|| {
-                crate::core::errors::AppError::Config(format!(
-                    "service_did_key {} is not in the service-did namespace",
-                    config.service_did_key
-                ))
-            })?;
-        Some(identity.active_did)
+        // The ServiceDID lifecycle/state is owned by `core::service_identity`
+        // (LocalServiceIdentity). This anchor client only needs the public DID
+        // of the configured active key; reading it from the same host KeyVault
+        // avoids maintaining a second identity state store here.
+        let key = KeyId(config.service_did_key.trim().to_string());
+        if key.namespace() != Some(KeyNamespace::ServiceDid) {
+            return Err(crate::core::errors::AppError::Config(format!(
+                "service_did_key {} is not in the service-did namespace",
+                config.service_did_key
+            )));
+        }
+        let public = futures_executor::block_on(vault.public_key(&key)).map_err(|error| {
+            crate::core::errors::AppError::Config(format!(
+                "service_did_key {} could not be loaded: {error}",
+                config.service_did_key
+            ))
+        })?;
+        let PublicKey::Ed25519(bytes) = public else {
+            return Err(crate::core::errors::AppError::Config(format!(
+                "service_did_key {} must be an Ed25519 service-did key",
+                config.service_did_key
+            )));
+        };
+        Some(chain_sdk::keyvault_core::crypto::encode_did_key(&bytes))
     };
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
@@ -242,12 +253,12 @@ impl AnchorSource for ChainSdkAnchorClient {
         self.sdk.revoke_anchor(anchor_id).await
     }
 
-    async fn list_anchors(
+    async fn list_anchors_by_subject(
         &self,
+        subject: &str,
         anchor_type: Option<AnchorType>,
-        submitter_id: Option<u32>,
-    ) -> Result<Vec<AnchorRecord>, ChainSdkError> {
-        self.sdk.list_anchors(anchor_type, submitter_id).await
+    ) -> Result<Vec<AnchorSummary>, ChainSdkError> {
+        self.sdk.list_anchors_by_subject(subject, anchor_type).await
     }
 
     async fn get_anchor_attested(

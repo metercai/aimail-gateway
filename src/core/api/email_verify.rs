@@ -32,9 +32,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(crate) const CODE_TTL: Duration = Duration::from_secs(600); // 10 min
-pub(crate) const SEND_COOLDOWN: Duration = Duration::from_secs(120); // 120 s
-pub(crate) const MAX_ATTEMPTS: u32 = 5;
+use crate::core::errors::AppError;
+use crate::core::storage::Database;
+
+pub const CODE_TTL: Duration = Duration::from_secs(600); // 10 min
+pub const SEND_COOLDOWN: Duration = Duration::from_secs(120); // 120 s
+pub const MAX_ATTEMPTS: u32 = 5;
 
 #[derive(Clone)]
 struct VerifyEntry {
@@ -65,7 +68,7 @@ fn prune_expired(map: &mut HashMap<String, VerifyEntry>) {
 /// requesting a new one, while a wrong code/name is fixed by re-reading the
 /// email or correcting the name.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum VerifyError {
+pub enum VerifyError {
     /// No live code for this address — expired, never issued, or the attempt
     /// budget is used up (a resend issues a new code with a fresh budget).
     NoCode,
@@ -78,7 +81,7 @@ pub(crate) enum VerifyError {
 /// attempt budget per code lifetime. Ok(()) consumes nothing on success (the
 /// code stays valid until TTL — a submit then proceeds with its own business
 /// checks). A name mismatch burns an attempt exactly like a code mismatch.
-pub(crate) fn verify(email: &str, name: &str, code: &str) -> Result<(), VerifyError> {
+pub fn verify(email: &str, name: &str, code: &str) -> Result<(), VerifyError> {
     let mut map = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     prune_expired(&mut map);
     let Some(entry) = map.get(email) else {
@@ -101,7 +104,7 @@ pub(crate) fn verify(email: &str, name: &str, code: &str) -> Result<(), VerifyEr
 
 /// Record a code (bound to name+email), enforcing the resend cooldown.
 /// Ok → code recorded; Err(secs) → cooldown not elapsed.
-pub(crate) fn issue(email: &str, name: &str) -> Result<String, u64> {
+pub fn issue(email: &str, name: &str) -> Result<String, u64> {
     let mut map = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     prune_expired(&mut map);
     if let Some(e) = map.get(email) {
@@ -122,6 +125,40 @@ pub(crate) fn issue(email: &str, name: &str) -> Result<String, u64> {
         },
     );
     Ok(code)
+}
+
+/// Failure modes of the shared self-application identity chain.
+#[derive(Debug)]
+pub enum IdentityError {
+    Verify(VerifyError),
+    NameConflict,
+    Db(AppError),
+}
+
+/// Shared identity chain for public self-application:
+/// 1. verify the email-ownership code (triple name+email+code match);
+/// 2. bind the applicant email to the first verified name (immutable).
+///
+/// Base and Advanced call this exact function. The caller's own rate
+/// limiter (Advanced GCRA) stays outside the shared chain.
+pub async fn verify_application_identity(
+    db: &Database,
+    email: &str,
+    name: &str,
+    code: &str,
+) -> Result<(), IdentityError> {
+    let email = email.trim().to_lowercase();
+    verify(&email, name, code).map_err(IdentityError::Verify)?;
+    let bound = db
+        .upsert_applicant(&email, name)
+        .await
+        .map_err(IdentityError::Db)?;
+    if let Some(existing) = bound {
+        if existing != name {
+            return Err(IdentityError::NameConflict);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -229,5 +266,26 @@ mod tests {
         // The latest send defines the identity: the old name no longer works.
         assert_eq!(verify(email, "Meter", &code), Err(VerifyError::Attempts(4)));
         assert!(verify(email, "Other", &code).is_ok());
+    }
+
+    #[tokio::test]
+    async fn shared_identity_rejects_immutable_name_conflict() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aimail-email-verify-test-{}-{ts}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(dir.join("aimail.db"), 1, None).unwrap();
+        let email = format!("identity-{ts}@example.com");
+        let code = issue(&email, "Other").unwrap();
+        db.upsert_applicant(&email, "Ada").await.unwrap();
+        let err = verify_application_identity(&db, &email, "Other", &code)
+            .await
+            .expect_err("historical name must not be overwritten");
+        assert!(matches!(err, IdentityError::NameConflict));
     }
 }

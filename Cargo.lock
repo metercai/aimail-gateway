@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "aimail-contract"
 version = "0.0.0"
-source = "git+https://github.com/metercai/aimail?rev=9b674313#9b674313d60d5f67d10996d5555d65fe345e3fa6"
+source = "git+https://github.com/metercai/aimail?rev=baa8fdce#baa8fdce2acdb0f6e8fc04e49b34d7af7186c5c2"
 dependencies = [
  "serde",
  "serde_json",
@@ -123,7 +123,7 @@ dependencies = [
 [[package]]
 name = "aimail-protocol"
 version = "0.0.0"
-source = "git+https://github.com/metercai/aimail?rev=9b674313#9b674313d60d5f67d10996d5555d65fe345e3fa6"
+source = "git+https://github.com/metercai/aimail?rev=baa8fdce#baa8fdce2acdb0f6e8fc04e49b34d7af7186c5c2"
 dependencies = [
  "aimail-contract",
  "aimail-types",
@@ -141,7 +141,7 @@ dependencies = [
 [[package]]
 name = "aimail-types"
 version = "0.0.0"
-source = "git+https://github.com/metercai/aimail?rev=9b674313#9b674313d60d5f67d10996d5555d65fe345e3fa6"
+source = "git+https://github.com/metercai/aimail?rev=baa8fdce#baa8fdce2acdb0f6e8fc04e49b34d7af7186c5c2"
 dependencies = [
  "aimail-contract",
  "serde",
@@ -536,8 +536,8 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.3.0"
-source = "git+https://github.com/metercai/chain-owner?tag=v0.3.0#aec7776480b17d0507ff604a2850282ec95f3eca"
+version = "0.4.0"
+source = "git+https://github.com/metercai/chain-owner?tag=v0.4.0#25e69c5310e4c141498ba5d42c35f5998bb20e74"
 dependencies = [
  "axum 0.8.9",
  "chain-owner-sdk",
@@ -606,8 +606,8 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.3.0"
-source = "git+https://github.com/metercai/chain-owner?tag=v0.3.0#aec7776480b17d0507ff604a2850282ec95f3eca"
+version = "0.4.0"
+source = "git+https://github.com/metercai/chain-owner?tag=v0.4.0#25e69c5310e4c141498ba5d42c35f5998bb20e74"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -616,6 +616,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.18",
  "tokio",
  "toml",
@@ -624,8 +625,8 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.3.0"
-source = "git+https://github.com/metercai/chain-sdk?tag=v0.3.0#6b9a065d571400237b2393833a3ab51ad5a0a170"
+version = "0.4.0"
+source = "git+https://github.com/metercai/chain-sdk?tag=v0.4.0#5667d97837cb9c0d974347de9ea89bc66c69ecd2"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -636,7 +637,6 @@ dependencies = [
  "futures",
  "getrandom 0.4.2",
  "hex",
- "keyvault-core",
  "reqwest",
  "secrecy",
  "serde",
@@ -935,21 +935,23 @@ dependencies = [
 
 [[package]]
 name = "did-sdk"
-version = "0.4.0"
-source = "git+https://github.com/metercai/did-sdk?tag=v0.4.0#f5bbf3b459bd7519e5532c1fb75437fc97e7dd3c"
+version = "0.5.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.5.0#6ee84612d869e47dc4c0dad70e1ced055f106f52"
 dependencies = [
  "argon2",
  "async-lock",
  "async-trait",
+ "blake2",
  "bs58",
  "chacha20poly1305",
  "dirs",
  "ed25519-dalek 3.0.0",
- "futures",
  "getrandom 0.4.2",
  "hex",
- "keyvault-core",
+ "hkdf",
  "multibase",
+ "rustix",
+ "schnorrkel",
  "secrecy",
  "serde",
  "serde_json",
@@ -1857,34 +1859,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
 dependencies = [
  "cpufeatures 0.2.17",
-]
-
-[[package]]
-name = "keyvault-core"
-version = "0.4.0"
-source = "git+https://github.com/metercai/did-sdk?tag=v0.4.0#f5bbf3b459bd7519e5532c1fb75437fc97e7dd3c"
-dependencies = [
- "argon2",
- "async-lock",
- "async-trait",
- "blake2",
- "bs58",
- "chacha20poly1305",
- "dirs",
- "ed25519-dalek 3.0.0",
- "getrandom 0.4.2",
- "hex",
- "hkdf",
- "multibase",
- "schnorrkel",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "zeroize",
 ]
 
 [[package]]

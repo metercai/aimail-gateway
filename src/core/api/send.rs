@@ -1,10 +1,6 @@
 //! Outbound email send API endpoint.
 
-use axum::{
-    extract::{Extension, State},
-    http::StatusCode,
-    response::Json,
-};
+use axum::{extract::State, http::StatusCode, response::Json};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -12,14 +8,13 @@ use crate::core::api::auth::{domain_from_email, require_scope};
 use crate::core::api::types::*;
 use crate::core::email::storage::Recipients;
 use crate::core::email::utils::strip_persona;
-use crate::core::storage::ApiKeyRecord;
 
 /// POST /api/v1/send — Create an outbound email record via API.
 /// Scope + bare-domain check only; callers that need system/admission/rate
 /// prechecks do them before calling the shared core.
 pub async fn send_email(
     state: State<HttpState>,
-    api_key: Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(req): Json<SendEmailRequest>,
 ) -> Result<(StatusCode, Json<SendEmailResponse>), (StatusCode, Json<ErrorResponse>)> {
     // ── 1. Scope check ──
@@ -48,7 +43,7 @@ pub async fn send_email(
 /// system/admission/rate prechecks do them first, then call this.
 pub async fn send_email_core(
     state: State<HttpState>,
-    api_key: Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     req: SendEmailRequest,
 ) -> Result<(StatusCode, Json<SendEmailResponse>), (StatusCode, Json<ErrorResponse>)> {
     // Note: scope + bare-domain checks are done by the caller before reaching
@@ -87,6 +82,71 @@ pub async fn send_email_core(
     }
     // Use base address for all subsequent internal matching (whitelist, domain, etc.)
     let sender = sender_base.as_str();
+
+    // ── 2a. Resolve attachments from server-side metadata ──
+    // The request may only name previously uploaded attachment ids. The
+    // filename/content_type are display data from metadata; never trust the
+    // request for paths, names or MIME types.
+    let resolved_attachments: Option<Vec<AttachmentRef>> = match req.attachments.as_ref() {
+        None => None,
+        Some(requested) => {
+            let mut resolved = Vec::with_capacity(requested.len());
+            for att in requested {
+                Uuid::parse_str(&att.attachment_id).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(ErrorResponse {
+                            error: "invalid_attachment".to_string(),
+                            detail: Some("attachment_id must be a UUID".to_string()),
+                        }),
+                    )
+                })?;
+                let meta = state
+                    .factories
+                    .attachment
+                    .get_meta(&att.attachment_id)
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                error: "Database error".to_string(),
+                                detail: Some(e.to_string()),
+                            }),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(ErrorResponse {
+                                error: "invalid_attachment".to_string(),
+                                detail: Some("attachment does not exist".to_string()),
+                            }),
+                        )
+                    })?;
+                if !meta
+                    .sender_email
+                    .eq_ignore_ascii_case(&api_key.email_address)
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(ErrorResponse {
+                            error: "invalid_attachment".to_string(),
+                            detail: Some("attachment does not belong to this sender".to_string()),
+                        }),
+                    ));
+                }
+                resolved.push(AttachmentRef {
+                    attachment_id: meta.id,
+                    filename: meta.filename,
+                    content_type: meta
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                });
+            }
+            Some(resolved)
+        }
+    };
 
     // ── 2b. The agent signature belongs to the SDK now (D-3) ──
     // It arrives already appended to the signed markdown; appending it here would sign one body
@@ -730,8 +790,7 @@ pub async fn send_email_core(
 
     // ── 7. Generate DB records ──
     let mut created_ids: Vec<String> = Vec::new();
-    let attachments_json: Option<String> = req
-        .attachments
+    let attachments_json: Option<String> = resolved_attachments
         .as_ref()
         .map(|a| serde_json::to_string(a).unwrap_or_default());
     let headers_json: Option<String> =
@@ -897,7 +956,7 @@ pub async fn send_email_core(
 
                 // Register this email on every attachment BEFORE triggering
                 // the scheduler, so cleanup sees the mail_id reference.
-                if let Some(ref attachments) = req.attachments {
+                if let Some(ref attachments) = resolved_attachments {
                     for att in attachments {
                         if let Err(e) = state
                             .factories
@@ -995,7 +1054,7 @@ pub async fn send_email_core(
             Ok(record) => {
                 // Insert attachment_permissions per internal recipient (granularity unchanged)
                 for (recipient, _, _, _) in &final_internal {
-                    if let Some(attachments) = &req.attachments {
+                    if let Some(attachments) = &resolved_attachments {
                         for att in attachments {
                             if let Err(e) = state
                                 .factories
@@ -1020,7 +1079,7 @@ pub async fn send_email_core(
                 created_ids.push(record.id.clone());
 
                 // Register this email on every attachment
-                if let Some(ref attachments) = req.attachments {
+                if let Some(ref attachments) = resolved_attachments {
                     for att in attachments {
                         if let Err(e) = state
                             .factories

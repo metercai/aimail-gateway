@@ -9,7 +9,6 @@ pub mod domain_control;
 pub mod email_verify;
 pub mod files;
 pub mod http;
-pub mod keys;
 pub mod monitor;
 pub mod outbound;
 pub mod seal;

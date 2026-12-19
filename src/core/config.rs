@@ -199,6 +199,16 @@ pub struct HttpConfig {
     /// delivery loss.
     #[serde(default = "default_connect_snapshot_bytes")]
     pub connect_snapshot_bytes: usize,
+    /// H-12 global request concurrency cap (all routes, before auth body
+    /// buffering).
+    #[serde(default = "default_http_max_concurrent_requests")]
+    pub max_concurrent_requests: usize,
+    /// H-12 total request deadline, including auth-layer body buffering.
+    #[serde(default = "default_http_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// H-12 per-IP request budget per fixed one-minute window.
+    #[serde(default = "default_http_max_requests_per_minute_per_ip")]
+    pub max_requests_per_minute_per_ip: u64,
 }
 
 impl Default for HttpConfig {
@@ -208,6 +218,9 @@ impl Default for HttpConfig {
             hostname: None,
             max_sse_connections: default_max_sse_connections(),
             connect_snapshot_bytes: default_connect_snapshot_bytes(),
+            max_concurrent_requests: default_http_max_concurrent_requests(),
+            request_timeout_secs: default_http_request_timeout_secs(),
+            max_requests_per_minute_per_ip: default_http_max_requests_per_minute_per_ip(),
         }
     }
 }
@@ -257,6 +270,30 @@ pub struct SmtpConfig {
     /// many run in parallel. (default: 4)
     #[serde(default = "default_max_concurrent_deliveries")]
     pub max_concurrent_deliveries: usize,
+    /// Idle timeout, in seconds, while waiting for one inbound SMTP command
+    /// line (H-09). Also bounds each DATA-phase read between lines; the total
+    /// DATA deadline is governed by `data_timeout_secs`. (default: 60)
+    #[serde(default = "default_smtp_command_timeout_secs")]
+    pub command_timeout_secs: u64,
+    /// Total wall-clock deadline, in seconds, for one inbound DATA phase
+    /// (H-09). A slow-drip sender that keeps each line under the idle
+    /// timeout is still cut off with 421 once this budget expires.
+    /// (default: 600)
+    #[serde(default = "default_smtp_data_timeout_secs")]
+    pub data_timeout_secs: u64,
+    /// Socket write timeout, in seconds, for inbound SMTP responses (H-09).
+    /// Prevents a client that stops reading from blocking a server thread
+    /// forever. (default: 30)
+    #[serde(default = "default_smtp_write_timeout_secs")]
+    pub write_timeout_secs: u64,
+    /// Maximum simultaneous inbound SMTP connections from one peer IP
+    /// (H-09). (default: 10)
+    #[serde(default = "default_smtp_max_connections_per_ip")]
+    pub max_connections_per_ip: usize,
+    /// Maximum inbound SMTP connection attempts from one peer IP per
+    /// 60-second window (H-09). (default: 60)
+    #[serde(default = "default_smtp_connection_rate_limit_per_minute")]
+    pub connection_rate_limit_per_minute: usize,
 }
 
 impl SmtpConfig {
@@ -286,6 +323,11 @@ impl Default for SmtpConfig {
             max_connections: default_smtp_max_connections(),
             delivery_timeout_secs: default_delivery_timeout_secs(),
             max_concurrent_deliveries: default_max_concurrent_deliveries(),
+            command_timeout_secs: default_smtp_command_timeout_secs(),
+            data_timeout_secs: default_smtp_data_timeout_secs(),
+            write_timeout_secs: default_smtp_write_timeout_secs(),
+            max_connections_per_ip: default_smtp_max_connections_per_ip(),
+            connection_rate_limit_per_minute: default_smtp_connection_rate_limit_per_minute(),
         }
     }
 }
@@ -589,6 +631,21 @@ impl Config {
         if self.smtp.max_connections == 0 {
             errors.push("smtp.max_connections must be > 0".to_string());
         }
+        if self.smtp.command_timeout_secs == 0 {
+            errors.push("smtp.command_timeout_secs must be > 0".to_string());
+        }
+        if self.smtp.data_timeout_secs == 0 {
+            errors.push("smtp.data_timeout_secs must be > 0".to_string());
+        }
+        if self.smtp.write_timeout_secs == 0 {
+            errors.push("smtp.write_timeout_secs must be > 0".to_string());
+        }
+        if self.smtp.max_connections_per_ip == 0 {
+            errors.push("smtp.max_connections_per_ip must be > 0".to_string());
+        }
+        if self.smtp.connection_rate_limit_per_minute == 0 {
+            errors.push("smtp.connection_rate_limit_per_minute must be > 0".to_string());
+        }
         if self.smtp.channel_capacity == 0 {
             errors.push("smtp.channel_capacity must be > 0".to_string());
         }
@@ -597,6 +654,15 @@ impl Config {
         }
         if self.api.signature_window_secs == 0 {
             errors.push("api.signature_window_secs must be > 0".to_string());
+        }
+        if self.http.max_concurrent_requests == 0 {
+            errors.push("http.max_concurrent_requests must be > 0".to_string());
+        }
+        if self.http.request_timeout_secs == 0 {
+            errors.push("http.request_timeout_secs must be > 0".to_string());
+        }
+        if self.http.max_requests_per_minute_per_ip == 0 {
+            errors.push("http.max_requests_per_minute_per_ip must be > 0".to_string());
         }
 
         // ── Admin bootstrap domains ──────────────────────────────
@@ -683,11 +749,51 @@ fn apply_env_overrides(config: &mut Config) {
             config.http.connect_snapshot_bytes = n;
         }
     }
+    if let Ok(v) = std::env::var("AIMAILGW_HTTP_MAX_CONCURRENT_REQUESTS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            config.http.max_concurrent_requests = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_HTTP_REQUEST_TIMEOUT_SECS") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            config.http.request_timeout_secs = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_HTTP_MAX_REQUESTS_PER_MINUTE_PER_IP") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            config.http.max_requests_per_minute_per_ip = n;
+        }
+    }
 
     // SMTP
     if let Ok(v) = std::env::var("AIMAILGW_SMTP_ADDR") {
         if !v.is_empty() {
             config.smtp.bind = v;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_SMTP_COMMAND_TIMEOUT_SECS") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            config.smtp.command_timeout_secs = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_SMTP_DATA_TIMEOUT_SECS") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            config.smtp.data_timeout_secs = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_SMTP_WRITE_TIMEOUT_SECS") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            config.smtp.write_timeout_secs = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_SMTP_MAX_CONNECTIONS_PER_IP") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            config.smtp.max_connections_per_ip = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AIMAILGW_SMTP_CONNECTION_RATE_LIMIT_PER_MINUTE") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            config.smtp.connection_rate_limit_per_minute = n;
         }
     }
 
@@ -747,6 +853,18 @@ fn default_max_sse_connections() -> usize {
 /// Default per-stream connect snapshot budget: 32 KiB ≈ 2–3 ordinary mails.
 fn default_connect_snapshot_bytes() -> usize {
     32 * 1024
+}
+
+fn default_http_max_concurrent_requests() -> usize {
+    256
+}
+
+fn default_http_request_timeout_secs() -> u64 {
+    30
+}
+
+fn default_http_max_requests_per_minute_per_ip() -> u64 {
+    600
 }
 
 fn default_max_message_size() -> usize {
@@ -840,6 +958,26 @@ fn default_smtp_max_connections() -> usize {
     100
 }
 
+fn default_smtp_command_timeout_secs() -> u64 {
+    60
+}
+
+fn default_smtp_data_timeout_secs() -> u64 {
+    600
+}
+
+fn default_smtp_write_timeout_secs() -> u64 {
+    30
+}
+
+fn default_smtp_max_connections_per_ip() -> usize {
+    10
+}
+
+fn default_smtp_connection_rate_limit_per_minute() -> usize {
+    60
+}
+
 fn default_delivery_window() -> u64 {
     7200
 }
@@ -906,6 +1044,54 @@ mod smtp_delivery_timeout_tests {
         let s: SmtpConfig = toml::from_str("").expect("SmtpConfig must load from empty table");
         assert_eq!(s.delivery_timeout_secs, 30, "default must be 30s");
         assert_eq!(SmtpConfig::default().delivery_timeout_secs, 30);
+    }
+
+    #[test]
+    fn h09_timeout_and_per_ip_defaults_are_positive() {
+        let s: SmtpConfig = toml::from_str("").expect("load");
+        assert_eq!(s.command_timeout_secs, 60);
+        assert_eq!(s.data_timeout_secs, 600);
+        assert_eq!(s.write_timeout_secs, 30);
+        assert_eq!(s.max_connections_per_ip, 10);
+        assert_eq!(s.connection_rate_limit_per_minute, 60);
+        let d = SmtpConfig::default();
+        assert_eq!(d.command_timeout_secs, 60);
+        assert_eq!(d.data_timeout_secs, 600);
+        assert_eq!(d.write_timeout_secs, 30);
+        assert_eq!(d.max_connections_per_ip, 10);
+        assert_eq!(d.connection_rate_limit_per_minute, 60);
+    }
+
+    #[test]
+    fn h09_configurable() {
+        let s: SmtpConfig = toml::from_str(
+            "command_timeout_secs = 5\ndata_timeout_secs = 20\nwrite_timeout_secs = 7\nmax_connections_per_ip = 3\nconnection_rate_limit_per_minute = 9",
+        )
+        .expect("load");
+        assert_eq!(s.command_timeout_secs, 5);
+        assert_eq!(s.data_timeout_secs, 20);
+        assert_eq!(s.write_timeout_secs, 7);
+        assert_eq!(s.max_connections_per_ip, 3);
+        assert_eq!(s.connection_rate_limit_per_minute, 9);
+    }
+
+    #[test]
+    fn h09_zero_values_are_rejected_by_validation() {
+        for (key, value) in [
+            ("command_timeout_secs", 0),
+            ("data_timeout_secs", 0),
+            ("write_timeout_secs", 0),
+            ("max_connections_per_ip", 0),
+            ("connection_rate_limit_per_minute", 0),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                "[storage]\npath = \"/tmp/x.db\"\n[smtp]\nhostname = \"gw.example\"\n{key} = {value}\n"
+            ))
+            .expect("Config parse");
+            let err = cfg.validate().expect_err("zero value must be rejected");
+            let msg = format!("{err}");
+            assert!(msg.contains(&format!("smtp.{key}")), "got {msg}");
+        }
     }
 
     #[test]
@@ -1035,6 +1221,33 @@ domains = ["not-a-domain"]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h12_http_edge_limits_default_and_validate() {
+        let config = Config::default();
+        assert_eq!(config.http.max_concurrent_requests, 256);
+        assert_eq!(config.http.request_timeout_secs, 30);
+        assert_eq!(config.http.max_requests_per_minute_per_ip, 600);
+
+        let mut bad = config.clone();
+        bad.http.max_concurrent_requests = 0;
+        assert!(
+            bad.validate().is_err(),
+            "zero concurrency cap must fail closed"
+        );
+        let mut bad = config.clone();
+        bad.http.request_timeout_secs = 0;
+        assert!(
+            bad.validate().is_err(),
+            "zero request deadline must fail closed"
+        );
+        let mut bad = config.clone();
+        bad.http.max_requests_per_minute_per_ip = 0;
+        assert!(
+            bad.validate().is_err(),
+            "zero per-IP budget must fail closed"
+        );
+    }
 
     #[test]
     fn fresh_install_requires_chain_anchor() {

@@ -3,8 +3,11 @@
 #
 #   cp config.toml.example config.toml
 #
-# Env var overrides (AIMAILGW_*): HTTP_ADDR, SMTP_ADDR, STORAGE_PATH,
-# RELAY_SMTP_SERVER, RELAY_USERNAME, RELAY_PASSWORD, LOGGING_LEVEL.
+# Env var overrides (AIMAILGW_*): HTTP_ADDR, HTTP_MAX_CONCURRENT_REQUESTS,
+# HTTP_REQUEST_TIMEOUT_SECS, HTTP_MAX_REQUESTS_PER_MINUTE_PER_IP, SMTP_ADDR,
+# SMTP_COMMAND_TIMEOUT_SECS, SMTP_DATA_TIMEOUT_SECS, SMTP_WRITE_TIMEOUT_SECS,
+# SMTP_MAX_CONNECTIONS_PER_IP, SMTP_CONNECTION_RATE_LIMIT_PER_MINUTE,
+# STORAGE_PATH, RELAY_SMTP_SERVER, RELAY_USERNAME, RELAY_PASSWORD, LOGGING_LEVEL.
 # Env vars take precedence over this file.
 
 # ── HTTP API server ─────────────────────────────────────────────────────
@@ -12,6 +15,9 @@
 [http]
 bind = "0.0.0.0:8080"                    # listen address (host:port, default 0.0.0.0:8080)
 # hostname = "mail.yourdomain.com"        # public hostname for API URL display
+# max_concurrent_requests = 256           # H-12 global HTTP request concurrency cap
+# request_timeout_secs = 30               # H-12 total request deadline, including auth body buffering
+# max_requests_per_minute_per_ip = 600    # H-12 per-IP fixed one-minute request budget
 
 # ── Inbound SMTP server ─────────────────────────────────────────────────
 
@@ -23,6 +29,11 @@ hostname = "mail.example.com"            # REQUIRED: EHLO/HELO banner and PTR na
 # channel_capacity = 1000                 # internal channel buffer size (default 1000)
 # delivery_timeout_secs = 30              # hard timeout for one outbound delivery (default 30)
 # max_concurrent_deliveries = 4           # concurrent outbound deliveries (default 4)
+# command_timeout_secs = 60               # H-09 idle timeout for one inbound SMTP command line
+# data_timeout_secs = 600                 # H-09 total wall-clock deadline for one inbound DATA phase
+# write_timeout_secs = 30                 # H-09 socket write timeout for inbound SMTP responses
+# max_connections_per_ip = 10             # H-09 max simultaneous inbound connections per peer IP
+# connection_rate_limit_per_minute = 60   # H-09 inbound connection attempts per peer IP per minute
 
 # ── Webhook / push delivery ─────────────────────────────────────────────
 

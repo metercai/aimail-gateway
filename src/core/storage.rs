@@ -47,9 +47,6 @@ pub const ANCHOR_CACHE_MAX: usize = 4096;
 #[derive(Clone)]
 pub struct Database {
     pool: Pool<SqliteConnectionManager>,
-    /// Absolute path of the SQLite file this Database talks to. Used to
-    /// derive sibling storage areas (e.g. per-board DBs under a2a_board/).
-    db_file: std::path::PathBuf,
     pub whitelist_cache: Arc<WhitelistCache>,
     /// Domain lookup cache.
     pub domain_cache: DomainCacheMap,
@@ -230,7 +227,6 @@ impl Database {
                         lock_down_db_permissions(path_ref);
                         return Ok(Self {
                             pool: pool2,
-                            db_file: path_ref.to_path_buf(),
                             whitelist_cache: Arc::new(WhitelistCache::new()),
                             domain_cache: Arc::new(RwLock::new(HashMap::new())),
                             anchor_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -246,7 +242,6 @@ impl Database {
 
         lock_down_db_permissions(path_ref);
         Ok(Self {
-            db_file: path_ref.to_path_buf(),
             pool,
             whitelist_cache: Arc::new(WhitelistCache::new()),
             domain_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -434,7 +429,8 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             agent_persona   TEXT NOT NULL DEFAULT '',
             is_active       INTEGER NOT NULL DEFAULT 1,
             created_at      TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+            updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            expires_at      TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_domain_addr_meta_system ON domain_addr_meta(system_id);
 
@@ -593,6 +589,7 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             product_id TEXT, system_id TEXT,
             domain TEXT, email_address TEXT,
             applicant_email TEXT,
+            address_validity_days INTEGER NOT NULL DEFAULT 0,
             claimed INTEGER NOT NULL DEFAULT 0,
             claimed_at TEXT, claimed_by TEXT, expires_at TEXT,
             is_frozen INTEGER NOT NULL DEFAULT 0,
@@ -603,6 +600,14 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         CREATE INDEX IF NOT EXISTS idx_activation_lookup ON activation_codes(claimed, is_frozen);
         CREATE INDEX IF NOT EXISTS idx_activation_codes_system ON activation_codes(system_id);
         CREATE INDEX IF NOT EXISTS idx_activation_codes_domain ON activation_codes(domain);
+
+        -- Public self-service identity history: the first verified name for
+        -- an applicant email is immutable (shared with Advanced).
+        CREATE TABLE IF NOT EXISTS applicants (
+            email TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
 
         CREATE TABLE IF NOT EXISTS agent_state (
             agent_addr  TEXT NOT NULL,
@@ -760,6 +765,47 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         }
     }
 
+    // Address lifecycle: an address activation code may carry a per-address
+    // validity (days) and the activated address stores its expiry in
+    // domain_addr_meta. Both columns are additive and idempotent per boot.
+    // (M3 retired agent API keys; this is the replacement lifecycle store.)
+    {
+        let has_validity: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('activation_codes') WHERE name = 'address_validity_days'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        if has_validity == 0 {
+            conn.execute(
+                "ALTER TABLE activation_codes ADD COLUMN address_validity_days INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            tracing::info!(
+                operation = "schema_migration",
+                "Added activation_codes.address_validity_days column to pre-existing database"
+            );
+        }
+        let has_expiry: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('domain_addr_meta') WHERE name = 'expires_at'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        if has_expiry == 0 {
+            conn.execute(
+                "ALTER TABLE domain_addr_meta ADD COLUMN expires_at TEXT",
+                [],
+            )?;
+            tracing::info!(
+                operation = "schema_migration",
+                "Added domain_addr_meta.expires_at column to pre-existing database"
+            );
+        }
+    }
+
     // M3.3b 1:N DID bindings: primary selection and soft revocation.
     {
         for (name, sql) in [
@@ -913,6 +959,7 @@ pub struct DomainAddrMetaRecord {
     pub is_active: bool,
     pub created_at: String,
     pub updated_at: String,
+    pub expires_at: Option<String>,
 }
 
 fn domain_addr_meta_row(r: &rusqlite::Row) -> rusqlite::Result<DomainAddrMetaRecord> {
@@ -925,6 +972,7 @@ fn domain_addr_meta_row(r: &rusqlite::Row) -> rusqlite::Result<DomainAddrMetaRec
         is_active: r.get::<_, i32>(5)? != 0,
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
+        expires_at: r.get(8)?,
     })
 }
 
@@ -1184,167 +1232,6 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically rename an agent address `old` → `new` across every
-    /// referencing table, inheriting all server-side resources:
-    ///
-    /// - `system_domains`/`domain_addr_meta` rows are re-keyed in place
-    ///   (webhook/secret/manager/signature/persona ride along — same row);
-    /// - `api_keys.domain_addr` is re-pointed — the agent's key itself is
-    ///   untouched, so the agent keeps working under the new address with
-    ///   the same credential (no re-activation);
-    /// - `whitelists` (domain_addr AND value sides), `agent_state`
-    ///   (agent_addr and address-embedded state keys), `boards.board_email`,
-    ///   `board_members.email`, `tasks.assignee/reviewer/created_by`,
-    ///   `task_events.actor` are migrated via copy-new/delete-old so a
-    ///   pre-existing new-key row wins (INSERT OR IGNORE semantics);
-    /// - mail history (`emails`, snapshots) is untouched — those are
-    ///   immutable string snapshots of the old identity.
-    ///
-    /// The whole migration runs in one `execute_batch` (single implicit
-    /// transaction): any failure rolls back everything.
-    ///
-    /// Caller must already have validated: `old` exists and belongs to the
-    /// requesting system, `new` is not registered anywhere, `new` is on the
-    /// same bare domain as `old`, `new`'s local part is legal, and no
-    /// `board_members` row already carries `new` (member merge is refused).
-    pub async fn rename_agent_address_refs(&self, old: &str, new: &str) -> AppResult<()> {
-        // Defense-in-depth: address components are strictly bounded so no
-        // quoting/escaping hazards can reach the batch text.
-        let safe = |s: &str| -> bool {
-            !s.is_empty()
-                && s.len() <= 255
-                && s.bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(
-                            b,
-                            b'@' | b'.'
-                                | b'-'
-                                | b'_'
-                                | b'+'
-                                | b'#'
-                                | b'$'
-                                | b'%'
-                                | b'&'
-                                | b'\''
-                                | b'*'
-                                | b'/'
-                                | b'='
-                                | b'?'
-                                | b'^'
-                                | b'`'
-                                | b'{'
-                                | b'|'
-                                | b'}'
-                                | b'~'
-                                | b'!'
-                        )
-                })
-        };
-        assert!(
-            safe(old) && safe(new),
-            "rename addresses must be bounded atext/no-quote strings"
-        );
-        let old = old.to_string();
-        let new = new.to_string();
-        let old_for_cache = old.clone();
-        let db_file = self.db_file.clone();
-
-        self.call(move |conn| {
-            let batch = format!(
-                r#"
-BEGIN;
--- domain_addr_meta: re-key in place (PK update; caller pre-checked new absent)
-UPDATE domain_addr_meta SET email_address = '{new}' WHERE email_address = '{old}';
--- api_keys: re-point the agent key (key material untouched)
-UPDATE api_keys SET domain_addr = '{new}' WHERE domain_addr = '{old}';
--- system_domains: re-key in place (webhook/secret ride along)
-UPDATE system_domains SET domain_addr = '{new}' WHERE domain_addr = '{old}';
--- whitelists, domain_addr side: copy to new key then drop old rows
-INSERT OR IGNORE INTO whitelists(system_id,domain_addr,direction,value,description,is_active,created_at,category,api_key_id)
-  SELECT system_id,'{new}',direction,value,description,is_active,created_at,category,api_key_id
-  FROM whitelists WHERE domain_addr = '{old}';
-DELETE FROM whitelists WHERE domain_addr = '{old}';
--- whitelists, value side (other agents' rows pointing at the old address):
--- copy with the value rewritten, then drop the originals.
-INSERT OR IGNORE INTO whitelists(system_id,domain_addr,direction,value,description,is_active,created_at,category,api_key_id)
-  SELECT system_id,domain_addr,direction,'{new}',description,is_active,created_at,category,api_key_id
-  FROM whitelists WHERE value = '{old}' AND domain_addr <> '{old}';
-DELETE FROM whitelists WHERE value = '{old}' AND domain_addr <> '{old}';
--- whitelists rows already re-keyed above whose value was also the old
--- address (agent <-> manager bidirectional entries on the renamed address)
-UPDATE whitelists SET value = '{new}' WHERE domain_addr = '{new}' AND value = '{old}';
--- agent_state: agent_addr side + state keys embedding the address
--- (profile:/summary:/…:{old} → …:{new}); copy then drop.
-INSERT OR IGNORE INTO agent_state(agent_addr,state_key,state_value,created_at,updated_at)
-  SELECT CASE WHEN agent_addr = '{old}' THEN '{new}' ELSE agent_addr END,
-         replace(state_key,'{old}','{new}'), state_value, created_at, updated_at
-  FROM agent_state WHERE agent_addr = '{old}' OR state_key LIKE '%{old}%';
-DELETE FROM agent_state WHERE agent_addr = '{old}';
-DELETE FROM agent_state WHERE agent_addr <> '{old}' AND state_key LIKE '%{old}%';
-COMMIT;
-"#,
-            );
-            if let Err(e) = conn.execute_batch(&batch) {
-                // Any statement failed mid-batch: the implicit transaction
-                // opened by BEGIN is still open — roll it back so the
-                // pooled connection never leaks a half-applied migration.
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(e.into());
-            }
-
-            // Boards live in per-board DB files ({storage}/a2a_board/*.db,
-            // one file per board). Migrate the address there file by file;
-            // a failing board file is logged and skipped — it never blocks
-            // the main-library migration (board data is not lost, only the
-            // stale name remains until the next member sync).
-            let boards_dir = db_file.parent().unwrap_or(std::path::Path::new("")).join("a2a_board");
-            if boards_dir.is_dir() {
-                let board_sql = format!(
-                    "UPDATE boards SET board_email = '{new}' WHERE board_email = '{old}';
-                     INSERT OR IGNORE INTO board_members(email,role,display_name,board_token,board_id,joined_at,domains,capability_snapshot)
-                       SELECT '{new}',role,display_name,board_token,board_id,joined_at,domains,capability_snapshot
-                       FROM board_members WHERE email = '{old}';
-                     UPDATE tasks SET assignee = '{new}' WHERE assignee = '{old}';
-                     UPDATE tasks SET reviewer = '{new}' WHERE reviewer = '{old}';
-                     UPDATE tasks SET created_by = '{new}' WHERE created_by = '{old}';
-                     UPDATE task_events SET actor = '{new}' WHERE actor = '{old}';
-                     DELETE FROM board_members WHERE email = '{old}';"
-                );
-                if let Ok(entries) = std::fs::read_dir(&boards_dir) {
-                    for entry in entries.flatten() {
-                    let pth = entry.path();
-                    if pth.extension().and_then(|e| e.to_str()) != Some("db") {
-                        continue;
-                    }
-                        if let Ok(bconn) = rusqlite::Connection::open(&pth) {
-                            if let Err(e) = bconn.execute_batch(&board_sql) {
-                                eprintln!("[rename] board db {} update failed: {}", pth.display(), e);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })
-        .await?;
-        // Evict any cached lookup of the renamed address: its `system_domains`
-        // row was re-keyed, so a cached positive hit would keep serving the old
-        // address (and its system_id) for up to the 30s TTL. Cache keys are the
-        // raw query strings callers pass in, so match both the key and the
-        // stored record to stay format-agnostic (same rationale as
-        // `delete_system_domain`).
-        if let Ok(mut cache) = self.domain_cache.write() {
-            cache.retain(|key, (_, rec)| {
-                key != &old_for_cache
-                    && rec
-                        .as_ref()
-                        .map(|r| r.domain != old_for_cache)
-                        .unwrap_or(true)
-            });
-        }
-        Ok(())
-    }
-
     // NOTE: the per-domain webhook lookup lives in the storage layer that owns
     // the `systems` table, not in this module.
 
@@ -1424,6 +1311,7 @@ COMMIT;
                 is_active: true,
                 created_at: now.clone(),
                 updated_at: now,
+                expires_at: None,
             })
         }).await
     }
@@ -1474,6 +1362,87 @@ COMMIT;
         .await
     }
 
+    /// Unified address-activation meta write:
+    ///   - first activation writes the applicant as manager; an existing
+    ///     non-empty manager is preserved;
+    ///   - signature/persona are never touched;
+    ///   - expiry is set from the activation code's address validity (None
+    ///     means permanent, clearing any previous lease).
+    ///
+    /// Returns the effective manager after the write. Callers only invoke
+    /// this when there is an applicant or a validity to record.
+    pub async fn apply_address_activation_meta(
+        &self,
+        email: &str,
+        system_id: &str,
+        applicant: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> AppResult<String> {
+        let email = email.to_lowercase();
+        let system_id = system_id.to_string();
+        let manager = applicant.unwrap_or("").trim().to_lowercase();
+        let expires_at = expires_at.map(str::to_string);
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO domain_addr_meta (email_address, system_id, manager_address, agent_signature, agent_persona, is_active, created_at, updated_at, expires_at)
+                 VALUES (?1, ?2, ?3, '', '', 1, ?4, ?4, ?5)
+                 ON CONFLICT(email_address) DO UPDATE SET
+                   manager_address = CASE WHEN domain_addr_meta.manager_address = ''
+                                          THEN excluded.manager_address
+                                          ELSE domain_addr_meta.manager_address END,
+                   expires_at = excluded.expires_at,
+                   updated_at = excluded.updated_at",
+                params![email, system_id, manager, now, expires_at],
+            )?;
+            let effective: String = conn
+                .query_row(
+                    "SELECT manager_address FROM domain_addr_meta WHERE email_address = ?1",
+                    params![email],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            Ok(effective)
+        })
+        .await
+    }
+
+    /// Per-address validity carried by an activation code (days; 0 = none).
+    pub async fn get_activation_code_address_validity(&self, code_hash: &str) -> AppResult<i64> {
+        let code_hash = code_hash.to_string();
+        self.call(move |conn| {
+            let value: Option<i64> = conn
+                .query_row(
+                    "SELECT address_validity_days FROM activation_codes WHERE code_hash = ?1",
+                    params![code_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value.unwrap_or(0))
+        })
+        .await
+    }
+
+    /// Record how many days an address-code activation should grant. Base's
+    /// public page leaves this at 0 (permanent); Advanced sets the shared
+    /// domain's `validity_days` for its multi-tenant application.
+    pub async fn set_activation_code_address_validity(
+        &self,
+        code_hash: &str,
+        validity_days: i64,
+    ) -> AppResult<()> {
+        let code_hash = code_hash.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE activation_codes SET address_validity_days = ?1 WHERE code_hash = ?2",
+                params![validity_days, code_hash],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Get agent metadata by email address.
     pub async fn get_domain_addr_meta(
         &self,
@@ -1482,7 +1451,7 @@ COMMIT;
         let email = email.to_lowercase();
         self.call(move |conn| {
             conn.query_row(
-                "SELECT email_address, system_id, manager_address, agent_signature, agent_persona, is_active, created_at, updated_at
+                "SELECT email_address, system_id, manager_address, agent_signature, agent_persona, is_active, created_at, updated_at, expires_at
                  FROM domain_addr_meta WHERE email_address = ?1",
                 params![email],
                 domain_addr_meta_row,
@@ -1498,7 +1467,7 @@ COMMIT;
         let system_id = system_id.to_string();
         self.call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT email_address, system_id, manager_address, agent_signature, agent_persona, is_active, created_at, updated_at
+                "SELECT email_address, system_id, manager_address, agent_signature, agent_persona, is_active, created_at, updated_at, expires_at
                  FROM domain_addr_meta WHERE system_id = ?1",
             )?;
             let rows = stmt.query_map(params![system_id], domain_addr_meta_row)?
@@ -1721,6 +1690,26 @@ impl Database {
             )?;
             Ok(count)
         }).await
+    }
+
+    /// Count agent-category whitelist rows for a DID-authenticated agent.
+    /// DID principals have no API-key row, so ownership is keyed by the
+    /// address itself (the H-01 replacement for `api_key_id`).
+    pub async fn count_whitelist_entries_by_agent_email(
+        &self,
+        system_id: &str,
+        email: &str,
+    ) -> AppResult<i64> {
+        let (system_id, email) = (system_id.to_string(), email.to_string());
+        self.call(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM whitelists WHERE system_id = ?1 AND category = 'agent' AND lower(domain_addr) = lower(?2)",
+                params![system_id, email],
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })
+        .await
     }
 
     /// P0: Count active whitelist entries for (system, domain, directions).
@@ -3163,33 +3152,6 @@ impl Database {
         self.pool.clone()
     }
 
-    // ── Public apply: outbound-mail readback ─────────────────────────
-
-    /// Read actual queued outbound emails by recipient (the advanced pattern
-    /// queues via create_outbound; tests and the /apply page read the spool
-    /// or this queue — never a dedicated product table).
-    pub async fn list_outbound_for_recipient(
-        &self,
-        to_addr: &str,
-        limit: i64,
-    ) -> AppResult<Vec<(String, String, String, String)>> {
-        let (to_addr, limit) = (to_addr.to_string(), limit.clamp(1, 50));
-        self.call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, subject, body, created_at FROM emails
-                 WHERE direction = 'outbound' AND recipients LIKE '%' || ?1 || '%'
-                 ORDER BY created_at DESC LIMIT ?2",
-            )?;
-            let mut rows = stmt.query(params![to_addr, limit])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
-            }
-            Ok(out)
-        })
-        .await
-    }
-
     /// Distinct bare domains of the current (single) system, excluding the
     /// built-in admin relay and address rows.
     pub async fn current_system_domains(&self) -> AppResult<Vec<(String, String)>> {
@@ -3371,6 +3333,46 @@ impl Database {
                 )
                 .optional()?;
             Ok(v.filter(|s| !s.is_empty()))
+        })
+        .await
+    }
+
+    /// Insert the applicant's immutable email->name binding once; return the
+    /// previously bound name when the email already exists. Shared by the
+    /// base and advanced self-application flows.
+    pub async fn upsert_applicant(&self, email: &str, name: &str) -> AppResult<Option<String>> {
+        let email = email.trim().to_lowercase();
+        let name = name.to_string();
+        self.call_tx(move |conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM applicants WHERE email = ?1",
+                    params![email],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_none() {
+                conn.execute(
+                    "INSERT INTO applicants (email, name) VALUES (?1, ?2)",
+                    params![email, name],
+                )?;
+            }
+            Ok(existing)
+        })
+        .await
+    }
+
+    pub async fn get_applicant_name(&self, email: &str) -> AppResult<Option<String>> {
+        let email = email.trim().to_lowercase();
+        self.call(move |conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM applicants WHERE email = ?1",
+                    params![email],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(existing)
         })
         .await
     }
@@ -3800,6 +3802,7 @@ mod tests {
         "domain",
         "email_address",
         "applicant_email",
+        "address_validity_days",
         "claimed",
         "claimed_at",
         "claimed_by",
@@ -4146,42 +4149,6 @@ mod tests {
             rec.as_ref().unwrap().webhook_url.as_deref(),
             Some("http://new")
         );
-    }
-
-    /// REGRESSION (cache invalidation, rename path): `rename_agent_address_refs`
-    /// re-keys the `system_domains` row, so a cached lookup under the OLD
-    /// address must be evicted — otherwise readers resolve an address that no
-    /// longer exists for the whole TTL.
-    #[tokio::test]
-    async fn rename_agent_address_evicts_cached_old_lookup() {
-        let db = temp_db();
-        db.insert_system_domain("d1", "sys1", "old@x.com", Some("http://w"), None)
-            .await
-            .unwrap();
-        db.get_system_domain_by_name("old@x.com")
-            .await
-            .unwrap()
-            .expect("seeded row");
-        assert!(db.domain_cache.read().unwrap().contains_key("old@x.com"));
-
-        db.rename_agent_address_refs("old@x.com", "new@x.com")
-            .await
-            .unwrap();
-
-        assert!(
-            db.get_system_domain_by_name("old@x.com")
-                .await
-                .unwrap()
-                .is_none(),
-            "a renamed-away address must not be served from the cache"
-        );
-        let rec = db
-            .get_system_domain_by_name("new@x.com")
-            .await
-            .unwrap()
-            .expect("renamed row");
-        assert_eq!(rec.domain, "new@x.com");
-        assert_eq!(rec.webhook_url.as_deref(), Some("http://w"));
     }
 
     #[tokio::test]
@@ -4551,220 +4518,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(db.get_pending_retry_emails(10).await.unwrap().len(), 1);
-    }
-
-    /// Seed the board tables the migration touches (Database::open only
-    /// creates the core schema; board tables are created by the board module).
-    fn seed_board_tables(conn: &rusqlite::Connection) {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS boards (
-                id TEXT PRIMARY KEY, short_id TEXT UNIQUE NOT NULL,
-                board_email TEXT NOT NULL, goal TEXT, status TEXT DEFAULT 'active',
-                output_task_id TEXT, plan_version TEXT, plan_text TEXT,
-                plan_confirmed_at TEXT, criteria_version TEXT, criteria_text TEXT,
-                criteria_confirmed_at TEXT, created_at TEXT, completed_at TEXT, system_id TEXT
-            );
-            CREATE TABLE IF NOT EXISTS board_members (
-                email TEXT PRIMARY KEY, role TEXT NOT NULL, display_name TEXT NOT NULL,
-                board_token TEXT, board_id TEXT REFERENCES boards(id), joined_at TEXT,
-                domains TEXT, capability_snapshot TEXT
-            );
-            CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY, short_id TEXT NOT NULL, board_id TEXT REFERENCES boards(id),
-                title TEXT, body TEXT, status TEXT DEFAULT 'todo',
-                assignee TEXT REFERENCES board_members(email), reviewer TEXT,
-                parent_ids TEXT DEFAULT '[]', tags TEXT DEFAULT '[]', summary TEXT DEFAULT '',
-                metadata TEXT, created_by TEXT, created_at TEXT, updated_at TEXT,
-                completed_at TEXT, cancelled_at TEXT, deadline TEXT
-            );
-            CREATE TABLE IF NOT EXISTS task_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT REFERENCES tasks(id),
-                event_type TEXT, actor TEXT, payload TEXT, created_at TEXT
-            );",
-        )
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn rename_agent_address_migrates_all_references() {
-        let (db, path) = temp_db_with_path();
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "INSERT INTO system_domains(id,system_id,domain_addr,webhook_url,webhook_secret)
-                   VALUES('d1','shared-sys1','old.agent@shared.example','http://hook','sec');
-                 INSERT INTO domain_addr_meta(email_address,system_id,manager_address,agent_signature,agent_persona)
-                   VALUES('old.agent@shared.example','shared-sys1','mgr@example.com','sig','persona');
-                 INSERT INTO api_keys(system_id,domain_addr,key_hash,key_prefix,scopes,category)
-                   VALUES('shared-sys1','old.agent@shared.example','hash123','pref','[\"agent\"]','agent');
-                 INSERT INTO whitelists(system_id,domain_addr,direction,value,description,category)
-                   VALUES('shared-sys1','old.agent@shared.example','all','mgr@example.com','agent-side','system'),
-                         ('shared-sys1','other.agent@shared.example','all','old.agent@shared.example','peer-side','system');
-                 INSERT INTO agent_state(agent_addr,state_key,state_value)
-                   VALUES('old.agent@shared.example','profile:old.agent@shared.example','{\"name\":\"Old\"}');
-",
-            )
-            .unwrap();
-        }
-
-        // Boards live in per-board db files: {storage}/a2a_board/{id}.db
-        let board_dir = path.parent().unwrap().join("a2a_board");
-        std::fs::create_dir_all(&board_dir).unwrap();
-        {
-            let bconn = rusqlite::Connection::open(board_dir.join("b1.db")).unwrap();
-            seed_board_tables(&bconn);
-            bconn.execute_batch(
-                "INSERT INTO boards(id,short_id,board_email,goal) VALUES('b1','b1','old.agent@shared.example','g');
-                 INSERT INTO board_members(email,role,display_name,board_token,board_id,domains)
-                   VALUES('old.agent@shared.example','owner','Old Agent','tok','b1','[\"b1\"]');
-                 INSERT INTO tasks(id,short_id,board_id,title,assignee,reviewer,created_by)
-                   VALUES('t1','t1','b1','x','old.agent@shared.example','old.agent@shared.example','old.agent@shared.example');
-                 INSERT INTO task_events(task_id,event_type,actor,payload)
-                   VALUES('t1','comment','old.agent@shared.example','{}');",
-            )
-            .unwrap();
-        }
-
-        db.rename_agent_address_refs("old.agent@shared.example", "new.agent@shared.example")
-            .await
-            .unwrap();
-
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        // system_domains: re-keyed, webhook rides along
-        let row: (String, String) = conn
-            .query_row(
-                "SELECT domain_addr, webhook_secret FROM system_domains WHERE id='d1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            row,
-            ("new.agent@shared.example".to_string(), "sec".to_string())
-        );
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM system_domains WHERE domain_addr='old.agent@shared.example'"
-            ),
-            0
-        );
-        // domain_addr_meta re-keyed with manager/signature intact
-        let meta: (String, String) = conn
-            .query_row(
-                "SELECT manager_address, agent_signature FROM domain_addr_meta WHERE email_address='new.agent@shared.example'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(meta, ("mgr@example.com".to_string(), "sig".to_string()));
-        // api_keys: re-pointed, key material untouched
-        let key: (String, String) = conn
-            .query_row(
-                "SELECT domain_addr, key_hash FROM api_keys WHERE key_prefix='pref'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            key,
-            (
-                "new.agent@shared.example".to_string(),
-                "hash123".to_string()
-            )
-        );
-        // whitelists both sides migrated, no orphans
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM whitelists WHERE domain_addr='new.agent@shared.example' AND value='mgr@example.com'"
-            ),
-            1
-        );
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM whitelists WHERE domain_addr='other.agent@shared.example' AND value='new.agent@shared.example'"
-            ),
-            1
-        );
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM whitelists WHERE value='old.agent@shared.example'"
-            ),
-            0
-        );
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM whitelists WHERE domain_addr='old.agent@shared.example'"
-            ),
-            0
-        );
-        // agent_state: addr re-keyed + embedded state key rewritten
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM agent_state WHERE agent_addr='new.agent@shared.example' AND state_key='profile:new.agent@shared.example'"
-            ),
-            1
-        );
-        assert_eq!(
-            count_rows(
-                &conn,
-                "SELECT COUNT(*) FROM agent_state WHERE agent_addr='old.agent@shared.example'"
-            ),
-            0
-        );
-        // boards/members/tasks/events all follow (in the per-board db file)
-        let bconn = rusqlite::Connection::open(board_dir.join("b1.db")).unwrap();
-        assert_eq!(
-            count_rows(
-                &bconn,
-                "SELECT COUNT(*) FROM boards WHERE board_email='new.agent@shared.example'"
-            ),
-            1
-        );
-        assert_eq!(
-            count_rows(
-                &bconn,
-                "SELECT COUNT(*) FROM board_members WHERE email='new.agent@shared.example' AND role='owner' AND board_token='tok'"
-            ),
-            1
-        );
-        assert_eq!(
-            count_rows(
-                &bconn,
-                "SELECT COUNT(*) FROM board_members WHERE email='old.agent@shared.example'"
-            ),
-            0
-        );
-        let t: (String, String) = bconn
-            .query_row(
-                "SELECT assignee, reviewer FROM tasks WHERE id='t1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            t,
-            (
-                "new.agent@shared.example".to_string(),
-                "new.agent@shared.example".to_string()
-            )
-        );
-        assert_eq!(
-            count_rows(
-                &bconn,
-                "SELECT COUNT(*) FROM task_events WHERE actor='new.agent@shared.example'"
-            ),
-            1
-        );
-    }
-
-    fn count_rows(conn: &rusqlite::Connection, sql: &str) -> i64 {
-        conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
     // ── Two-key bootstrap (2026-09-26 owner ruling) ─────────────────────────────
@@ -5257,6 +5010,24 @@ mod tests {
             .unwrap()
             .expect("seeded row");
         assert_eq!(rec.webhook_url, None, "existing row must be untouched");
+    }
+
+    #[tokio::test]
+    async fn applicants_upsert_is_immutable_and_normalizes_email() {
+        let db = temp_db();
+        assert!(db
+            .upsert_applicant("Ada@Example.COM", "Ada")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.upsert_applicant("ada@example.com", "Other")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Ada"),
+            "the first verified name must be returned and never overwritten"
+        );
     }
 }
 

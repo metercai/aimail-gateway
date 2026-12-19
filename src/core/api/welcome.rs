@@ -32,11 +32,7 @@
 //! are absorbed by the system-sink bucket in `send.rs` — no
 //! unregistered-address notification, no re-delivery.
 
-use axum::{
-    extract::{Extension, State},
-    http::StatusCode,
-    response::Json,
-};
+use axum::{extract::State, http::StatusCode, response::Json};
 use serde::Deserialize;
 use tracing::info;
 use uuid::Uuid;
@@ -44,7 +40,6 @@ use uuid::Uuid;
 use crate::core::api::auth::{is_agent_scope, is_platform_admin_scope, require_scope_any};
 use crate::core::api::types::*;
 use crate::core::email::storage::Recipients;
-use crate::core::storage::ApiKeyRecord;
 
 #[derive(Debug, Deserialize)]
 pub struct WelcomeRequest {
@@ -104,7 +99,7 @@ Sent {timestamp}
 ///     behavior, unchanged).
 pub async fn send_welcome(
     state: State<HttpState>,
-    api_key: Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(req): Json<WelcomeRequest>,
 ) -> Result<(StatusCode, Json<WelcomeResponse>), (StatusCode, Json<ErrorResponse>)> {
     let to: Vec<String> = if is_agent_scope(&api_key) {
@@ -135,7 +130,7 @@ pub async fn send_welcome(
 /// dispatch (MX for external cc, webhook for internal targets).
 async fn deliver_welcome(
     state: &HttpState,
-    api_key: &ApiKeyRecord,
+    api_key: &crate::core::authz::Principal,
     to: &[String],
 ) -> Result<(StatusCode, Json<WelcomeResponse>), (StatusCode, Json<ErrorResponse>)> {
     let env = &state.factories.email.env_factory;

@@ -27,6 +27,17 @@ pub struct DidRequest {
     pub nonce: String,
 }
 
+/// Header fields that can be checked before reading the body. This is only a
+/// precheck; the signature over method/path/body is still verified by
+/// [`verify_did_request`] after the body is available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DidRequestHeaders {
+    pub did: String,
+    pub address: String,
+    pub timestamp_ms: u64,
+    pub nonce: String,
+}
+
 /// Why a DID request could not be authenticated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DidRequestError {
@@ -65,6 +76,32 @@ impl std::fmt::Display for DidRequestError {
 }
 
 impl std::error::Error for DidRequestError {}
+
+/// H-12 pre-body check: all five headers present/non-empty, timestamp parses
+/// and is inside the signature window. No signature verification (that needs
+/// the body).
+pub fn precheck_did_headers(
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> Result<DidRequestHeaders, DidRequestError> {
+    let did = header(headers, HEADER_DID)?;
+    let address = header(headers, HEADER_ADDRESS)?;
+    let timestamp = header(headers, HEADER_TIMESTAMP)?;
+    let nonce = header(headers, HEADER_NONCE)?;
+    let _signature = header(headers, HEADER_SIGNATURE)?;
+    let timestamp_ms: u64 = timestamp
+        .parse()
+        .map_err(|_| DidRequestError::BadTimestamp)?;
+    if timestamp_ms.abs_diff(now_ms) > DID_SIGNATURE_WINDOW_MS {
+        return Err(DidRequestError::TimestampOutOfWindow);
+    }
+    Ok(DidRequestHeaders {
+        did,
+        address: address.to_ascii_lowercase(),
+        timestamp_ms,
+        nonce,
+    })
+}
 
 /// Verify the five `X-Aimail-*` headers for one request.
 pub fn verify_did_request(

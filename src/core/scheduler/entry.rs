@@ -30,16 +30,30 @@ pub async fn run_retry_worker_with_trigger(
     outbound: Arc<dyn OutboundTransform>,
     dns_resolver: Option<Arc<hickory_resolver::TokioAsyncResolver>>,
 ) -> AppResult<()> {
-    let http_client = reqwest::Client::builder()
+    // H-10: the scheduler webhook client must never follow redirects. The
+    // shared builder disables them; the fallback does too (a default
+    // `reqwest::Client::new()` would follow up to 10 redirects to unvalidated
+    // targets).
+    let http_client = match crate::core::webhook_target::webhook_client_builder()
         .timeout(Duration::from_secs(config.webhook.timeout_secs + 5))
         .build()
-        .unwrap_or_else(|_| {
+    {
+        Ok(client) => client,
+        Err(e) => {
             warn!(
                 operation = "scheduler_reqwest_failed",
-                "Failed to build reqwest client for scheduler, using default"
+                error = %e,
+                "Failed to build reqwest client for scheduler, retrying with default timeout (redirects still disabled)"
             );
-            reqwest::Client::new()
-        });
+            crate::core::webhook_target::webhook_client_builder()
+                .build()
+                .map_err(|e| {
+                    crate::core::errors::AppError::Internal(format!(
+                        "failed to build webhook HTTP client: {e}"
+                    ))
+                })?
+        }
+    };
 
     // parallelized delivery (plan B): wrap relay/metrics in Arc so they can move into the spawned delivery tasks;
     // method calls and `&x` arguments stay compatible via deref; no downstream signature changes needed.

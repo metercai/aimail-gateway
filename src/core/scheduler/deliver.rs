@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 use crate::core::api::monitor::Metrics;
 use crate::core::config::Config;
@@ -26,7 +27,7 @@ pub(crate) async fn deliver_smtp(
     record: &EmailRecord,
     metrics: &Metrics,
     config: &Config,
-    email_factory: &EmailFactory,
+    attachment_factory: &AttachmentFactory,
 ) -> Option<String> {
     let relay = match smtp_relay {
         Some(r) => r,
@@ -38,7 +39,7 @@ pub(crate) async fn deliver_smtp(
         }
     };
 
-    let attachment_data = load_attachment_data(record, config, email_factory).await;
+    let attachment_data = load_attachment_data(record, attachment_factory).await;
 
     // hard timeout: a single delivery attempt occupies at most config.smtp.delivery_timeout_secs seconds. A timeout counts as "this attempt failed"
     // (retries are handed to the existing retry flow), so it no longer holds up subsequent deliveries (head-of-line blocking).
@@ -71,35 +72,85 @@ pub(crate) async fn deliver_smtp(
     }
 }
 
-/// Parse attachments JSON, load files from disk, return (filename, content_type, data) tuples.
+/// Load attachment bytes for outbound SMTP from server-side metadata.
+///
+/// The record's attachments JSON only supplies ids. Filenames, MIME types,
+/// sender directory and extension all come from `attachments_meta`; a
+/// malformed/foreign/missing row is skipped, never resolved as a path.
 pub(crate) async fn load_attachment_data(
     record: &EmailRecord,
-    _config: &Config,
-    email_factory: &EmailFactory,
+    attachment_factory: &AttachmentFactory,
 ) -> Option<Vec<(String, String, Vec<u8>)>> {
-    let attachments_json = record.attachments.as_ref()?;
-    let list: Vec<serde_json::Value> = serde_json::from_str(attachments_json).ok()?;
-    if list.is_empty() {
+    let attachment_ids = record.attachment_ids();
+    if attachment_ids.is_empty() {
         return None;
     }
 
-    let base_dir = email_factory.attachment_hash_dir(&record.sender);
-
     let mut result: Vec<(String, String, Vec<u8>)> = Vec::new();
-    for item in &list {
-        let attachment_id = item.get("attachment_id")?.as_str()?;
-        let filename = item.get("filename")?.as_str()?;
-        let content_type = item.get("content_type")?.as_str()?;
+    for attachment_id in &attachment_ids {
+        let meta = match attachment_factory.get_meta(attachment_id).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                warn!(
+                    operation = "attachment_load_failed",
+                    email_id = %record.id,
+                    attachment_id,
+                    "attachment metadata missing"
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    operation = "attachment_load_failed",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "attachment metadata lookup failed"
+                );
+                continue;
+            }
+        };
+        if !meta.sender_email.eq_ignore_ascii_case(&record.sender) {
+            warn!(
+                operation = "attachment_load_rejected",
+                email_id = %record.id,
+                attachment_id,
+                "attachment metadata sender does not match the record sender"
+            );
+            continue;
+        }
+        if Uuid::parse_str(&meta.id).is_err() {
+            warn!(
+                operation = "attachment_load_rejected",
+                email_id = %record.id,
+                attachment_id,
+                "attachment metadata id is not a UUID"
+            );
+            continue;
+        }
 
-        // Derive file extension via the single derivation entry point
-        // (shared with save-side and download-side).
-        let ext = crate::core::email::factory::AttachmentFactory::extension_for(filename);
-
-        let filepath = base_dir.join(format!("{}.{}", attachment_id, ext));
+        // Derive the path exclusively from metadata.
+        let ext = crate::core::email::factory::AttachmentFactory::extension_for(&meta.filename);
+        let base_dir = attachment_factory.attachment_hash_dir(&meta.sender_email);
+        let filepath = attachment_factory.file_path(&meta.sender_email, &meta.id, ext);
+        if !filepath.starts_with(&base_dir) {
+            warn!(
+                operation = "attachment_load_rejected",
+                email_id = %record.id,
+                attachment_id,
+                "attachment path escaped its sender directory"
+            );
+            continue;
+        }
         let fp_display = filepath.clone();
         match tokio::task::spawn_blocking(move || std::fs::read(&filepath)).await {
             Ok(Ok(data)) => {
-                result.push((filename.to_string(), content_type.to_string(), data));
+                result.push((
+                    meta.filename,
+                    meta.content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                    data,
+                ));
             }
             Ok(Err(e)) => {
                 warn!(
@@ -211,41 +262,20 @@ pub(crate) async fn cascade_delete_attachment(
             }
         }
 
-        // 2. Delete the MIME copy
-        let mime_path = email_factory
-            .attachment_hash_dir(sender_email)
-            .join("mime")
-            .join(attachment_id);
-        match tokio::task::spawn_blocking(move || std::fs::remove_file(&mime_path)).await {
-            Ok(Ok(())) => {
-                debug!(attachment_id, "Deleted MIME copy");
-            }
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(Err(e)) => {
-                warn!(attachment_id, %e, "Failed to delete MIME copy (non-fatal)");
-            }
-            Err(join_err) => {
-                warn!(attachment_id, error = %join_err, "spawn_blocking panicked during MIME deletion (non-fatal)");
-            }
-        }
-
-        // 3. Revoke download permissions
+        // 2. Revoke download permissions
         if let Err(e) = attachment_factory.revoke_all(attachment_id).await {
             warn!(attachment_id, %e, "Failed to revoke permissions (non-fatal)");
         }
 
-        // 4. Delete attachment metadata
+        // 3. Delete attachment metadata
         if let Err(e) = attachment_factory.delete_meta(attachment_id).await {
             warn!(attachment_id, %e, "Failed to delete metadata (non-fatal)");
         }
 
-        // 5. Clean up empty hash-prefix directories
+        // 4. Clean up the empty hash-prefix directory (there is no MIME
+        //    copy in the repository: no writer ever created `mime/`).
         let hash_dir = email_factory.attachment_hash_dir(sender_email);
-        let mime_dir = hash_dir.join("mime");
         let _ = tokio::task::spawn_blocking(move || {
-            if std::fs::metadata(&mime_dir).is_ok() {
-                let _ = std::fs::remove_dir(&mime_dir);
-            }
             if std::fs::metadata(&hash_dir).is_ok() {
                 let _ = std::fs::remove_dir(&hash_dir);
             }
@@ -269,12 +299,10 @@ pub(crate) async fn cascade_delete_attachment(
 
 // ── Post-completion cleanup ────────────────────────────────────────
 
-/// Cascade-delete email and all associated data after completion: revoke permissions,
-/// delete attachment files, MIME copies, metadata, and the email record itself.
-/// Shared attachments: only the mail_id reference is removed (file stays for other emails).
-/// Delete an email together with its attachments (files, MIME copies,
-/// references) using the shared cascade logic. Also deletes the email
-/// record itself.
+/// Cascade-delete an email and all associated data after completion. Shared
+/// attachments only lose this mail_id reference. Attachment files are deleted
+/// only when metadata and both reference counts are readable and prove the
+/// attachment is no longer referenced.
 ///
 /// Public so callers that release resources reuse these deletion semantics
 /// instead of re-implementing them.
@@ -286,23 +314,65 @@ pub async fn cleanup_completed_email(
     // Parse attachment IDs from the record's JSON field
     let attachment_ids = record.attachment_ids();
     for attachment_id in &attachment_ids {
-        // Determine file extension from attachment metadata
-        let extension = attachment_factory
-            .get_meta(attachment_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|m| m.file_extension().to_string())
-            .unwrap_or_else(|| "bin".to_string());
+        let meta = match attachment_factory.get_meta(attachment_id).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                warn!(
+                    operation = "cleanup_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    "attachment metadata missing; not deleting"
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    operation = "cleanup_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "attachment metadata lookup failed; not deleting"
+                );
+                continue;
+            }
+        };
+        if !meta.sender_email.eq_ignore_ascii_case(&record.sender) {
+            warn!(
+                operation = "cleanup_attachment_skipped",
+                email_id = %record.id,
+                attachment_id,
+                "attachment metadata sender mismatch; not deleting"
+            );
+            continue;
+        }
+        let extension = meta.file_extension().to_string();
 
-        let perm_count = attachment_factory
-            .count_permissions(attachment_id)
-            .await
-            .unwrap_or(0);
-        let mail_count = attachment_factory
-            .count_mail_ids(attachment_id)
-            .await
-            .unwrap_or(0);
+        let perm_count = match attachment_factory.count_permissions(attachment_id).await {
+            Ok(count) => count,
+            Err(e) => {
+                warn!(
+                    operation = "cleanup_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "permission count failed; not deleting"
+                );
+                continue;
+            }
+        };
+        let mail_count = match attachment_factory.count_mail_ids(attachment_id).await {
+            Ok(count) => count,
+            Err(e) => {
+                warn!(
+                    operation = "cleanup_attachment_skipped",
+                    email_id = %record.id,
+                    attachment_id,
+                    error = %e,
+                    "mail reference count failed; not deleting"
+                );
+                continue;
+            }
+        };
 
         cascade_delete_attachment(
             attachment_factory,
@@ -330,6 +400,108 @@ pub async fn cleanup_completed_email(
             operation = "cleanup_completed",
             email_id = %record.id,
             "Email and associated attachments cleaned up (full cascade)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn temp_attachment_factory() -> (AttachmentFactory, std::path::PathBuf) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("aimail-deliver-test-{}-{ts}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db =
+            Arc::new(crate::core::storage::Database::open(dir.join("aimail.db"), 1, None).unwrap());
+        let factory = AttachmentFactory::new(db, dir.join("attachments"));
+        (factory, dir)
+    }
+
+    fn record(sender: &str, attachment_id: &str) -> EmailRecord {
+        EmailRecord {
+            id: "mail-1".to_string(),
+            status: "sending".to_string(),
+            system_id: "sys".to_string(),
+            direction: "outbound".to_string(),
+            sender: sender.to_string(),
+            recipients: "{}".to_string(),
+            endpoints: None,
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            headers: None,
+            attachments: Some(
+                serde_json::json!([{
+                    "attachment_id": attachment_id,
+                    "filename": "../../etc/passwd",
+                    "content_type": "text/html"
+                }])
+                .to_string(),
+            ),
+            send_count: 0,
+            last_sent_at: String::new(),
+            next_retry_at: None,
+            max_attempts: 3,
+            created_at: String::new(),
+            sender_signature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn load_attachment_uses_metadata_not_request_fields() {
+        let (factory, _dir) = temp_attachment_factory();
+        let id = Uuid::new_v4().to_string();
+        let path = factory.file_path("alice@example.com", &id, "txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"hello").unwrap();
+        factory
+            .create_meta(
+                &id,
+                "real.txt",
+                Some("text/plain"),
+                "alice@example.com",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let loaded = load_attachment_data(&record("alice@example.com", &id), &factory)
+            .await
+            .expect("metadata-bound attachment loads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, "real.txt");
+        assert_eq!(loaded[0].1, "text/plain");
+        assert_eq!(loaded[0].2, b"hello");
+    }
+
+    #[tokio::test]
+    async fn load_attachment_refuses_foreign_sender_metadata() {
+        let (factory, _dir) = temp_attachment_factory();
+        let id = Uuid::new_v4().to_string();
+        let path = factory.file_path("bob@example.com", &id, "txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"secret").unwrap();
+        factory
+            .create_meta(
+                &id,
+                "secret.txt",
+                Some("text/plain"),
+                "bob@example.com",
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            load_attachment_data(&record("alice@example.com", &id), &factory)
+                .await
+                .is_none(),
+            "foreign attachment metadata must never be loaded"
         );
     }
 }

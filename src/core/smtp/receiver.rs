@@ -1,7 +1,9 @@
 //! SMTP receiver — accepts inbound email via the mailin protocol.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{trace, warn};
 
 use mailin::{Handler, Response};
@@ -55,12 +57,18 @@ pub struct ConnectionHandler {
     metrics: Arc<Metrics>,
     // ── per-SMTP-session state ────────────────────────────────────
     sender: Option<String>,
+    /// Envelope RCPTs in original order, normalized (lowercase, persona
+    /// stripped) exactly as before C-08. Used for header filtering and
+    /// exposed to wrapping handlers via `pending_recipients()`.
     recipients: Vec<String>,
+    /// Per-RCPT inbound `from` whitelist results, positionally aligned with
+    /// `recipients` (C-08). Replaces the old single `sender_whitelisted`
+    /// bool that let the last RCPT overwrite earlier results.
+    recipient_whitelist: Vec<bool>,
     message_data: Vec<u8>,
     domain: Option<String>,
     system_id: Option<String>,
     persona: Option<String>,
-    sender_whitelisted: bool,
 }
 
 impl ConnectionHandler {
@@ -84,12 +92,28 @@ impl ConnectionHandler {
             metrics,
             sender: None,
             recipients: Vec::new(),
+            recipient_whitelist: Vec::new(),
             message_data: Vec::new(),
             domain: None,
             system_id: None,
             persona: None,
-            sender_whitelisted: true,
         }
+    }
+
+    /// Clear all per-transaction SMTP state.
+    ///
+    /// mailin's FSM has no RSET callback and does not clear handler state;
+    /// resetting at the start of every `MAIL FROM` (and after `data_end`)
+    /// ensures a later transaction on the same connection can never inherit
+    /// a previous sender/recipient/system/whitelist decision.
+    fn reset_transaction(&mut self) {
+        self.sender = None;
+        self.recipients.clear();
+        self.recipient_whitelist.clear();
+        self.message_data.clear();
+        self.domain = None;
+        self.system_id = None;
+        self.persona = None;
     }
 
     /// Execute an async future from a synchronous context.
@@ -128,101 +152,13 @@ impl ConnectionHandler {
     }
 }
 
-// ── DSN / Bounce parsing ──────────────────────────────────────────────
+// ── MIME helpers ──────────────────────────────────────────────────────
 
-/// Fields extracted from a DSN (Delivery Status Notification) MIME message.
-struct BounceDsn {
-    /// Original sender address (From header of the original email).
-    original_from: String,
-    /// Original recipient address (To header of the original email).
-    original_to: String,
-    /// Original subject line.
-    original_subject: String,
-    /// Original Message-ID.
-    orig_message_id: String,
-    /// DSN status code (e.g. "5.1.1", "4.4.7").
-    dsn_status: String,
-    /// DSN diagnostic code (e.g. "550 5.1.1 User unknown").
-    dsn_diagnostic: String,
-}
-
-/// Recursively find a MIME sub-part by content type.
-fn find_mime_part<'a>(
-    part: &'a mailparse::ParsedMail<'a>,
-    mime_type: &str,
-) -> Option<&'a mailparse::ParsedMail<'a>> {
-    if part.ctype.mimetype == mime_type {
-        return Some(part);
-    }
-    for sub in &part.subparts {
-        if let Some(found) = find_mime_part(sub, mime_type) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Extract a header value (case-insensitive).
-fn get_header_value(part: &mailparse::ParsedMail, name: &str) -> String {
-    part.headers
-        .iter()
-        .find(|h| h.get_key().eq_ignore_ascii_case(name))
-        .map(|h| h.get_value())
-        .unwrap_or_default()
-}
-
-/// Parse a raw bounce/NDR email to extract DSN fields.
-/// Find the `application/vnd.aimail.body-signed` part and return its decoded bytes.
+/// Find the `application/vnd.aimail.body-signed` part and return its decoded
+/// bytes. Traversal is iterative (H-08) — no recursion over attacker-controlled
+/// MIME nesting.
 fn body_signed_part(part: &mailparse::ParsedMail<'_>) -> Option<Vec<u8>> {
-    if part
-        .ctype
-        .mimetype
-        .eq_ignore_ascii_case("application/vnd.aimail.body-signed")
-    {
-        return part.get_body_raw().ok();
-    }
-    for sub in &part.subparts {
-        if let Some(bytes) = body_signed_part(sub) {
-            return Some(bytes);
-        }
-    }
-    None
-}
-
-fn parse_bounce_dsn(raw: &[u8]) -> Option<BounceDsn> {
-    let parsed = mailparse::parse_mail(raw).ok()?;
-
-    let dsn_part = find_mime_part(&parsed, "message/delivery-status")?;
-    let dsn_body = String::from_utf8(dsn_part.get_body().ok()?.into_bytes()).ok()?;
-
-    let mut dsn_status = String::new();
-    let mut dsn_diagnostic = String::new();
-    for line in dsn_body.lines() {
-        if let Some(val) = line.strip_prefix("Status: ") {
-            dsn_status = val.to_string();
-        }
-        if let Some(val) = line.strip_prefix("Diagnostic-Code: ") {
-            dsn_diagnostic = val.to_string();
-        }
-    }
-
-    // ── message/rfc822 (original email) ──
-    let orig_part = find_mime_part(&parsed, "message/rfc822")?;
-    // message/rfc822 *section headers* only carry things like Content-Type; the original mail's From/To/Subject/
-    // Message-ID live in the **nested message** - reading orig_part.headers directly yields all-empty strings, so
-    // verify_bounce can never match the outbound record and NDR notifications are unreachable (2026-09-22 unit-test proof:
-    // a textbook RFC 3464 DSN parsed fine but orig_message_id == "").
-    let orig_raw = orig_part.get_body_raw().ok()?;
-    let orig = mailparse::parse_mail(&orig_raw).ok()?;
-
-    Some(BounceDsn {
-        original_from: get_header_value(&orig, "from"),
-        original_to: get_header_value(&orig, "to"),
-        original_subject: get_header_value(&orig, "subject"),
-        orig_message_id: get_header_value(&orig, "message-id"),
-        dsn_status,
-        dsn_diagnostic,
-    })
+    crate::core::mime_guard::find_part_body(part, "application/vnd.aimail.body-signed")
 }
 
 // ── Shared business core (inherent methods) ─────────────────────────────
@@ -244,6 +180,9 @@ impl ConnectionHandler {
         from: &str,
         effective_sender: &str,
     ) -> Response {
+        // Start a fresh transaction: mailin has no RSET callback and the
+        // previous transaction's recipients/whitelist/system must not leak.
+        self.reset_transaction();
         self.sender = Some(effective_sender.to_string());
 
         // Anti-loop detection — check if sender domain is registered
@@ -291,6 +230,39 @@ impl ConnectionHandler {
     /// Public interface: consumed by an out-of-tree SMTP handler.
     pub fn pending_system_id(&self) -> Option<&str> {
         self.system_id.as_deref()
+    }
+
+    /// Envelope RCPT addresses accepted for the current transaction, in the
+    /// order the client sent them (normalized as for delivery).
+    ///
+    /// Read-only accessor for wrapping handlers — e.g. the advanced-side
+    /// bounce handler (H-06) must validate an empty-sender DSN against the
+    /// original outbound sender RCPT.
+    pub fn pending_recipients(&self) -> &[String] {
+        &self.recipients
+    }
+
+    /// Per-RCPT inbound whitelist results, aligned with
+    /// [`Self::pending_recipients`] (C-08).
+    pub fn pending_recipient_whitelist(&self) -> &[bool] {
+        &self.recipient_whitelist
+    }
+
+    /// Shared gateway configuration for wrapping handlers (advanced bounce
+    /// processing needs system_sender/auto_reply_body/retry limits).
+    pub fn config(&self) -> &Config {
+        self.config.as_ref()
+    }
+
+    /// Shared email factory for wrapping handlers.
+    pub fn email_factory(&self) -> &EmailFactory {
+        self.email_factory.as_ref()
+    }
+
+    /// Wake the scheduler for a newly created mail record. Returns false when
+    /// the trigger channel is full (the periodic sweep will recover it).
+    pub fn trigger_dispatch(&self, mail_id: &str) -> bool {
+        self.trigger_tx.try_send(mail_id.to_string()).is_ok()
     }
 }
 
@@ -394,33 +366,40 @@ impl Handler for ConnectionHandler {
             self.persona = Some(persona);
         }
 
-        // ── Whitelist check (inbound) ────────────────────────────────
-        if let Some(ref sender) = self.sender {
-            let allowed = self.block_on(self.email_factory.env_factory.check_whitelisted(
-                &lookup_addr,
-                sender,
-                "from",
-            ));
-            match allowed {
-                Ok(true) => {
-                    self.sender_whitelisted = true;
-                    self.metrics.inc_whitelist_matches();
+        // ── Whitelist check (inbound), per RCPT (C-08) ───────────────
+        // Record the result for THIS recipient; never overwrite earlier
+        // recipients' results. Deferred rejection/whole-message decision
+        // happens in check_deferred_whitelist().
+        let whitelisted = match self.sender.as_deref() {
+            Some(sender) => {
+                let allowed = self.block_on(self.email_factory.env_factory.check_whitelisted(
+                    &lookup_addr,
+                    sender,
+                    "from",
+                ));
+                match allowed {
+                    Ok(true) => {
+                        self.metrics.inc_whitelist_matches();
+                        true
+                    }
+                    Ok(false) => {
+                        tracing::info!(
+                            operation = "smtp_sender_not_whitelisted",
+                            domain = %self.domain.as_deref().unwrap_or(""),
+                            sender = %sender,
+                            recipient = %lookup_addr,
+                            "Sender not in recipient's from whitelist — deferred to data_end"
+                        );
+                        // Defer rejection to data_end() for stranger-command detection
+                        false
+                    }
+                    Err(_) => return temp_fail("Whitelist check failed"),
                 }
-                Ok(false) => {
-                    self.sender_whitelisted = false;
-                    tracing::info!(
-                        operation = "smtp_sender_not_whitelisted",
-                        domain = %self.domain.as_deref().unwrap_or(""),
-                        sender = %sender,
-                        recipient = %lookup_addr,
-                        "Sender not in recipient's from whitelist — deferred to data_end"
-                    );
-                    // Defer rejection to data_end() for stranger-command detection
-                }
-                Err(_) => return temp_fail("Whitelist check failed"),
             }
-        }
+            None => false,
+        };
         self.recipients.push(lookup_addr);
+        self.recipient_whitelist.push(whitelisted);
         ok()
     }
 
@@ -452,10 +431,15 @@ impl Handler for ConnectionHandler {
         // attachment overrides — `process_data_end_post(None, None)` applies
         // the global config limits. A wrapping handler runs its own checks
         // first and passes explicit per-system limits.
-        if let Err(r) = self.check_deferred_whitelist() {
-            return r;
-        }
-        self.process_data_end_post(None, None)
+        let response = match self.check_deferred_whitelist() {
+            Ok(()) => self.process_data_end_post(None, None),
+            Err(r) => r,
+        };
+        // mailin has no RSET callback: clear transaction state so the next
+        // MAIL FROM on this connection starts clean (also clears a rejected
+        // message's buffered data).
+        self.reset_transaction();
+        response
     }
 }
 
@@ -500,30 +484,35 @@ impl ConnectionHandler {
 
         // Inbound whitelist — board-member bypass is handled inside
         // check_whitelisted (board_whitelists lookup on either side).
-        if let Some(ref sender) = self.sender {
-            let allowed = self.block_on(
-                self.email_factory
-                    .env_factory
-                    .check_whitelisted(to, sender, "from"),
-            );
-            match allowed {
-                Ok(true) => {
-                    self.sender_whitelisted = true;
-                    self.metrics.inc_whitelist_matches();
+        // Result is stored per RCPT (C-08).
+        let whitelisted = match self.sender.as_deref() {
+            Some(sender) => {
+                let allowed = self.block_on(
+                    self.email_factory
+                        .env_factory
+                        .check_whitelisted(to, sender, "from"),
+                );
+                match allowed {
+                    Ok(true) => {
+                        self.metrics.inc_whitelist_matches();
+                        true
+                    }
+                    Ok(false) => {
+                        tracing::info!(
+                            operation = "smtp_sender_not_whitelisted",
+                            board_id = %resolved.board_id,
+                            sender = %sender,
+                            "Board sender not whitelisted — deferred to data_end"
+                        );
+                        false
+                    }
+                    Err(_) => return temp_fail("Whitelist check failed"),
                 }
-                Ok(false) => {
-                    self.sender_whitelisted = false;
-                    tracing::info!(
-                        operation = "smtp_sender_not_whitelisted",
-                        board_id = %resolved.board_id,
-                        sender = %sender,
-                        "Board sender not whitelisted — deferred to data_end"
-                    );
-                }
-                Err(_) => return temp_fail("Whitelist check failed"),
             }
-        }
+            None => false,
+        };
         self.recipients.push(to.to_lowercase());
+        self.recipient_whitelist.push(whitelisted);
         ok()
     }
 }
@@ -537,47 +526,75 @@ impl ConnectionHandler {
 impl ConnectionHandler {
     /// Deferred whitelist rejection check (does NOT consume session state).
     ///
-    /// Senders not in any recipient's "from" whitelist were deferred from
-    /// `rcpt()`. Allow stranger commands ([WHOAMI] etc.) through; reject
-    /// everything else before wasting time on full MIME parse. Returns
-    /// `Err(response)` to reject, or `Ok(())` to continue.
+    /// C-08: authorization is per envelope RCPT. A message is delivered
+    /// normally only when **every** RCPT is whitelisted for this sender.
+    /// Any mixed result (some whitelisted, some not) rejects the entire
+    /// message with 550 — never a partial delivery. Only when **all** RCPTs
+    /// fail may a stranger command ([WHOAMI] etc.) proceed, and only into the
+    /// command-only path (StrangerInterceptor/auto-reply, never normal
+    /// delivery/webhooks). Returns `Err(response)` to reject, or `Ok(())` to
+    /// continue.
+    ///
+    /// H-06: an empty envelope sender (MAIL FROM:<>) is rejected here in the
+    /// base gateway. Advanced intercepts empty-sender bounces before this
+    /// check and handles them with strict DSN validation.
     ///
     /// Split out so a wrapping handler can interpose its own mid-pipeline
     /// checks *after* this rejection and *before* the business body —
     /// preserving the ordering in which unwhitelisted senders are rejected
     /// before any per-message processing.
     pub fn check_deferred_whitelist(&self) -> Result<(), Response> {
-        if !self.sender_whitelisted {
-            // an empty envelope (MAIL FROM:<>) is the only legal shape for bounces/DSN: it must be allowed through to the subsequent bounce handling
-            // branch, otherwise a real bounce gets rejected with 550 and NDR notifications stay unreachable forever.
-            // observed: category-23 B.2 printed "SMTP ERROR: (550, 'Sender not whitelisted')".
-            // safety: it is only allowed into the bounce branch, which still needs verify_bounce to match a local outbound record
-            // before generating a notification (unmatched ones are logged as bounce_unverified); it is never delivered to an agent inbox.
-            // None (MAIL FROM not yet parsed) does not count as an empty envelope; the original strictness is kept.
-            if matches!(self.sender.as_deref(), Some(s) if s.trim().is_empty()) {
-                return Ok(());
-            }
-            let is_stranger_cmd = match mailparse::parse_headers(&self.message_data) {
-                Ok((headers, _)) => {
-                    let subject = headers
-                        .iter()
-                        .find(|h| h.get_key().eq_ignore_ascii_case("subject"))
-                        .map(|h| h.get_value())
-                        .unwrap_or_default();
-                    crate::board::addr::is_stranger_command(&subject)
-                }
-                Err(_) => false,
-            };
-            if !is_stranger_cmd {
-                return Err(perm_fail("Sender not whitelisted"));
-            }
+        if matches!(self.sender.as_deref(), Some(s) if s.trim().is_empty()) {
+            return Err(perm_fail("Empty sender not accepted"));
         }
-        Ok(())
+
+        // Malformed/internal mismatch: fail closed rather than guessing.
+        if self.recipient_whitelist.len() != self.recipients.len() {
+            if self.recipients.is_empty() {
+                return Ok(()); // process_data_end_post reports "No recipients"
+            }
+            return Err(perm_fail("Sender not whitelisted"));
+        }
+        let any_whitelisted = self.recipient_whitelist.iter().any(|w| *w);
+        let all_whitelisted =
+            !self.recipient_whitelist.is_empty() && self.recipient_whitelist.iter().all(|w| *w);
+        if all_whitelisted {
+            return Ok(());
+        }
+        if any_whitelisted {
+            return Err(perm_fail("Sender not whitelisted for every recipient"));
+        }
+        // No recipients yet -> let process_data_end_post reject "No recipients".
+        if self.recipient_whitelist.is_empty() {
+            return Ok(());
+        }
+        // All RCPTs are not whitelisted: only a stranger command may continue.
+        if self.subject_is_stranger_command() {
+            Ok(())
+        } else {
+            Err(perm_fail("Sender not whitelisted"))
+        }
     }
 
-    /// Shared DATA-phase business body: state extraction, bounce
-    /// verification, MIME parse, attachment validation, recipient filtering,
-    /// board learning, DB insert, attachment save, and scheduler trigger.
+    /// Read the Subject header from the buffered message and test the
+    /// stranger-command prefix. Header parsing is non-recursive.
+    fn subject_is_stranger_command(&self) -> bool {
+        match mailparse::parse_headers(&self.message_data) {
+            Ok((headers, _)) => {
+                let subject = headers
+                    .iter()
+                    .find(|h| h.get_key().eq_ignore_ascii_case("subject"))
+                    .map(|h| h.get_value())
+                    .unwrap_or_default();
+                crate::board::addr::is_stranger_command(&subject)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Shared DATA-phase business body: state extraction, MIME pre-scan and
+    /// parse, attachment validation, recipient filtering, board learning, DB
+    /// insert, attachment save, and scheduler trigger.
     ///
     /// Called AFTER `check_deferred_whitelist` and any earlier pipeline
     /// checks. `att_count` / `att_size` are optional per-system attachment
@@ -591,10 +608,34 @@ impl ConnectionHandler {
             Some(s) => s,
             None => return temp_fail("No sender"),
         };
+        // H-06: base gateway rejects empty-sender transactions. Advanced
+        // intercepts bounces before delegating to this business body.
+        if sender.trim().is_empty() {
+            return perm_fail("Empty sender not accepted");
+        }
         let recipients = std::mem::take(&mut self.recipients);
         if recipients.is_empty() {
             return perm_fail("No recipients");
         }
+        let whitelist = std::mem::take(&mut self.recipient_whitelist);
+        if whitelist.len() != recipients.len() {
+            return perm_fail("Sender not whitelisted");
+        }
+        let all_whitelisted = !whitelist.is_empty() && whitelist.iter().all(|w| *w);
+        if !all_whitelisted {
+            // Defense in depth: even if a caller skipped check_deferred_whitelist,
+            // never deliver normally to any non-whitelisted RCPT.
+            if whitelist.iter().any(|w| *w) {
+                return perm_fail("Sender not whitelisted for every recipient");
+            }
+            if !self.subject_is_stranger_command() {
+                return perm_fail("Sender not whitelisted");
+            }
+        }
+        // Command-only path: all RCPTs are non-whitelisted and the subject is
+        // a stranger command. Only StrangerInterceptor/auto-reply may consume
+        // this record — it must never produce a webhook/pull delivery.
+        let command_only = !all_whitelisted;
         let system_id = match self.system_id.as_ref() {
             Some(t) => t.clone(),
             None => return temp_fail("No system"),
@@ -606,59 +647,17 @@ impl ConnectionHandler {
 
         let raw_data = std::mem::take(&mut self.message_data);
 
-        // ── Bounce / NDR pre-verification ─────────────────────────
-        // MAIL FROM:<> with an internal RCPT TO → potential bounce.
-        // Parse the DSN to verify legitimacy before storing anything.
-        if sender.is_empty() && !recipients.is_empty() {
-            let bounce_for = recipients[0].clone();
-            match parse_bounce_dsn(&raw_data) {
-                Some(dsn) => {
-                    // Found DSN fields → candidate. Verify against our outbound records.
-                    let matched_id = self.block_on(self.verify_bounce(&dsn));
-                    if let Some(original_id) = matched_id {
-                        // Generate a structured notification inbound email.
-                        // We complete+delete the original delivered email and create
-                        // a clean notification for the sender's webhook pipeline.
-                        let notification_id = self.block_on(self.create_bounce_notification(
-                            &dsn,
-                            &system_id,
-                            &bounce_for,
-                            &original_id,
-                        ));
-                        if let Some(nid) = notification_id {
-                            if let Err(e) = self.trigger_tx.try_send(nid.clone()) {
-                                self.metrics.inc_trigger_dropped();
-                                tracing::warn!(operation="trigger_channel_full", error = %e, mail_id = %nid, "Trigger channel full, notification dropped");
-                            }
-                        }
-                        tracing::info!(
-                            operation="bounce_verified",
-                            bounce_recipient = %bounce_for,
-                            original_message_id = %dsn.orig_message_id,
-                            dsn_status = %dsn.dsn_status,
-                            "Verified bounce processed — delivered notification for original email"
-                        );
-                    } else {
-                        tracing::warn!(
-                            operation="bounce_unverified",
-                            bounce_recipient = %bounce_for,
-                            "Unverified bounce (no matching delivered email within NDR window) — silently discarded"
-                        );
-                    }
-                    // In both cases: do NOT store the raw bounce email.
-                    return ok();
-                }
-                None => {
-                    // MAIL FROM empty but not a valid DSN format → suspicious/spam.
-                    // Silently discard to avoid backscatter amplification.
-                    tracing::warn!(
-                        operation="bounce_non_dsn",
-                        bounce_recipient = %bounce_for,
-                        "Bounce with empty MAIL FROM but non-DSN format — silently discarded"
-                    );
-                    return ok();
-                }
-            }
+        // ── MIME structural pre-scan (H-08) ─────────────────────────
+        // Reject overly deep / overly large MIME structures with 552 before
+        // mailparse::parse_mail can recurse on attacker-controlled input.
+        if let Err(e) = crate::core::mime_guard::precheck_mime(&raw_data) {
+            tracing::warn!(
+                operation = "mime_structure_rejected",
+                sender = %sender,
+                error = %e,
+                "Rejected message during MIME structural pre-scan"
+            );
+            return Response::custom(552, format!("Message rejected: {e}"));
         }
 
         // ── Normal inbound processing (below) ─────────────────────
@@ -929,11 +928,18 @@ impl ConnectionHandler {
         // addresses), while rcpt holds the actual webhook delivery targets
         // — board addresses are command-flow triggers handled by the A2A
         // interceptor, not final agent deliveries, so they are excluded.
-        let rcpt: Vec<String> = filtered_recipients
-            .iter()
-            .filter(|a| !crate::board::addr::is_board_address(a))
-            .cloned()
-            .collect();
+        // Command-only records (all RCPTs non-whitelisted, stranger command)
+        // have no authorized delivery target: rcpt stays empty and only the
+        // interceptor path may consume them.
+        let rcpt: Vec<String> = if command_only {
+            Vec::new()
+        } else {
+            filtered_recipients
+                .iter()
+                .filter(|a| !crate::board::addr::is_board_address(a))
+                .cloned()
+                .collect()
+        };
         let recipients_json = Recipients {
             to: filtered_to,
             cc: filtered_cc,
@@ -947,11 +953,31 @@ impl ConnectionHandler {
             .map(|_| Uuid::new_v4().to_string())
             .collect();
 
-        // Build webhook endpoints: per-recipient → domain fallback
-        let endpoints_json = self.block_on(
-            self.email_factory
-                .build_endpoints_for_recipients(&filtered_recipients),
-        );
+        // Build webhook endpoints: per-recipient → domain fallback.
+        //
+        // C-08 command-only path: pre-mark every recipient endpoint as
+        // already complete so neither the push loop nor the pull-mode
+        // pre-scan produces a delivery for this record. StrangerInterceptor
+        // still runs before endpoint handling and is the only consumer.
+        let endpoints_json = if command_only {
+            let mut map = serde_json::Map::new();
+            for addr in &filtered_recipients {
+                let completed = serde_json::json!({ "status": "success" });
+                let lower = addr.to_lowercase();
+                map.insert(lower.clone(), completed.clone());
+                if lower != *addr {
+                    // Keep the original-case key too: the pull-mode pre-scan
+                    // looks endpoints up by the To/Cc address as stored.
+                    map.insert(addr.clone(), completed);
+                }
+            }
+            serde_json::Value::Object(map).to_string()
+        } else {
+            self.block_on(
+                self.email_factory
+                    .build_endpoints_for_recipients(&filtered_recipients),
+            )
+        };
         // Build JSON with threading headers (Message-ID, In-Reply-To, References)
         let mut headers_map = serde_json::Map::new();
         if !message_id.is_empty() {
@@ -1016,7 +1042,7 @@ impl ConnectionHandler {
         let subject_upper = subject.to_uppercase();
         for cmd in stranger_commands {
             if subject_upper.starts_with(cmd) {
-                if !self.sender_whitelisted {
+                if command_only {
                     headers_map.insert(
                         "x-mail-stranger".to_string(),
                         serde_json::Value::String("true".to_string()),
@@ -1136,180 +1162,183 @@ impl ConnectionHandler {
     }
 }
 
-// ── Bounce verification helpers (async, called via block_on) ─────────
+/// Maximum length of one inbound SMTP command/control line, including CRLF (H-09).
+pub const MAX_COMMAND_LINE_BYTES: usize = 4096;
 
-impl ConnectionHandler {
-    /// Verify a bounce is legitimate by finding the original outbound email.
-    ///
-    /// Checks:
-    /// 1. An outbound email exists with matching sender address
-    /// 2. Status is "delivered" (within NDR window)
-    /// 3. Subject matches the original email's subject
-    /// 4. Message-ID from the bounce matches the original email's stored headers
-    /// 5. Last delivery was within the configured NDR window
-    ///
-    /// Returns the original email's ID if verified, None otherwise.
-    async fn verify_bounce(&self, dsn: &BounceDsn) -> Option<String> {
-        // 1. Find outbound emails by sender (the original From address)
-        let matches = match self
-            .email_factory
-            .find_outbound_by_sender(&dsn.original_from, 10)
-            .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(operation="bounce_db_error", error = %e, "Bounce verification: DB error searching outbound emails");
-                return None;
-            }
-        };
+/// Result of one bounded SMTP line read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtpLineRead {
+    /// EOF before any bytes were read.
+    Eof,
+    /// One complete line (including its line terminator) was read.
+    Line,
+    /// The line exceeded the supplied limit. The caller must reply with an
+    /// error and close the connection; no unbounded buffer was allocated.
+    TooLong,
+}
 
-        if matches.is_empty() {
-            tracing::debug!(
-                original_from = %dsn.original_from,
-                "Bounce verification: no outbound emails found for this sender"
-            );
-            return None;
+/// Read one line from a blocking SMTP stream with a hard byte bound (H-09).
+///
+/// Unlike `BufRead::read_line` into a `String`, this:
+/// * never buffers more than `max_len` bytes,
+/// * preserves raw bytes exactly (8BITMIME non-UTF-8 content must not be
+///   decoded/lossily converted here),
+/// * returns [`SmtpLineRead::TooLong`] as soon as the bound would be crossed,
+///   without waiting for the rest of the line or the whole message.
+pub fn read_smtp_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_len: usize,
+) -> std::io::Result<SmtpLineRead> {
+    out.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if out.is_empty() {
+                SmtpLineRead::Eof
+            } else {
+                SmtpLineRead::Line
+            });
         }
-
-        let window_secs = self.config.relay.delivery_window_secs;
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(window_secs as i64);
-
-        // 2-5. Find one that matches all criteria
-        for rec in &matches {
-            if rec.status != "delivered" {
-                continue;
-            }
-            // Time window check — last_sent_at must be within NDR window
-            if let Ok(sent_at) = chrono::DateTime::parse_from_rfc3339(&rec.last_sent_at) {
-                if sent_at < cutoff {
-                    continue;
-                }
-            }
-            // Subject match (trimmed, case-insensitive)
-            let rec_subject = rec.subject.trim().to_lowercase();
-            let dsn_subject = dsn.original_subject.trim().to_lowercase();
-            if rec_subject != dsn_subject {
-                continue;
-            }
-            // Message-ID match
-            let rec_msg_id = rec.message_id_from_headers().unwrap_or_default();
-            let dsn_msg_id = dsn.orig_message_id.trim();
-            if rec_msg_id == dsn_msg_id {
-                // All criteria met — this is a verified bounce
-                tracing::info!(
-                    operation="bounce_matched",
-                    email_id = %rec.id,
-                    original_from = %dsn.original_from,
-                    dsn_status = %dsn.dsn_status,
-                    "Bounce verified: matching delivered email found"
-                );
-                return Some(rec.id.clone());
-            }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let chunk_len = newline_pos.map(|p| p + 1).unwrap_or(available.len());
+        if out.len().saturating_add(chunk_len) > max_len {
+            // Consume this chunk so the stream does not spin; the caller
+            // returns an error response and drops the connection.
+            reader.consume(chunk_len);
+            return Ok(SmtpLineRead::TooLong);
         }
+        out.extend_from_slice(&available[..chunk_len]);
+        reader.consume(chunk_len);
+        if newline_pos.is_some() {
+            return Ok(SmtpLineRead::Line);
+        }
+    }
+}
 
-        tracing::warn!(
-            operation="bounce_no_match",
-            original_from = %dsn.original_from,
-            "Bounce verification: found outbound emails but none matched (status/subject/message-id/window)"
-        );
-        None
+/// Per-IP active-connection and connection-rate limiter for inbound SMTP
+/// (H-09). `spawn_smtp` holds one `Arc<SmtpIpLimiter>` per listener; every
+/// accepted connection acquires a permit that decrements the active count on
+/// drop. Rate limiting uses a fixed 60-second window.
+#[derive(Debug)]
+pub struct SmtpIpLimiter {
+    max_active_per_ip: usize,
+    rate_limit_per_window: usize,
+    window: Duration,
+    state: Mutex<SmtpIpLimiterState>,
+}
+
+#[derive(Debug, Default)]
+struct SmtpIpLimiterState {
+    active: HashMap<IpAddr, usize>,
+    recent: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+/// RAII permit returned by [`SmtpIpLimiter`]; dropping it releases the active
+/// connection slot for that IP.
+#[derive(Debug)]
+pub struct SmtpIpPermit {
+    limiter: Arc<SmtpIpLimiter>,
+    ip: IpAddr,
+}
+
+impl SmtpIpLimiter {
+    /// `max_connections_per_ip` / `connection_rate_limit_per_minute`
+    /// (both must be > 0; config validation enforces that).
+    pub fn new(max_connections_per_ip: usize, connection_rate_limit_per_minute: usize) -> Self {
+        Self {
+            max_active_per_ip: max_connections_per_ip,
+            rate_limit_per_window: connection_rate_limit_per_minute,
+            window: Duration::from_secs(60),
+            state: Mutex::new(SmtpIpLimiterState::default()),
+        }
     }
 
-    /// Generate a structured notification inbound email for a verified bounce.
-    ///
-    /// Returns the notification email ID if created successfully.
-    async fn create_bounce_notification(
-        &self,
-        dsn: &BounceDsn,
-        system_id: &str,
-        bounce_recipient: &str,
-        original_id: &str,
-    ) -> Option<String> {
-        let notif_id = format!("bn-{}", Uuid::new_v4());
+    /// Build from the `[smtp]` config.
+    pub fn from_config(config: &Config) -> Self {
+        Self::new(
+            config.smtp.max_connections_per_ip,
+            config.smtp.connection_rate_limit_per_minute,
+        )
+    }
 
-        // System FROM address (fixed: noreply@{smtp.hostname})
-        let auto_reply_from = self.config.system_sender();
+    /// Try to admit one connection from `ip` at the current time.
+    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<SmtpIpPermit> {
+        self.try_acquire_at(ip, Instant::now())
+    }
 
-        let body_prefix = self
-            .config
-            .relay
-            .auto_reply_body
-            .as_deref()
-            .unwrap_or("Your message could not be delivered.");
-
-        let notification_body = format!(
-            "{}\n---\n\
-             From: {}\n\
-             To: {}\n\
-             Subject: {}\n\
-             Status: {}\n\
-             Diagnostic: {}",
-            body_prefix,
-            dsn.original_from,
-            dsn.original_to,
-            dsn.original_subject,
-            dsn.dsn_status,
-            dsn.dsn_diagnostic,
-        );
-
-        // Build recipients JSON
-        let recipients = Recipients {
-            to: vec![bounce_recipient.to_string()],
-            cc: vec![],
-            rcpt: vec![bounce_recipient.to_string()],
+    /// Same as [`Self::try_acquire`] with an explicit timestamp (tests).
+    pub fn try_acquire_at(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Option<SmtpIpPermit> {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return None,
         };
-        let recipients_json = recipients.to_json();
 
-        // Build endpoints (webhook URL for the bounce recipient's domain)
-        let endpoints_json = self
-            .email_factory
-            .build_endpoints_for_recipients(&[bounce_recipient.to_string()])
-            .await;
-
-        // Build headers with Original-Message-ID for correlation
-        let headers_json = serde_json::json!({
-            "message_id": notif_id,
-            "original_message_id": dsn.orig_message_id,
-            "bounce_status": dsn.dsn_status,
-            "bounce_diagnostic": dsn.dsn_diagnostic,
-        })
-        .to_string();
-
-        // Store as inbound email (will be webhook-delivered to the domain)
-        match self
-            .email_factory
-            .create_inbound(
-                &notif_id,
-                system_id,
-                auto_reply_from.as_str(),
-                &recipients_json,
-                "Mail delivery failed",
-                &notification_body,
-                Some(&endpoints_json),
-                None, // no attachments
-                Some(&headers_json),
-                self.config.retry.max_attempts as i32,
-            )
-            .await
-        {
-            Ok(rec) => {
-                // Complete + delete the original delivered email (best-effort)
-                let _ = self.email_factory.complete(original_id).await;
-                let _ = self.email_factory.delete(original_id).await;
-                // Trigger first delivery (born `readying`; tick never claims it).
-                if let Err(e) = self.trigger_tx.try_send(rec.id.clone()) {
-                    self.metrics.inc_trigger_dropped();
-                    tracing::warn!(operation="bounce_trigger_dropped", error = %e, mail_id = %rec.id, "Bounce notification trigger dropped; readying sweep will pick it up");
+        // Occasional full prune keeps the per-IP map bounded when many
+        // distinct addresses connect.
+        if state.recent.len() > 4096 {
+            let window = self.window;
+            state.recent.retain(|_, queue| {
+                while let Some(front) = queue.front().copied() {
+                    if now.saturating_duration_since(front) >= window {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
                 }
-                Some(rec.id)
+                !queue.is_empty()
+            });
+        }
+        {
+            let window = self.window;
+            if let Some(queue) = state.recent.get_mut(&ip) {
+                while let Some(front) = queue.front().copied() {
+                    if now.saturating_duration_since(front) >= window {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
             }
-            Err(e) => {
-                tracing::warn!(operation="bounce_notification_failed", error = %e, "Failed to create bounce notification email");
-                None
+        }
+        if let Some(queue) = state.recent.get(&ip) {
+            if queue.len() >= self.rate_limit_per_window {
+                return None;
+            }
+        }
+        let active = state.active.get(&ip).copied().unwrap_or(0);
+        if active >= self.max_active_per_ip {
+            return None;
+        }
+        state.recent.entry(ip).or_default().push_back(now);
+        *state.active.entry(ip).or_insert(0) += 1;
+        Some(SmtpIpPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for SmtpIpPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.limiter.state.lock() {
+            let should_remove = match state.active.get(&self.ip).copied() {
+                Some(1) | Some(0) => true,
+                Some(n) => {
+                    if let Some(count) = state.active.get_mut(&self.ip) {
+                        *count = n - 1;
+                    }
+                    false
+                }
+                None => false,
+            };
+            if should_remove {
+                state.active.remove(&self.ip);
             }
         }
     }
 }
+
 /// Drive one inbound SMTP session with a pluggable handler.
 ///
 /// Generic over `H: mailin::Handler`, so different implementations run through
@@ -1323,7 +1352,7 @@ pub fn handle_smtp_session_blocking<H: Handler>(
     config: Arc<Config>,
     handler: H,
 ) {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
 
     let peer_ip = peer_addr.ip();
     let banner_hostname = config.smtp.hostname.as_deref().unwrap_or("aimail-relay");
@@ -1333,6 +1362,13 @@ pub fn handle_smtp_session_blocking<H: Handler>(
     let mut reader = BufReader::new(stream.try_clone().expect("failed to clone TcpStream"));
     // Use &mut stream directly instead of a long-lived `writer` borrow,
     // so we can take ownership of `stream` for TLS upgrade.
+
+    // H-09: bound writes so a client that stops reading cannot block a
+    // session thread forever.
+    let write_timeout = Duration::from_secs(config.smtp.write_timeout_secs.max(1));
+    if let Err(e) = stream.set_write_timeout(Some(write_timeout)) {
+        warn!(operation = "smtp_set_write_timeout_failed", %e, "Failed to set SMTP write timeout");
+    }
 
     // Send greeting
     let greeting = session.greeting();
@@ -1353,29 +1389,92 @@ pub fn handle_smtp_session_blocking<H: Handler>(
         }
     }
 
-    let mut line = String::new();
+    let command_timeout = Duration::from_secs(config.smtp.command_timeout_secs.max(1));
+    let data_timeout = Duration::from_secs(config.smtp.data_timeout_secs.max(1));
+    let max_msg_size = config.smtp.max_message_size;
+    let mut line: Vec<u8> = Vec::new();
     let mut in_data_phase = false;
     let mut data_bytes_total: usize = 0;
-    let max_msg_size = config.smtp.max_message_size;
+    let mut data_deadline: Option<Instant> = None;
     let mut declared_size: Option<u64> = None;
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                // ── Pre-flight size check during DATA phase ──────────
-                // Accumulate total bytes received so far and reject the
-                // email immediately if it exceeds max_message_size.
-                // This avoids buffering the entire oversized message
-                // in memory and wastes no time on MIME parsing / DB
-                // writes for a message that will be rejected anyway.
+        // ── Per-read timeout (H-09) ───────────────────────────────
+        // Command phase: per-command idle timeout. DATA phase: the smaller of
+        // the per-line idle timeout and the remaining total DATA deadline, so
+        // a slow-drip sender is still cut off at the total deadline.
+        let now = Instant::now();
+        let read_timeout = if in_data_phase {
+            match data_deadline {
+                Some(deadline) if deadline <= now => {
+                    let _ = write_response_blocking(
+                        &mut stream,
+                        &crate::Response::custom(421, "Data timeout".to_string()),
+                    );
+                    break;
+                }
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(now);
+                    command_timeout.min(remaining).max(Duration::from_millis(1))
+                }
+                None => command_timeout,
+            }
+        } else {
+            command_timeout
+        };
+        if let Err(e) = reader.get_ref().set_read_timeout(Some(read_timeout)) {
+            warn!(operation = "smtp_set_read_timeout_failed", %e, "Failed to set SMTP read timeout");
+            break;
+        }
+
+        let max_line = if in_data_phase {
+            // Remaining message budget plus one byte so crossing the budget
+            // is detected immediately, with a floor that still admits the
+            // 3-byte "." terminator when the budget is exactly used.
+            max_msg_size
+                .saturating_sub(data_bytes_total)
+                .saturating_add(1)
+                .max(4)
+        } else {
+            MAX_COMMAND_LINE_BYTES
+        };
+
+        match read_smtp_line_bounded(&mut reader, &mut line, max_line) {
+            Ok(SmtpLineRead::Eof) => break,
+            Ok(SmtpLineRead::TooLong) => {
                 if in_data_phase {
-                    // Skip the dot-stuffing de-escaping for counting —
-                    // receiving side just counts raw bytes.
-                    data_bytes_total += line.len();
+                    tracing::warn!(
+                        operation = "oversized_email",
+                        peer_addr = %peer_addr,
+                        total_bytes = data_bytes_total,
+                        max = max_msg_size,
+                        "Rejecting oversized line during DATA phase"
+                    );
+                    let _ = write_response_blocking(
+                        &mut stream,
+                        &crate::Response::custom(
+                            552,
+                            format!("Message exceeds maximum size of {} bytes", max_msg_size),
+                        ),
+                    );
+                } else {
+                    let _ = write_response_blocking(
+                        &mut stream,
+                        &crate::Response::custom(500, "Command line too long".to_string()),
+                    );
+                }
+                break;
+            }
+            Ok(SmtpLineRead::Line) => {
+                // The DATA terminator does not count toward the message size.
+                let is_data_terminator = in_data_phase && line.as_slice() == b".\r\n";
+
+                // Accumulate total bytes as DATA is read; reject the moment
+                // the budget would be exceeded (never buffer the whole mail).
+                if in_data_phase && !is_data_terminator {
+                    data_bytes_total = data_bytes_total.saturating_add(line.len());
                     if data_bytes_total > max_msg_size {
                         tracing::warn!(
-                            operation="oversized_email",
+                            operation = "oversized_email",
                             peer_addr = %peer_addr,
                             total_bytes = data_bytes_total,
                             max = max_msg_size,
@@ -1393,18 +1492,18 @@ pub fn handle_smtp_session_blocking<H: Handler>(
                 }
 
                 // ── Mail FROM SIZE interception ─────────────────────────
-                // Parse SIZE declaration from the raw SMTP line and store
-                // locally.  Check it when DATA arrives so we can reject
-                // oversized emails before any data transfer.
-                if line.len() > 6 && line[..6].eq_ignore_ascii_case("MAIL FR") {
+                // Only command lines (not DATA content) are inspected.
+                if !in_data_phase && line.len() > 6 && line[..6].eq_ignore_ascii_case(b"MAIL FR") {
+                    let cmd_text = String::from_utf8_lossy(&line);
                     tracing::info!(
                         operation = "smtp_raw_mail_from",
-                        line = %line.trim(),
+                        line = %cmd_text.trim(),
                         "Raw MAIL FROM received"
                     );
                     declared_size = None; // reset on new MAIL FROM
-                    if let Some(pos) = line.to_uppercase().find(" SIZE=") {
-                        let rest = &line[pos + 6..];
+                    let upper = cmd_text.to_uppercase();
+                    if let Some(pos) = upper.find(" SIZE=") {
+                        let rest = &upper[pos + 6..];
                         let num_str: String =
                             rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                         if let Ok(s) = num_str.parse::<u64>() {
@@ -1415,7 +1514,8 @@ pub fn handle_smtp_session_blocking<H: Handler>(
 
                 // ── Early rejection via SIZE ──────────────────────────
                 if !in_data_phase && declared_size.is_some() {
-                    let trimmed = line.trim();
+                    let cmd_text = String::from_utf8_lossy(&line);
+                    let trimmed = cmd_text.trim();
                     if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("data") {
                         if let Some(s) = declared_size.take() {
                             if s > max_msg_size as u64 {
@@ -1439,15 +1539,23 @@ pub fn handle_smtp_session_blocking<H: Handler>(
                     }
                 }
 
-                let response = session.process(line.as_bytes());
-                // ── Detect DATA phase end ─────────────────────────────
-                if in_data_phase && response.code == 250 {
-                    declared_size = None; // consumed
-                }
+                // Raw bytes go straight to the FSM — no String conversion,
+                // so 8BITMIME non-UTF-8 content is preserved exactly (H-09).
+                let response = session.process(&line);
+
+                // ── DATA phase transitions ────────────────────────────
                 // mailin returns 354 to signal "Start mail input".
                 if response.code == 354 {
                     in_data_phase = true;
                     data_bytes_total = 0;
+                    data_deadline = Some(Instant::now() + data_timeout);
+                } else if in_data_phase && is_data_terminator {
+                    // End of DATA (success or per-message rejection): reset
+                    // DATA accounting so a later transaction starts clean.
+                    in_data_phase = false;
+                    data_deadline = None;
+                    data_bytes_total = 0;
+                    declared_size = None;
                 }
                 match response.action {
                     crate::Action::Close => {
@@ -1478,13 +1586,24 @@ pub fn handle_smtp_session_blocking<H: Handler>(
                 }
             }
             Err(e) => {
-                warn!(%e, "Error reading SMTP line from {}", peer_addr);
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    let _ = write_response_blocking(
+                        &mut stream,
+                        &crate::Response::custom(421, "Timeout".to_string()),
+                    );
+                } else {
+                    warn!(%e, "Error reading SMTP line from {}", peer_addr);
+                }
                 break;
             }
         }
     }
 }
-fn write_response_blocking(
+
+pub fn write_response_blocking(
     writer: &mut impl std::io::Write,
     response: &mailin::Response,
 ) -> Result<(), std::io::Error> {
@@ -1494,58 +1613,423 @@ fn write_response_blocking(
 }
 
 #[cfg(test)]
-mod bounce_dsn_format_tests {
+mod smtp_hardening_tests {
     use super::*;
+    use crate::base::strategy::BaseSystemStore;
+    use crate::core::api::monitor::Metrics;
+    use crate::core::email::factory::MailFactories;
+    use crate::core::storage::Database;
+    use mailin::{Handler, Response};
+    use std::io::{BufRead, BufReader, Cursor, Write};
+    use std::net::TcpStream;
+    use std::path::PathBuf;
 
-    /// A textbook RFC 3464 bounce (real MTA shape).
-    const DSN: &[u8] = concat!(
-        "From: MAILER-DAEMON@mx.recipient.com\r\n",
-        "To: admin@admin.relay\r\n",
-        "Subject: Mail delivery failed\r\n",
-        "Message-ID: <dsn-1@mx.recipient.com>\r\n",
-        "MIME-Version: 1.0\r\n",
-        "Content-Type: multipart/report; report-type=delivery-status; boundary=\"DSN-BOUND\"\r\n",
-        "\r\n",
-        "--DSN-BOUND\r\n",
-        "Content-Type: text/plain; charset=us-ascii\r\n",
-        "\r\n",
-        "Your message could not be delivered.\r\n",
-        "\r\n",
-        "--DSN-BOUND\r\n",
-        "Content-Type: message/delivery-status\r\n",
-        "\r\n",
-        "Reporting-MTA: dns; mx.recipient.com\r\n",
-        "\r\n",
-        "Final-Recipient: rfc822; recipient@test.aimail.tm\r\n",
-        "Action: failed\r\n",
-        "Status: 5.1.1\r\n",
-        "Diagnostic-Code: smtp; 550 5.1.1 User unknown\r\n",
-        "\r\n",
-        "--DSN-BOUND\r\n",
-        "Content-Type: message/rfc822\r\n",
-        "\r\n",
-        "From: admin@admin.relay\r\n",
-        "To: recipient@test.aimail.tm\r\n",
-        "Subject: MX Direct E2E Test\r\n",
-        "Message-ID: <orig-1@admin.relay>\r\n",
-        "\r\n",
-        "Original body.\r\n",
-        "--DSN-BOUND--\r\n",
-    )
-    .as_bytes();
+    struct TestSetup {
+        dir: PathBuf,
+        factories: MailFactories,
+        config: Arc<Config>,
+    }
 
-    #[test]
-    fn textbook_rfc3464_dsn_parses() {
-        let dsn = parse_bounce_dsn(DSN).expect("RFC 3464 DSN must parse");
-        assert_eq!(dsn.dsn_status, "5.1.1");
-        assert!(dsn.dsn_diagnostic.contains("550"));
-        assert_eq!(dsn.orig_message_id, "<orig-1@admin.relay>");
-        assert_eq!(dsn.original_from, "admin@admin.relay");
-        assert_eq!(dsn.original_subject, "MX Direct E2E Test");
+    impl Drop for TestSetup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn setup() -> TestSetup {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aimailgw-smtp-hardening-{}-{ts}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("aimail.db"), 4, None).unwrap());
+        let factories = MailFactories::new(db, &dir, Arc::new(BaseSystemStore));
+        let mut config = Config::default();
+        config.storage.path = dir.clone();
+        config.smtp.hostname = Some("test.local".into());
+        TestSetup {
+            dir,
+            factories,
+            config: Arc::new(config),
+        }
+    }
+
+    async fn register_addr(setup: &TestSetup, addr: &str) {
+        setup
+            .factories
+            .email
+            .env_factory
+            .create_domain(addr, "sys1", addr, None, None, None)
+            .await
+            .unwrap();
+    }
+
+    async fn whitelist_from(setup: &TestSetup, addr: &str, sender: &str) {
+        setup
+            .factories
+            .email
+            .env_factory
+            .create_whitelist_entry(addr, "from", sender, None)
+            .await
+            .unwrap();
+    }
+
+    fn new_handler(setup: &TestSetup) -> ConnectionHandler {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        ConnectionHandler::new(
+            setup.config.clone(),
+            setup.factories.email.clone(),
+            setup.factories.attachment.clone(),
+            tx,
+            Arc::new(Metrics::new()),
+        )
+    }
+
+    fn simple_message(to: &str, subject: &str) -> Vec<u8> {
+        format!(
+            "From: alice@external.test\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn nested_multipart_message(depth: usize) -> Vec<u8> {
+        let mut out = String::from(
+            "From: alice@external.test\r\nTo: victim@test.local\r\nSubject: nested\r\n",
+        );
+        for i in 0..depth {
+            out.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"B{i}\"\r\n\r\n--B{i}\r\n"
+            ));
+        }
+        out.push_str("Content-Type: text/plain\r\n\r\nhello\r\n");
+        for i in (0..depth).rev() {
+            out.push_str(&format!("--B{i}--\r\n"));
+        }
+        out.into_bytes()
+    }
+
+    /// Drive mail/rcpt/data_end on a handler inside `spawn_blocking` (the
+    /// handler bridges sync→async via `Handle::current().block_on`).
+    async fn deliver(
+        mut handler: ConnectionHandler,
+        sender: &'static str,
+        rcpts: Vec<&'static str>,
+        raw: Vec<u8>,
+    ) -> Response {
+        tokio::task::spawn_blocking(move || {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let mail = handler.mail(ip, "helo.test", sender);
+            assert_eq!(mail.code, 250, "MAIL FROM rejected: {mail:?}");
+            for rcpt in rcpts {
+                let r = handler.rcpt(rcpt);
+                assert_eq!(r.code, 250, "RCPT {rcpt} rejected: {r:?}");
+            }
+            handler.message_data = raw;
+            handler.data_end()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn email_count(setup: &TestSetup) -> usize {
+        setup
+            .factories
+            .email
+            .env_factory
+            .db
+            .list_emails(10)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    // ── C-08 ─────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c08_mixed_victim_false_anchor_true_rejects_whole_message() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+        register_addr(&setup, "anchor@test.local").await;
+        // Sender is whitelisted for anchor only, NOT for victim.
+        whitelist_from(&setup, "anchor@test.local", "alice@external.test").await;
+
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["victim@test.local", "anchor@test.local"],
+            simple_message("victim@test.local", "Hello"),
+        )
+        .await;
+        assert_eq!(
+            resp.code, 550,
+            "mixed victim/anchor must reject the entire message"
+        );
+        assert_eq!(
+            email_count(&setup).await,
+            0,
+            "no record/endpoint may be created"
+        );
+
+        // Order must not matter: anchor first, victim last (the old
+        // last-RCPT-wins bypass).
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["anchor@test.local", "victim@test.local"],
+            simple_message("victim@test.local", "Hello"),
+        )
+        .await;
+        assert_eq!(resp.code, 550);
+        assert_eq!(email_count(&setup).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c08_mixed_command_is_also_rejected() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+        register_addr(&setup, "anchor@test.local").await;
+        whitelist_from(&setup, "anchor@test.local", "alice@external.test").await;
+
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["victim@test.local", "anchor@test.local"],
+            simple_message("victim@test.local", "[WHOAMI]"),
+        )
+        .await;
+        assert_eq!(
+            resp.code, 550,
+            "a stranger command mixed with a whitelisted RCPT must reject"
+        );
+        assert_eq!(email_count(&setup).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c08_all_false_non_command_is_rejected() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["victim@test.local"],
+            simple_message("victim@test.local", "Hello"),
+        )
+        .await;
+        assert_eq!(resp.code, 550);
+        assert_eq!(email_count(&setup).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c08_all_false_stranger_command_only_runs_interceptor_path() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["victim@test.local"],
+            simple_message("victim@test.local", "[WHOAMI]"),
+        )
+        .await;
+        assert_eq!(resp.code, 250, "all-false stranger command is accepted");
+
+        let emails = setup
+            .factories
+            .email
+            .env_factory
+            .db
+            .list_emails(10)
+            .await
+            .unwrap();
+        assert_eq!(emails.len(), 1);
+        let record = &emails[0];
+        let headers = record.headers_parsed();
+        assert_eq!(
+            headers.get("x-mail-stranger").and_then(|v| v.as_str()),
+            Some("true")
+        );
+        assert_eq!(
+            headers.get("x-mail-command").and_then(|v| v.as_str()),
+            Some("whoami")
+        );
+        let recipients = record.recipients_parsed();
+        assert!(
+            recipients.rcpt.is_empty(),
+            "command-only path must have no authorized delivery targets"
+        );
+        let endpoints = record.endpoints_parsed().expect("endpoints JSON");
+        assert!(
+            !endpoints.is_empty(),
+            "endpoints should be pre-completed to block delivery"
+        );
+        assert!(
+            endpoints.values().all(|ep| {
+                ep.get("status").and_then(|s| s.as_str()) == Some("success")
+                    && ep.get("url").is_none()
+            }),
+            "command-only endpoints must be pre-success and URL-less: {endpoints:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c08_all_true_normal_delivery_filters_headers_to_envelope() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+        register_addr(&setup, "anchor@test.local").await;
+        register_addr(&setup, "other@test.local").await;
+        whitelist_from(&setup, "victim@test.local", "alice@external.test").await;
+        whitelist_from(&setup, "anchor@test.local", "alice@external.test").await;
+
+        let raw = simple_message("victim@test.local, other@test.local", "Hello");
+        // Put anchor in Cc (it is also an authorized envelope RCPT), and keep
+        // an unenveloped "other@test.local" in To to verify filtering.
+        let raw = String::from_utf8(raw)
+            .unwrap()
+            .replace("MIME-Version:", "Cc: anchor@test.local\r\nMIME-Version:")
+            .into_bytes();
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["victim@test.local", "anchor@test.local"],
+            raw,
+        )
+        .await;
+        assert_eq!(resp.code, 250);
+
+        let emails = setup
+            .factories
+            .email
+            .env_factory
+            .db
+            .list_emails(10)
+            .await
+            .unwrap();
+        assert_eq!(emails.len(), 1);
+        let recipients = emails[0].recipients_parsed();
+        assert_eq!(recipients.to, vec!["victim@test.local".to_string()]);
+        assert_eq!(recipients.cc, vec!["anchor@test.local".to_string()]);
+        assert_eq!(
+            recipients.rcpt,
+            vec![
+                "victim@test.local".to_string(),
+                "anchor@test.local".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c08_pending_accessors_expose_ordered_per_rcpt_results() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+        register_addr(&setup, "anchor@test.local").await;
+        whitelist_from(&setup, "anchor@test.local", "alice@external.test").await;
+
+        let mut handler = new_handler(&setup);
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            assert_eq!(
+                handler.mail(ip, "helo.test", "alice@external.test").code,
+                250
+            );
+            assert_eq!(handler.rcpt("victim@test.local").code, 250);
+            assert_eq!(handler.rcpt("anchor@test.local").code, 250);
+            (
+                handler.pending_recipients().to_vec(),
+                handler.pending_recipient_whitelist().to_vec(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot.0,
+            vec![
+                "victim@test.local".to_string(),
+                "anchor@test.local".to_string()
+            ]
+        );
+        assert_eq!(snapshot.1, vec![false, true]);
+    }
+
+    // ── H-06 ─────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h06_mail_with_sender_keeps_empty_sender_session_state() {
+        let setup = setup().await;
+        let mut handler = new_handler(&setup);
+        let state = tokio::task::spawn_blocking(move || {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let resp = handler.mail(ip, "helo.test", "");
+            (resp.code, handler.pending_sender().map(str::to_string))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.0, 250,
+            "MAIL FROM:<> must still be accepted into state"
+        );
+        assert_eq!(state.1.as_deref(), Some(""));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h06_data_end_rejects_empty_sender_without_storing() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+        whitelist_from(&setup, "victim@test.local", "alice@external.test").await;
+
+        let resp = deliver(
+            new_handler(&setup),
+            "",
+            vec!["victim@test.local"],
+            simple_message("victim@test.local", "bounce-ish"),
+        )
+        .await;
+        assert_eq!(
+            resp.code, 550,
+            "base must reject empty MAIL FROM at data_end"
+        );
+        assert_eq!(email_count(&setup).await, 0);
+
+        // Defense in depth: direct business-body call also rejects.
+        let mut handler = new_handler(&setup);
+        handler.sender = Some(String::new());
+        handler.recipients = vec!["victim@test.local".into()];
+        handler.recipient_whitelist = vec![true];
+        handler.domain = Some("test.local".into());
+        handler.system_id = Some("sys1".into());
+        handler.message_data = simple_message("victim@test.local", "bounce-ish");
+        let resp = tokio::task::spawn_blocking(move || handler.process_data_end_post(None, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.code, 550);
+        assert_eq!(email_count(&setup).await, 0);
+    }
+
+    // ── H-08 ─────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h08_deep_mime_rejected_with_552_before_parse() {
+        let setup = setup().await;
+        register_addr(&setup, "victim@test.local").await;
+        whitelist_from(&setup, "victim@test.local", "alice@external.test").await;
+
+        let resp = deliver(
+            new_handler(&setup),
+            "alice@external.test",
+            vec!["victim@test.local"],
+            nested_multipart_message(64),
+        )
+        .await;
+        assert_eq!(resp.code, 552, "deep MIME must be rejected permanently");
+        assert_eq!(email_count(&setup).await, 0);
     }
 
     #[test]
-    fn body_signed_mime_part_is_extracted() {
+    fn h08_body_signed_part_iterative_extraction() {
         let raw = concat!(
             "Content-Type: multipart/mixed; boundary=\"B\"\r\n",
             "\r\n",
@@ -1560,6 +2044,345 @@ mod bounce_dsn_format_tests {
         );
         let parsed = mailparse::parse_mail(raw.as_bytes()).expect("mime");
         assert_eq!(body_signed_part(&parsed), Some(b"hello".to_vec()));
+    }
+
+    // ── H-09 ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn h09_bounded_line_reader_rejects_overlong_without_buffering() {
+        let mut out = Vec::new();
+        let long = format!("{}\r\n", "A".repeat(5000));
+        let mut reader = BufReader::new(Cursor::new(long.into_bytes()));
+        assert_eq!(
+            read_smtp_line_bounded(&mut reader, &mut out, MAX_COMMAND_LINE_BYTES).unwrap(),
+            SmtpLineRead::TooLong
+        );
+        assert!(
+            out.len() <= MAX_COMMAND_LINE_BYTES,
+            "buffer must stay bounded"
+        );
+
+        // Exactly 4096 bytes (including CRLF) is accepted.
+        let at_limit = format!("{}\r\n", "A".repeat(4094));
+        assert_eq!(at_limit.len(), MAX_COMMAND_LINE_BYTES);
+        let mut reader = BufReader::new(Cursor::new(at_limit.into_bytes()));
+        assert_eq!(
+            read_smtp_line_bounded(&mut reader, &mut out, MAX_COMMAND_LINE_BYTES).unwrap(),
+            SmtpLineRead::Line
+        );
+        assert_eq!(out.len(), MAX_COMMAND_LINE_BYTES);
+    }
+
+    #[test]
+    fn h09_bounded_line_reader_preserves_raw_non_utf8_bytes() {
+        let raw = b"Subject: \xFF\xFE\x80\r\n";
+        let mut out = Vec::new();
+        let mut reader = BufReader::new(Cursor::new(raw.to_vec()));
+        assert_eq!(
+            read_smtp_line_bounded(&mut reader, &mut out, MAX_COMMAND_LINE_BYTES).unwrap(),
+            SmtpLineRead::Line
+        );
+        assert_eq!(out, raw);
+
+        let mut reader = BufReader::new(Cursor::new(Vec::<u8>::new()));
+        assert_eq!(
+            read_smtp_line_bounded(&mut reader, &mut out, MAX_COMMAND_LINE_BYTES).unwrap(),
+            SmtpLineRead::Eof
+        );
+    }
+
+    #[test]
+    fn h09_per_ip_active_limit_and_permit_release() {
+        let limiter = Arc::new(SmtpIpLimiter::new(2, 100));
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        let now = Instant::now();
+        let p1 = limiter.try_acquire_at(ip, now).expect("first");
+        let p2 = limiter.try_acquire_at(ip, now).expect("second");
+        assert!(
+            limiter.try_acquire_at(ip, now).is_none(),
+            "third active connection from the same IP must be refused"
+        );
+        assert!(
+            limiter.try_acquire_at(other, now).is_some(),
+            "limit is per-IP, not global"
+        );
+        drop(p1);
+        assert!(
+            limiter.try_acquire_at(ip, now).is_some(),
+            "dropping a permit frees the active slot"
+        );
+        drop(p2);
+    }
+
+    #[test]
+    fn h09_per_ip_rate_limit_window_expires() {
+        let limiter = Arc::new(SmtpIpLimiter::new(100, 2));
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let t0 = Instant::now();
+        let p1 = limiter.try_acquire_at(ip, t0).expect("first");
+        let p2 = limiter.try_acquire_at(ip, t0).expect("second");
+        assert!(
+            limiter.try_acquire_at(ip, t0).is_none(),
+            "third connection inside the window must be rate-limited"
+        );
+        assert!(
+            limiter
+                .try_acquire_at(ip, t0 + Duration::from_secs(61))
+                .is_some(),
+            "window expiry admits the IP again"
+        );
+        drop(p1);
+        drop(p2);
+    }
+
+    // ── H-09 transport (raw bytes / bounded DATA) ─────────────────────
+
+    #[derive(Clone)]
+    struct CapturingHandler(Arc<Mutex<Vec<u8>>>);
+
+    impl Handler for CapturingHandler {
+        fn mail(&mut self, _ip: IpAddr, _domain: &str, _from: &str) -> Response {
+            ok()
+        }
+
+        fn rcpt(&mut self, _to: &str) -> Response {
+            ok()
+        }
+
+        fn data_start(
+            &mut self,
+            _domain: &str,
+            _from: &str,
+            _is8bit: bool,
+            _to: &[String],
+        ) -> Response {
+            ok()
+        }
+
+        fn data(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(())
+        }
+
+        fn data_end(&mut self) -> Response {
+            ok()
+        }
+    }
+
+    fn start_test_smtp_server(
+        handler: impl Handler + Send + 'static,
+        config: Arc<Config>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, peer) = listener.accept().unwrap();
+            handle_smtp_session_blocking(stream, peer, config, handler);
+        });
+        (addr, handle)
+    }
+
+    fn read_response(reader: &mut BufReader<TcpStream>) -> String {
+        let mut response = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            response.push_str(&line);
+            if line.as_bytes().get(3) == Some(&b' ') {
+                break;
+            }
+        }
+        response
+    }
+
+    #[test]
+    fn h09_transport_preserves_non_utf8_8bitmime_body() {
+        let config = Arc::new(Config::default());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) =
+            start_test_smtp_server(CapturingHandler(Arc::clone(&captured)), config);
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_response(&mut reader).starts_with("220"));
+
+        writer.write_all(b"EHLO test.local\r\n").unwrap();
+        assert!(read_response(&mut reader).contains("250"));
+        writer
+            .write_all(b"MAIL FROM:<alice@external.test>\r\n")
+            .unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer
+            .write_all(b"RCPT TO:<victim@test.local>\r\n")
+            .unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer.write_all(b"DATA\r\n").unwrap();
+        assert!(read_response(&mut reader).starts_with("354"));
+
+        // Valid GBK/non-UTF-8 bytes in the body must pass through untouched.
+        let body =
+            b"Subject: 8bit\r\nContent-Type: text/plain; charset=gbk\r\n\r\n\xd6\xd0\xce\xc4 \xff\xfe\r\n";
+        writer.write_all(body).unwrap();
+        writer.write_all(b".\r\n").unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer.write_all(b"QUIT\r\n").unwrap();
+        let _ = read_response(&mut reader);
+        drop(writer);
+        drop(reader);
+        server.join().unwrap();
+        assert_eq!(&*captured.lock().unwrap(), body);
+    }
+
+    #[test]
+    fn h09_transport_rejects_overlong_command_line() {
+        let config = Arc::new(Config::default());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) =
+            start_test_smtp_server(CapturingHandler(Arc::clone(&captured)), config);
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_response(&mut reader).starts_with("220"));
+        writer.write_all(b"EHLO test.local\r\n").unwrap();
+        assert!(read_response(&mut reader).contains("250"));
+        let overlong = format!("{}{}", "A".repeat(5000), "\r\n");
+        writer.write_all(overlong.as_bytes()).unwrap();
+        let response = read_response(&mut reader);
+        assert!(
+            response.starts_with("500"),
+            "overlong command line must be rejected: {response}"
+        );
+        drop(writer);
+        drop(reader);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn h09_transport_command_idle_timeout_returns_421() {
+        let mut config = Config::default();
+        config.smtp.command_timeout_secs = 1;
+        config.smtp.write_timeout_secs = 5;
+        let config = Arc::new(config);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) =
+            start_test_smtp_server(CapturingHandler(Arc::clone(&captured)), config);
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_response(&mut reader).starts_with("220"));
+        // Send nothing after the greeting: the per-command idle timeout must
+        // fire with 421 and close the session.
+        let response = read_response(&mut reader);
+        assert!(
+            response.starts_with("421"),
+            "idle command timeout must return 421: {response}"
+        );
+        drop(reader);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn h09_transport_total_data_deadline_returns_421() {
+        let mut config = Config::default();
+        // Total DATA deadline shorter than the per-command idle timeout.
+        config.smtp.command_timeout_secs = 5;
+        config.smtp.data_timeout_secs = 1;
+        config.smtp.write_timeout_secs = 5;
+        let config = Arc::new(config);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) =
+            start_test_smtp_server(CapturingHandler(Arc::clone(&captured)), config);
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_response(&mut reader).starts_with("220"));
+        writer.write_all(b"EHLO test.local\r\n").unwrap();
+        assert!(read_response(&mut reader).contains("250"));
+        writer
+            .write_all(b"MAIL FROM:<alice@external.test>\r\n")
+            .unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer
+            .write_all(b"RCPT TO:<victim@test.local>\r\n")
+            .unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer.write_all(b"DATA\r\n").unwrap();
+        assert!(read_response(&mut reader).starts_with("354"));
+        // Send one DATA line (under the idle timeout) and then stall: the
+        // total DATA deadline must still fire with 421.
+        writer.write_all(b"Subject: slow\r\n").unwrap();
+        let response = read_response(&mut reader);
+        assert!(
+            response.starts_with("421"),
+            "total DATA deadline must return 421: {response}"
+        );
+        drop(writer);
+        drop(reader);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn h09_transport_rejects_oversized_data_immediately() {
+        let mut config = Config::default();
+        config.smtp.max_message_size = 100;
+        let config = Arc::new(config);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) =
+            start_test_smtp_server(CapturingHandler(Arc::clone(&captured)), config);
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_response(&mut reader).starts_with("220"));
+        writer.write_all(b"EHLO test.local\r\n").unwrap();
+        assert!(read_response(&mut reader).contains("250"));
+        writer
+            .write_all(b"MAIL FROM:<alice@external.test>\r\n")
+            .unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer
+            .write_all(b"RCPT TO:<victim@test.local>\r\n")
+            .unwrap();
+        assert!(read_response(&mut reader).starts_with("250"));
+        writer.write_all(b"DATA\r\n").unwrap();
+        assert!(read_response(&mut reader).starts_with("354"));
+        // One oversized line (no terminator needed) must trigger 552 at once.
+        let oversized = format!("{}\r\n", "B".repeat(500));
+        writer.write_all(oversized.as_bytes()).unwrap();
+        let response = read_response(&mut reader);
+        assert!(
+            response.starts_with("552"),
+            "oversized DATA must be rejected with 552: {response}"
+        );
+        drop(writer);
+        drop(reader);
+        server.join().unwrap();
+        assert!(
+            captured.lock().unwrap().len() <= 100,
+            "handler must never accumulate more than the budget"
+        );
     }
 }
 
@@ -1698,6 +2521,8 @@ mod trusted_tests {
         );
         handler.sender = Some("alice@test.local".into());
         handler.recipients = vec!["bob@test.local".into()];
+        // C-08: direct business-body tests must supply the per-RCPT decision.
+        handler.recipient_whitelist = vec![true];
         handler.domain = Some("test.local".into());
         handler.system_id = Some("sys-1".into());
         handler.message_data = raw;

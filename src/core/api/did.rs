@@ -2,7 +2,7 @@
 //! record the gateway anchored at issuance. No hashes are computed here.
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -23,7 +23,6 @@ struct PublicKeyAnchor {
 }
 
 use crate::core::api::types::{ErrorResponse, HttpState};
-use crate::core::storage::ApiKeyRecord;
 
 /// `GET /api/v1/did/anchor/:anchor_id` and `?nonce=...`.
 ///
@@ -141,70 +140,23 @@ pub async fn list_key_encryption_anchors(
     };
     // Public discovery must not become a full enumeration of the anchor store. Production
     // gateways query chain-owner by subject; the injected anchor source is the test/offline path.
-    let anchors = if state.config.chain_anchor.enabled
-        && !state.config.chain_anchor.endpoint.trim().is_empty()
-    {
-        let url = format!(
-            "{}/anchors",
-            state.config.chain_anchor.endpoint.trim_end_matches('/')
-        );
-        let response = reqwest::Client::new()
-            .get(url)
-            .query(&[
-                ("anchor_type", "KeyEncryption"),
-                ("subject", address.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(ErrorResponse {
-                        error: "anchor_read_failed".to_string(),
-                        detail: Some(error.to_string()),
-                    }),
-                )
-            })?;
-        if !response.status().is_success() {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse {
-                    error: "anchor_read_failed".to_string(),
-                    detail: Some(format!("chain-owner status {}", response.status())),
-                }),
-            ));
-        }
-        response
-            .json::<Vec<PublicKeyAnchor>>()
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(ErrorResponse {
-                        error: "anchor_read_failed".to_string(),
-                        detail: Some(error.to_string()),
-                    }),
-                )
-            })?
-    } else {
-        client
-            .list_anchors(Some(chain_sdk::AnchorType::KeyEncryption), None)
-            .await
-            .map_err(map_anchor_error)?
-            .into_iter()
-            .map(|anchor| PublicKeyAnchor {
-                anchor_id: anchor.anchor_id,
-                anchor_type: anchor.anchor_type,
-                issuer_did: anchor.issuer_did,
-                payload_hash: anchor.payload_hash,
-                revoked: anchor.revoked,
-                created_at: anchor.created_at,
-                valid_until: anchor.valid_until,
-                subject: anchor.subject,
-                public_payload: anchor.public_payload,
-            })
-            .collect()
-    };
+    let anchors: Vec<PublicKeyAnchor> = client
+        .list_anchors_by_subject(&address, Some(chain_sdk::AnchorType::KeyEncryption))
+        .await
+        .map_err(map_anchor_error)?
+        .into_iter()
+        .map(|anchor| PublicKeyAnchor {
+            anchor_id: anchor.anchor_id,
+            anchor_type: anchor.anchor_type,
+            issuer_did: anchor.issuer_did,
+            payload_hash: anchor.payload_hash,
+            revoked: anchor.revoked,
+            created_at: anchor.created_at,
+            valid_until: anchor.valid_until,
+            subject: anchor.subject,
+            public_payload: anchor.public_payload,
+        })
+        .collect();
     let now = chrono::Utc::now().timestamp().max(0) as u64;
     let matching: Vec<Value> = anchors
         .into_iter()
@@ -247,7 +199,7 @@ pub async fn list_key_encryption_anchors(
 /// `POST /api/v1/did/key-encryption/revoke` — revoke one address-scoped KeyEncryption anchor.
 pub async fn revoke_key_encryption(
     State(state): State<HttpState>,
-    Extension(principal): Extension<ApiKeyRecord>,
+    principal: crate::core::authz::Principal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let anchor_id = body
@@ -312,7 +264,7 @@ pub async fn revoke_key_encryption(
 /// carries the primary mail-signing DID's proof over the publish preimage (Q5).
 pub async fn publish_key_encryption(
     State(state): State<HttpState>,
-    Extension(principal): Extension<ApiKeyRecord>,
+    principal: crate::core::authz::Principal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let did = body
@@ -455,6 +407,7 @@ pub async fn publish_key_encryption(
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
                 public_payload: Some(serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did})),
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await

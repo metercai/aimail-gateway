@@ -113,6 +113,20 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let dir = tempfile::tempdir().unwrap();
     let password = "chain-owner-v4-password";
     let password_file = dir.path().join("keyvault.password");
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&password_file)
+            .unwrap();
+        file.write_all(password.as_bytes()).unwrap();
+    }
+    #[cfg(not(unix))]
     std::fs::write(&password_file, password).unwrap();
 
     let keys_path = dir.path().join("gateway-keys");
@@ -148,7 +162,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         ..Default::default()
     };
     let user_sdk = build_did_sdk_with_vault(&did_config, Arc::new(MemoryKeystore::new())).unwrap();
-    let user_did = user_sdk.generate_did_key().unwrap();
+    user_sdk.set_request_handler(Arc::new(chain_sdk::did_sdk::AutoConfirmHandler));
+    let user_did = user_sdk.generate_did_key().await.unwrap();
     user_sdk.set_active_did(&user_did).unwrap();
 
     // Real chain-owner service with the gateway as an authorized Issuer.
@@ -260,6 +275,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
                 subject: Some(AnchorSubject::Domain("example.com".into())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -280,6 +296,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
                 subject: Some(AnchorSubject::Email(email.into())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -393,7 +410,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .unwrap();
     let activation_email = email;
     let proof_ts = chrono::Utc::now().timestamp();
-    let api_did = user_sdk.generate_did_key().unwrap();
+    let api_did = user_sdk.generate_did_key().await.unwrap();
     let proof_preimage =
         bind_proof_preimage(activation_code, activation_email, proof_ts, &user_did).unwrap();
     let proof_signature = user_sdk
@@ -655,7 +672,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     assert_eq!(auth_response.status(), StatusCode::OK);
 
     // 1:N binding management: enroll a new mail-signing DID, switch primary, then revoke it.
-    let new_mail_did = user_sdk.generate_did_key().unwrap();
+    let new_mail_did = user_sdk.generate_did_key().await.unwrap();
     let binding_ts = chrono::Utc::now().timestamp();
     let binding_preimage = aimail_protocol::anchor::did_binding_preimage(
         activation_email,

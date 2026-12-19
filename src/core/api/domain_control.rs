@@ -1,7 +1,7 @@
 //! DomainControl management API (M3.6): inspect the TXT instruction and re-run the fresh check.
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     http::StatusCode,
     Json,
 };
@@ -9,7 +9,6 @@ use serde_json::Value;
 
 use crate::core::api::auth::{require_domain_match, require_scope_any};
 use crate::core::api::types::{ErrorResponse, HttpState};
-use crate::core::storage::ApiKeyRecord;
 
 fn domain_error(status: StatusCode, code: &str, detail: &str) -> (StatusCode, Json<ErrorResponse>) {
     (
@@ -24,7 +23,7 @@ fn domain_error(status: StatusCode, code: &str, detail: &str) -> (StatusCode, Js
 /// `GET /api/v1/domain-control/:domain` — show the stored anchor/TXT instruction and state.
 pub async fn get_domain_control(
     State(state): State<HttpState>,
-    Extension(key): Extension<ApiKeyRecord>,
+    key: crate::core::authz::Principal,
     Path(domain): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&key, &["system", "platform"])?;
@@ -76,7 +75,7 @@ pub async fn get_domain_control(
 /// `POST /api/v1/domain-control/:domain/verify` — rerun the fresh TXT/anchor check.
 pub async fn verify_domain_control(
     State(state): State<HttpState>,
-    Extension(key): Extension<ApiKeyRecord>,
+    key: crate::core::authz::Principal,
     Path(domain): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&key, &["system", "platform"])?;
@@ -139,7 +138,7 @@ pub async fn verify_domain_control(
 /// `POST /api/v1/domain-control/:domain/reissue` — replace the DomainControl anchor.
 pub async fn reissue_domain_control(
     State(state): State<HttpState>,
-    Extension(key): Extension<ApiKeyRecord>,
+    key: crate::core::authz::Principal,
     Path(domain): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&key, &["system", "platform"])?;
@@ -190,6 +189,7 @@ pub async fn reissue_domain_control(
                 subject: Some(chain_sdk::AnchorSubject::Domain(domain.clone())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -232,7 +232,7 @@ pub async fn reissue_domain_control(
 /// `POST /api/v1/domain-control/:domain/revoke` — revoke the current DomainControl anchor.
 pub async fn revoke_domain_control(
     State(state): State<HttpState>,
-    Extension(key): Extension<ApiKeyRecord>,
+    key: crate::core::authz::Principal,
     Path(domain): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&key, &["system", "platform"])?;

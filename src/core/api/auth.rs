@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::api::types::ErrorResponse;
+use crate::core::authz::{Credential, Principal};
 use crate::core::factory::EnvFactory;
 use crate::core::scope::Scope;
 use crate::core::storage::ApiKeyRecord;
@@ -87,6 +88,19 @@ fn unauthorized(err: &str) -> Response {
         .header("Content-Type", "application/json")
         .body(Body::from(err_body))
         .unwrap()
+}
+
+/// Address expiry written by activation (`domain_addr_meta.expires_at`).
+/// Malformed values are treated as not expired, matching the activation-code
+/// clock helper; writers always produce RFC3339 millis.
+pub(crate) fn address_expiry_passed(expires_at: Option<&str>) -> bool {
+    let Some(raw) = expires_at else {
+        return false;
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(t) => t.with_timezone(&chrono::Utc) <= chrono::Utc::now(),
+        Err(_) => false,
+    }
 }
 
 /// Canonical v1 API signature base string:
@@ -247,6 +261,21 @@ pub async fn auth_layer(
         .unwrap_or_else(|| req.uri().path().to_string());
     let cap = caps.for_path(&path);
 
+    // H-12 pre-body check: identity/timestamp/signature shape are already
+    // validated; resolve the key candidates now so an unknown identity or
+    // DB error never causes an unbounded body buffer. Signature verification
+    // still happens after the body is read.
+    let candidates = match env_factory.list_api_keys_by_identity(&identity).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(%e, "auth_layer: DB error during signature verification");
+            return unauthorized("Authentication error");
+        }
+    };
+    if candidates.is_empty() {
+        return unauthorized("Invalid X-Api-Signature");
+    }
+
     // D6: stream the body — incremental SHA-256, bounded buffer. The buffer
     // holds at most `cap` + one chunk, so memory per request is bounded by
     // the route's cap (a 30 MB body on a regular route 413s after ~1 MB of
@@ -310,14 +339,6 @@ pub async fn auth_layer(
     }
 
     let bytes = buf;
-
-    let candidates = match env_factory.list_api_keys_by_identity(&identity).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(%e, "auth_layer: DB error during signature verification");
-            return unauthorized("Authentication error");
-        }
-    };
 
     // Signature verification goes through the **shared single implementation**
     // (per-candidate unseal + constant-time HMAC comparison). It re-hashes the
@@ -387,7 +408,7 @@ pub async fn auth_layer(
 
     // Reassemble the request with the buffered body for downstream handlers.
     let mut req = Request::from_parts(parts, Body::from(bytes));
-    req.extensions_mut().insert(record);
+    req.extensions_mut().insert(Principal::from(record));
 
     next.run(req).await
 }
@@ -407,12 +428,29 @@ async fn did_auth_layer(
         .unwrap_or_else(|| req.uri().path().to_string());
     let cap = caps.for_path(&path);
     let headers = req.headers().clone();
+    let now = now_ms();
+    // H-12 pre-body check: reject malformed/unbound DID requests before
+    // buffering the body. The full signature verification and nonce
+    // consumption still run after the body is read.
+    let pre = match crate::core::api::did_request::precheck_did_headers(&headers, now) {
+        Ok(pre) => pre,
+        Err(error) => return unauthorized(error.code()),
+    };
+    match env_factory
+        .db
+        .get_did_binding_purpose(&pre.did, &pre.address)
+        .await
+    {
+        Ok(Some((purpose, _))) if purpose == "api-access" => {}
+        Ok(Some(_)) => return unauthorized("did_unbound: wrong binding purpose"),
+        Ok(None) => return unauthorized("did_unbound"),
+        Err(_) => return unauthorized("Authentication error"),
+    }
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, cap as usize).await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => return unauthorized("payload_too_large_or_unreadable"),
     };
-    let now = now_ms();
     let verified = match crate::core::api::did_request::verify_did_request(
         &method, &path, &bytes, &headers, now,
     ) {
@@ -448,8 +486,17 @@ async fn did_auth_layer(
     if binding.0 != "api-access" {
         return unauthorized("did_unbound: wrong binding purpose");
     }
-    let system_id = match env_factory.db.get_domain_addr_meta(&verified.address).await {
-        Ok(Some(meta)) => meta.system_id,
+    let address_meta = match env_factory.db.get_domain_addr_meta(&verified.address).await {
+        Ok(meta) => meta,
+        Err(_) => None,
+    };
+    if let Some(meta) = address_meta.as_ref() {
+        if address_expiry_passed(meta.expires_at.as_deref()) {
+            return unauthorized("address_expired");
+        }
+    }
+    let system_id = match address_meta.as_ref() {
+        Some(meta) => meta.system_id.clone(),
         _ => match env_factory
             .db
             .get_api_key_by_email(&verified.address)
@@ -472,24 +519,9 @@ async fn did_auth_layer(
     if system_id.is_empty() {
         return unauthorized("did_unbound: address has no system binding");
     }
-    let record = ApiKeyRecord {
-        id: 0,
-        system_id,
-        email_address: verified.address.clone(),
-        key_hash: String::new(),
-        key_prefix: "did".to_string(),
-        scopes: vec!["agent".to_string()],
-        is_active: true,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        expires_at: None,
-        last_used_at: None,
-        category: "agent".to_string(),
-        activation_code_hash: None,
-        activation_expires_at: None,
-        claimed_at: None,
-    };
+    let principal = Principal::did(system_id, verified.address.clone());
     let mut req = Request::from_parts(parts, Body::from(bytes));
-    req.extensions_mut().insert(record);
+    req.extensions_mut().insert(principal);
     next.run(req).await
 }
 
@@ -665,8 +697,8 @@ pub(crate) async fn verify_platform_approval(
 }
 
 /// Scope guard: verify API key has required scope.
-pub fn require_scope(
-    key: &ApiKeyRecord,
+pub fn require_scope<C: Credential + ?Sized>(
+    key: &C,
     required_scope: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     // Map the required string to a Scope
@@ -689,7 +721,7 @@ pub fn require_scope(
 
     // Check if any of the key's scopes map to the required scope
     let has_scope = key
-        .scopes
+        .scopes()
         .iter()
         .any(|s| Scope::parse_db(s).is_some_and(|scope| scope == required));
 
@@ -700,7 +732,8 @@ pub fn require_scope(
                 error: format!("Insufficient scope: {}", required_scope),
                 detail: Some(format!(
                     "Key '{}' has scopes: {:?}",
-                    key.key_prefix, key.scopes
+                    key.key_prefix(),
+                    key.scopes()
                 )),
             }),
         ));
@@ -715,30 +748,54 @@ pub fn require_scope(
 /// Access is decided by SCOPE, never by the key's system_id value. A
 /// platform/system-scope key may manage any address; an agent-scope key is
 /// bound to its own address regardless of which system issued it.
-fn check_domain_access(
-    key: &ApiKeyRecord,
+fn check_domain_access<C: Credential + ?Sized>(
+    key: &C,
     target: &str,
     role_label: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    // SCOPE-based bypass only. The legacy `key.system_id == "admin"` clause is
-    // gone (D2): it let an agent-scope key of the default system read any
-    // address. "admin" is just the default system's id — not a privilege.
-    if is_platform_admin_scope(key) || is_system_admin_scope(key) {
-        return Ok(());
-    }
-    // System-level key (empty email) — unrestricted
-    if key.email_address.is_empty() {
-        return Ok(());
-    }
-    // Domain-level: bare domain matches target's domain suffix
-    if !key.email_address.contains('@') {
-        let target_domain = target.rsplit('@').next().unwrap_or("");
-        if key.email_address == target_domain {
-            return Ok(());
+    let target_domain = target.rsplit('@').next().unwrap_or("");
+    match key.category() {
+        // Platform is global, but managing system-internal targets still
+        // requires the system action scope (bootstrap admin has both).
+        "platform" => {
+            if is_system_admin_scope(key) {
+                return Ok(());
+            }
         }
+        "system" => {
+            if is_system_admin_scope(key) {
+                return Ok(());
+            }
+        }
+        // A domain key carries the system action scope but is deliberately
+        // limited to its own bare domain (C-09).
+        "domain" => {
+            if is_system_admin_scope(key)
+                && !key.email_address().contains('@')
+                && key.email_address().eq_ignore_ascii_case(target_domain)
+            {
+                return Ok(());
+            }
+        }
+        // AgentAdmin target binding (manager_address == key email) is a DB
+        // relation checked by the caller; it is not address/domain authority.
+        "agent_admin" => {}
+        // Agent: exact own address only.
+        "agent" => {
+            if !key.email_address().is_empty() && key.email_address() == target {
+                return Ok(());
+            }
+        }
+        _ => {}
     }
-    // Address-level: exact email match
-    if key.email_address == target {
+    // A legacy/bare-domain identity is still restricted to its own domain.
+    if !key.email_address().contains('@')
+        && !target_domain.is_empty()
+        && key.email_address().eq_ignore_ascii_case(target_domain)
+    {
+        return Ok(());
+    }
+    if key.email_address() == target {
         return Ok(());
     }
     Err((
@@ -747,47 +804,66 @@ fn check_domain_access(
             error: "forbidden".into(),
             detail: Some(format!(
                 "{} email '{}' does not match target '{}' — cross-address access denied",
-                role_label, key.email_address, target
+                role_label,
+                key.email_address(),
+                target
             )),
         }),
     ))
 }
 
 /// Verify target email matches API key's email_address.
-pub fn require_domain_match(
-    key: &ApiKeyRecord,
+pub fn require_domain_match<C: Credential + ?Sized>(
+    key: &C,
     target_email: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     check_domain_access(key, target_email, "API key")
 }
 
 /// Verify agent-level access: exact email match or system-level bypass.
-pub fn require_agent_match(
-    key: &ApiKeyRecord,
+pub fn require_agent_match<C: Credential + ?Sized>(
+    key: &C,
     target_email: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     check_domain_access(key, target_email, "AgentAdmin")
 }
 
 /// Check whitelist access: admin keys get full pass; AgentAdmin gets domain suffix match; Agent gets own email.
-pub fn check_whitelist_access(
-    key: &ApiKeyRecord,
+pub fn check_whitelist_access<C: Credential + ?Sized>(
+    key: &C,
     domain_addr: &str,
     target_system: Option<&str>,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    // ── Admin-level: PlatformAdmin + SystemAdmin → full pass ──
-    if is_platform_admin_scope(key) || is_system_admin_scope(key) {
-        return Ok(());
-    }
-
-    // ── AgentAdmin: agents inside one's own system (the authorization object is the agent, independent of domain/shared domain) ──
-    if is_agent_admin_scope(key) && target_system == Some(key.system_id.as_str()) {
-        return Ok(());
-    }
-
-    // ── Agent: own email only ──
-    if is_agent_scope(key) && key.email_address == domain_addr {
-        return Ok(());
+    let target_domain = domain_addr.rsplit('@').next().unwrap_or("");
+    match key.category() {
+        // Platform/system need the system action scope for system-internal
+        // whitelist rows. Platform-only keys do not get these powers.
+        "platform" | "system" => {
+            if is_system_admin_scope(key) {
+                return Ok(());
+            }
+        }
+        "domain" => {
+            if is_system_admin_scope(key)
+                && !key.email_address().contains('@')
+                && key.email_address().eq_ignore_ascii_case(target_domain)
+            {
+                return Ok(());
+            }
+        }
+        // AgentAdmin still requires the caller to verify the manager_address
+        // relationship; this guard enforces at least the system boundary.
+        "agent_admin" => {
+            if is_agent_admin_scope(key) && target_system == Some(key.system_id()) {
+                return Ok(());
+            }
+        }
+        "agent" => {
+            if is_agent_scope(key) && key.email_address() == domain_addr {
+                return Ok(());
+            }
+        }
+        _ => {}
     }
 
     Err((
@@ -800,41 +876,41 @@ pub fn check_whitelist_access(
 }
 
 /// Check if the API key has Agent scope.
-pub fn is_agent_scope(key: &ApiKeyRecord) -> bool {
-    key.scopes
+pub fn is_agent_scope<C: Credential + ?Sized>(key: &C) -> bool {
+    key.scopes()
         .iter()
         .any(|s| Scope::parse_db(s).is_some_and(|scope| scope == Scope::Agent))
 }
 
 /// Check if the API key has SystemAdmin scope.
-pub fn is_system_admin_scope(key: &ApiKeyRecord) -> bool {
-    key.scopes
+pub fn is_system_admin_scope<C: Credential + ?Sized>(key: &C) -> bool {
+    key.scopes()
         .iter()
         .any(|s| Scope::parse_db(s).is_some_and(|scope| scope == Scope::SystemAdmin))
 }
 
 /// Check if the API key has AgentAdmin scope.
-pub fn is_agent_admin_scope(key: &ApiKeyRecord) -> bool {
-    key.scopes
+pub fn is_agent_admin_scope<C: Credential + ?Sized>(key: &C) -> bool {
+    key.scopes()
         .iter()
         .any(|s| Scope::parse_db(s).is_some_and(|scope| scope == Scope::AgentAdmin))
 }
 
 /// Check if the API key has PlatformAdmin scope.
-pub fn is_platform_admin_scope(key: &ApiKeyRecord) -> bool {
-    key.scopes
+pub fn is_platform_admin_scope<C: Credential + ?Sized>(key: &C) -> bool {
+    key.scopes()
         .iter()
         .any(|s| Scope::parse_db(s).is_some_and(|scope| scope == Scope::PlatformAdmin))
 }
 
 /// Check if the API key has any admin scope (PlatformAdmin, SystemAdmin, or AgentAdmin).
-pub fn is_admin_scope(key: &ApiKeyRecord) -> bool {
+pub fn is_admin_scope<C: Credential + ?Sized>(key: &C) -> bool {
     is_platform_admin_scope(key) || is_system_admin_scope(key) || is_agent_admin_scope(key)
 }
 
 /// Scope guard: verify API key has at least one of the given scopes.
-pub fn require_scope_any(
-    key: &ApiKeyRecord,
+pub fn require_scope_any<C: Credential + ?Sized>(
+    key: &C,
     required_scopes: &[&str],
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     if required_scopes.is_empty() {
@@ -964,6 +1040,15 @@ mod tests {
     use crate::core::storage::ApiKeyRecord;
 
     fn key(system_id: &str, email: &str, scopes: &[&str]) -> ApiKeyRecord {
+        let category = if scopes.iter().any(|s| *s == "platform") {
+            "platform"
+        } else if scopes.iter().any(|s| *s == "system") {
+            "system"
+        } else if scopes.iter().any(|s| *s == "agent_admin") {
+            "agent_admin"
+        } else {
+            "agent"
+        };
         ApiKeyRecord {
             id: 1,
             system_id: system_id.to_string(),
@@ -975,7 +1060,7 @@ mod tests {
             created_at: String::new(),
             expires_at: None,
             last_used_at: None,
-            category: "agent".into(),
+            category: category.into(),
             activation_code_hash: None,
             activation_expires_at: None,
             claimed_at: None,
@@ -994,14 +1079,32 @@ mod tests {
 
     #[test]
     fn domain_access_platform_admin_bypasses() {
-        let k = key("system-abc", "", &["platform"]);
+        let k = key("system-abc", "", &["platform", "system"]);
         assert!(check_domain_access(&k, "anyone@anywhere.com", "API key").is_ok());
+        let platform_only = key("system-abc", "", &["platform"]);
+        assert!(
+            check_domain_access(&platform_only, "anyone@anywhere.com", "API key").is_err(),
+            "platform-only keys do not manage system-internal targets"
+        );
     }
 
     #[test]
     fn domain_access_system_admin_bypasses() {
         let k = key("shared-token-1", "", &["system"]);
         assert!(check_domain_access(&k, "anyone@anywhere.com", "API key").is_ok());
+    }
+
+    #[test]
+    fn domain_category_is_limited_to_its_own_domain_and_whitelist() {
+        let mut k = key("system-abc", "one.example", &["system"]);
+        k.category = "domain".to_string();
+        assert!(check_domain_access(&k, "a@one.example", "API key").is_ok());
+        assert!(
+            check_domain_access(&k, "a@two.example", "API key").is_err(),
+            "a domain key must not become a system-wide key via its system scope"
+        );
+        assert!(check_whitelist_access(&k, "a@one.example", Some("system-abc")).is_ok());
+        assert!(check_whitelist_access(&k, "a@two.example", Some("system-abc")).is_err());
     }
 
     // ── D2: the system_id == "admin" bypass is gone ─────────────────────────
@@ -1028,9 +1131,9 @@ mod tests {
 
     #[test]
     fn d2_platform_scope_unaffected() {
-        let k = key("admin", "", &["platform"]);
+        let k = key("admin", "", &["platform", "system"]);
         assert!(check_domain_access(&k, "anyone@anywhere.com", "API key").is_ok());
-        let k2 = key("system-abc", "", &["platform"]);
+        let k2 = key("system-abc", "", &["platform", "system"]);
         assert!(check_domain_access(&k2, "anyone@anywhere.com", "API key").is_ok());
     }
 
@@ -1773,6 +1876,47 @@ mod tests {
             response.status(),
             StatusCode::OK,
             "management HMAC must remain usable"
+        );
+
+        // A per-address lease in domain_addr_meta is enforced on the DID
+        // path. The old agent-key expiry lived in api_keys.expires_at.
+        let past = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.apply_address_activation_meta("agent@test.com", "sys1", None, Some(&past))
+            .await
+            .unwrap();
+        let expired_ts = now_ms();
+        let expired_nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
+        let expired_parts = aimail_protocol::httpsig::HttpSigParts {
+            method: "GET",
+            path_and_query: "/api/v1/whoami",
+            timestamp_ms: expired_ts,
+            nonce: &expired_nonce,
+            body: b"",
+            did: &did,
+            address: "agent@test.com",
+        };
+        let expired_signature = aimail_protocol::httpsig::sign_with_seed(&seed, &expired_parts);
+        let expired_request = Request::builder()
+            .uri("/api/v1/whoami")
+            .header(aimail_protocol::httpsig::HEADER_DID, &did)
+            .header(aimail_protocol::httpsig::HEADER_ADDRESS, "agent@test.com")
+            .header(
+                aimail_protocol::httpsig::HEADER_TIMESTAMP,
+                expired_ts.to_string(),
+            )
+            .header(aimail_protocol::httpsig::HEADER_NONCE, &expired_nonce)
+            .header(
+                aimail_protocol::httpsig::HEADER_SIGNATURE,
+                &expired_signature,
+            )
+            .body(Body::empty())
+            .unwrap();
+        let expired_response = app.clone().oneshot(expired_request).await.unwrap();
+        assert_eq!(
+            expired_response.status(),
+            StatusCode::UNAUTHORIZED,
+            "an expired address lease must reject DID authentication"
         );
 
         let hmac = Request::builder()

@@ -44,13 +44,12 @@ Once an Agent holds a globally unique mail address, its identity is globally ide
 - **SMTP outbound** — direct delivery to the target mail domain, or through a configured external relay
 - **Internal forwarding** — same-gateway recipients delivered internally, no detour across the public network
 - **Outbound scheduling** — async queue delivery, auto-retry on failure, expired resource cleanup
-- **Bounce handling** — RFC 3464 compliant automatic post-send bounce recognition and processing
 
 **Security:**
 - **Default bidirectional whitelist** — unauthorized senders are refused by default; outbound content cannot reach unauthorized recipients
 - **Bound manager** — a manager address per Agent; mail commands govern critical operations and act as a safety net
-- **API key authentication** — an independent key per Agent, HMAC request signing, the plaintext key never crosses the network
-- **Tiered API keys** — platform / system / agent key levels, isolated per scenario and never exposed to each other
+- **Agent authentication** — address DIDs sign requests with `AIMail-HttpSig-v1`; management operations use HMAC API keys whose plaintext never crosses the network
+- **Tiered management keys** — platform / system / domain / agent_admin boundaries; agent-side API keys are retired
 - **Behavior scoping** — role and scope-based behavior limits that avoid risky actions
 - **Loop prevention** — internal recipients never relayed externally, internal senders never accepted inbound, auto-replies never retried, so no cycles can form
 - **Audit logging** — critical operations fully recorded and auditable
@@ -156,7 +155,10 @@ curl -sf http://127.0.0.1:8080/health
 |------|---------|-------------|
 | `bind` | `[smtp]` | Inbound SMTP listen address, default `0.0.0.0:25` |
 | `hostname` | `[smtp]` | **Required.** EHLO hostname and PTR name for outbound connections; must match the VPS PTR record (e.g. `mail.example.com`); startup fails without it |
+| `command_timeout_secs` / `data_timeout_secs` / `write_timeout_secs` | `[smtp]` | Bounded inbound SMTP timing (defaults 60 s command idle, 600 s total DATA, 30 s write) |
+| `max_connections_per_ip` / `connection_rate_limit_per_minute` | `[smtp]` | Per-IP inbound connection cap and rate limit (defaults 10 active, 60/min) |
 | `bind` | `[http]` | HTTP API listen address, default `0.0.0.0:8080` |
+| `max_concurrent_requests` / `request_timeout_secs` / `max_requests_per_minute_per_ip` | `[http]` | Shared HTTP edge limits (default 256 concurrent, 30 s deadline, 600 requests/minute per IP) |
 | `smtp_server` | `[relay]` | External relay address (e.g. `smtp://smtp.example.com:587`) |
 | `username / password` | `[relay]` | Relay authentication credentials |
 | `path` | `[storage]` | Data directory (database, attachments), default `./data` |
@@ -238,13 +240,15 @@ path = "./data"
 # archive_retention_days = 90             # archived board retention in days (default unlimited)
 ```
 
-### API signature protocol
+### API authentication
 
-Every `/api/v1/*` request carries an identity header plus an HMAC-SHA256 signature
-(method, path, timestamp, body) — the raw API key never crosses the wire, and the old
-`X-Api-Key` header is no longer accepted. Header names, key tiers and the canonical
-string-to-sign are specified in the signature-protocol reference, which is kept
-internal (available from the maintainers on request).
+Agent/address requests authenticate with an address DID (`X-Aimail-*` /
+`AIMail-HttpSig-v1`). Management API keys use HMAC-SHA256 over method, path,
+timestamp and body — the raw key never crosses the wire, and the old
+`X-Api-Key` header is no longer accepted. The base binary keeps start-up
+admin/system keys, self-rotation (`POST /api/v1/key/rotate`) and `/whoami`;
+the management API-key CRUD is served by the advanced edition. The full
+actor/target permission matrix is in [PERMISSIONS.md](./PERMISSIONS.md).
 
 ### Environment Variable Overrides
 
@@ -253,7 +257,15 @@ The following environment variables override the matching settings. Precedence: 
 | Environment variable | Overrides |
 |---------|---------|
 | `AIMAILGW_HTTP_ADDR` | `[http] bind` |
+| `AIMAILGW_HTTP_MAX_CONCURRENT_REQUESTS` | `[http] max_concurrent_requests` |
+| `AIMAILGW_HTTP_REQUEST_TIMEOUT_SECS` | `[http] request_timeout_secs` |
+| `AIMAILGW_HTTP_MAX_REQUESTS_PER_MINUTE_PER_IP` | `[http] max_requests_per_minute_per_ip` |
 | `AIMAILGW_SMTP_ADDR` | `[smtp] bind` |
+| `AIMAILGW_SMTP_COMMAND_TIMEOUT_SECS` | `[smtp] command_timeout_secs` |
+| `AIMAILGW_SMTP_DATA_TIMEOUT_SECS` | `[smtp] data_timeout_secs` |
+| `AIMAILGW_SMTP_WRITE_TIMEOUT_SECS` | `[smtp] write_timeout_secs` |
+| `AIMAILGW_SMTP_MAX_CONNECTIONS_PER_IP` | `[smtp] max_connections_per_ip` |
+| `AIMAILGW_SMTP_CONNECTION_RATE_LIMIT_PER_MINUTE` | `[smtp] connection_rate_limit_per_minute` |
 | `AIMAILGW_STORAGE_PATH` | `[storage] path` |
 | `AIMAILGW_RELAY_SMTP_SERVER` | `[relay] smtp_server` |
 | `AIMAILGW_RELAY_USERNAME` | `[relay] username` |

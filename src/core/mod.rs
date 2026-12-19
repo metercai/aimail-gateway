@@ -1,5 +1,6 @@
 pub mod anchor;
 pub mod api;
+pub mod authz;
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -9,6 +10,8 @@ pub mod domain_control;
 pub mod email;
 pub mod errors;
 pub mod factory;
+pub mod http_guard;
+pub mod mime_guard;
 pub mod pending_notifier;
 pub mod scheduler;
 pub mod scope;

@@ -1,18 +1,17 @@
 //! Authenticated key identity endpoint.
 
 use axum::{
-    extract::{Extension, State},
+    extract::State,
     http::header,
     response::{IntoResponse, Json, Response},
 };
 
 use crate::core::api::types::HttpState;
 use crate::core::scope::Scope;
-use crate::core::storage::ApiKeyRecord;
 
 /// GET /api/v1/whoami — Return information about the authenticated API key.
 pub async fn whoami(
-    Extension(key): Extension<ApiKeyRecord>,
+    key: crate::core::authz::Principal,
     State(state): State<HttpState>,
 ) -> Response {
     let scope_name = key

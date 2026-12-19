@@ -31,9 +31,6 @@ use crate::core::api::domain_control::{
     get_domain_control, reissue_domain_control, revoke_domain_control, verify_domain_control,
 };
 use crate::core::api::files::{download_attachment, upload_attachment};
-use crate::core::api::keys::{
-    create_api_key, delete_api_key, get_api_key, list_api_keys, update_api_key,
-};
 use crate::core::api::monitor::health_check;
 use crate::core::api::send::send_email;
 use crate::core::api::types::*;
@@ -41,7 +38,7 @@ use crate::core::api::types::{SSE_HEARTBEAT_SECS, SSE_MAX_LIFE_SECS};
 use crate::core::api::welcome::send_welcome;
 use crate::core::api::whoami::whoami;
 use crate::core::pending_notifier::{NotifyKey, PendingNotifier, WaitOutcome};
-use crate::core::storage::{ApiKeyRecord, Database, DomainAddrMetaRecord};
+use crate::core::storage::{Database, DomainAddrMetaRecord};
 use crate::core::strategy::RouterHook;
 use futures_util::stream::unfold;
 
@@ -73,11 +70,6 @@ pub fn create_router(
     let api = Router::new()
         // API Key CRUD
         .route("/api/v1/key/rotate", post(rotate_own_key))
-        .route("/api/v1/admin/api-keys", post(create_api_key))
-        .route("/api/v1/admin/api-keys", get(list_api_keys))
-        .route("/api/v1/admin/api-keys/:id", get(get_api_key))
-        .route("/api/v1/admin/api-keys/:id", put(update_api_key))
-        .route("/api/v1/admin/api-keys/:id", delete(delete_api_key))
         // Outbound send
         .route(
             "/api/v1/send",
@@ -133,10 +125,6 @@ pub fn create_router(
         .route(
             "/api/v1/admin/systems/:sid/addresses",
             post(register_address),
-        )
-        .route(
-            "/api/v1/admin/systems/:sid/addresses/rename",
-            post(rename_agent_address),
         )
         // Admin: single-address read-only probe (existence + validity ONLY;
         // no list endpoint and no row content — see get_address_status)
@@ -244,12 +232,6 @@ pub fn create_router(
             "/api/v1/activate-address-code",
             post(crate::core::api::activation::activate_address_code_compat_handler),
         )
-        // Agent setup: per-host install instructions, no auth (documentation-shaped; needed before
-        // the agent owns any key). The activation prompt points here instead of listing commands.
-        .route(
-            "/api/v1/agent-setup/install",
-            get(crate::core::api::agent_setup::agent_setup_install),
-        )
         // The self-adapting installer: ONE url per host, whatever the OS. Served as plain text so
         // `curl ... | sh` and `iwr ... | iex` work directly, no OS guessing by the agent.
         .route(
@@ -295,24 +277,39 @@ pub fn create_router(
             )
             .with_state(state.clone())
     }; // end board_routes block
-    router.merge(board_routes)
+    let guard = crate::core::http_guard::HttpGuard::from_config(&state.config.http);
+    router
+        .merge(board_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            guard,
+            crate::core::http_guard::http_guard_middleware,
+        ))
 }
 
 /// POST /api/v1/key/rotate — Rotate own API key (any scope).
 async fn rotate_own_key(
     state: axum::extract::State<HttpState>,
-    api_key: axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     use crate::core::api::auth::sha256_hex;
     use uuid::Uuid;
     let raw_key = Uuid::new_v4().to_string().replace('-', "");
     let key_hash = crate::core::api::seal::store_hash(&sha256_hex(&raw_key));
     let new_prefix = &raw_key[..8];
+    let Some(key_id) = api_key.id else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "forbidden".to_string(),
+                detail: Some("DID principals have no API key to rotate".to_string()),
+            }),
+        ));
+    };
     match state
         .factories
         .email
         .env_factory
-        .rotate_api_key(api_key.id, &key_hash, new_prefix)
+        .rotate_api_key(key_id, &key_hash, new_prefix)
         .await
     {
         Ok(Some(_record)) => Ok(Json(serde_json::json!({"raw_key": raw_key}))),
@@ -337,7 +334,7 @@ async fn rotate_own_key(
 
 pub async fn create_system_domain(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(tid): Path<String>,
     Json(req): Json<CreateSystemDomainRequest>,
 ) -> Result<(StatusCode, Json<SystemDomainResponse>), (StatusCode, Json<ErrorResponse>)> {
@@ -455,6 +452,7 @@ pub async fn create_system_domain(
                             subject: Some(chain_sdk::AnchorSubject::Domain(req.domain.clone())),
                             public_payload: None,
                             service_id: None,
+                            idempotency_key: None,
                         },
                     )
                     .await
@@ -552,7 +550,7 @@ fn resolve_effective_manager(
 /// POST /api/v1/admin/systems/:sid/addresses — Register an agent email address.
 async fn register_address(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(tid): Path<String>,
     Query(query): Query<RegisterAddressQuery>,
     Json(req): Json<RegisterAddressRequest>,
@@ -987,7 +985,7 @@ fn apply_domain_meta(resp: &mut SystemDomainResponse, meta: Option<&DomainAddrMe
 /// GET /api/v1/admin/systems/:sid/domains — List domains for a system.
 async fn list_system_domains(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(tid): Path<String>,
 ) -> Result<Json<Vec<SystemDomainResponse>>, (StatusCode, Json<ErrorResponse>)> {
     // Platform admin: unrestricted access to all systems
@@ -1058,7 +1056,7 @@ async fn list_system_domains(
 /// GET /api/v1/admin/domains/check?domain=xxx — Check if a domain is registered in any system.
 async fn check_domain_exists(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<HashMap<String, bool>>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["platform", "system"])?;
@@ -1096,7 +1094,7 @@ async fn check_domain_exists(
 /// PUT /api/v1/admin/system-domains/:id — Update a system domain.
 async fn update_system_domain(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(id): Path<String>,
     Json(req): Json<UpdateSystemDomainRequest>,
 ) -> Result<Json<SystemDomainResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -1203,7 +1201,7 @@ async fn update_system_domain(
 /// DELETE /api/v1/admin/system-domains/:id — Delete a system domain.
 async fn delete_system_domain(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["system"])?;
@@ -1272,149 +1270,6 @@ async fn delete_system_domain(
     }
 }
 
-// ── Agent address rename (identity switch with full resource inheritance) ──
-
-/// POST /api/v1/admin/systems/:sid/addresses/rename
-/// Atomically renames an agent address old@domain → new@domain on the same
-/// domain. The agent's api_key is re-pointed (not regenerated), and every
-/// server-side reference — whitelists (both sides), contact/state keys,
-/// boards/members/tasks/events, webhook record — is migrated in one
-/// transaction, so the switch inherits all resources. The old address
-/// stops working (identity switch is complete); mail history snapshots are
-/// untouched.
-#[derive(Debug, Deserialize)]
-pub struct RenameAddressRequest {
-    pub old_email: String,
-    pub new_email: String,
-}
-
-async fn rename_agent_address(
-    state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
-    Path(tid): Path<String>,
-    Json(req): Json<RenameAddressRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    require_scope_any(&api_key, &["system"])?;
-    // agent_admin may only rename their own address.
-    if is_agent_admin_scope(&api_key) && api_key.email_address != req.old_email {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "not_owner".into(),
-                detail: Some("agent_admin keys may only rename their own address".into()),
-            }),
-        ));
-    }
-    let old = req.old_email.trim().to_lowercase();
-    let new = req.new_email.trim().to_lowercase();
-    if old == new {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "same_address".into(),
-                detail: None,
-            }),
-        ));
-    }
-    // Same bare domain required (rename is a local-part switch).
-    let old_domain = old.rsplit('@').next().unwrap_or("");
-    let new_domain = new.rsplit('@').next().unwrap_or("");
-    if old_domain.is_empty() || new_domain != old_domain {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "cross_domain_rename".into(),
-                detail: Some("rename must stay on the same bare domain".into()),
-            }),
-        ));
-    }
-    // Local-part shape mirrors register_address validation.
-    let new_local = new.split('@').next().unwrap_or("");
-    let dot_count = new_local.bytes().filter(|&b| b == b'.').count();
-    let legal = !new_local.is_empty()
-        && new_local.len() <= 64
-        && new_local.bytes().all(is_atext_no_dot)
-        && if tid.starts_with("shared-") {
-            dot_count == 1
-        } else {
-            dot_count == 0
-        };
-    if !legal {
-        return Err((StatusCode::BAD_REQUEST, Json(ErrorResponse {
-            error: "invalid_email".into(),
-            detail: Some("new local-part must match the system's address format (shared: one dot; non-shared: none), atext-no-dot only".into()),
-        })));
-    }
-    // `new` must not already be registered anywhere.
-    let ef = &state.factories.email.env_factory;
-    if ef.lookup_domain_addr(&new).await.ok().flatten().is_some()
-        || ef
-            .db
-            .get_domain_addr_meta(&new)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "already_exists".into(),
-                detail: Some(format!("'{new}' is already a registered address")),
-            }),
-        ));
-    }
-    // `old` must exist and belong to this system.
-    let rec = match ef.db.get_system_domain_by_name(&old).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: "agent_not_found".into(),
-                    detail: Some(format!("No registered address '{old}'")),
-                }),
-            ));
-        }
-        Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: "Database error".into(),
-                    detail: Some(e.to_string()),
-                }),
-            ));
-        }
-    };
-    if rec.system_id != tid {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "forbidden".into(),
-                detail: Some("Address does not belong to this system".into()),
-            }),
-        ));
-    }
-
-    if let Err(e) = ef.db.rename_agent_address_refs(&old, &new).await {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Database error".into(),
-                detail: Some(e.to_string()),
-            }),
-        ));
-    }
-    info!(operation = "agent_address_renamed", system_id = %tid, old = %old, new = %new, "Agent address renamed with resource inheritance");
-    Ok(Json(serde_json::json!({
-        "status": "renamed",
-        "old": old,
-        "new": new,
-        "system_id": tid,
-        "key_preserved": true,
-    })))
-}
-
 // ── Single-address read-only probe ──
 
 /// Response of `GET /api/v1/admin/systems/:sid/addresses/:addr`.
@@ -1426,12 +1281,9 @@ async fn rename_agent_address(
 /// A list/enumeration endpoint over a system's addresses was explicitly
 /// rejected by the owner for the same data-security reason.
 ///
-/// `valid` is derived from the **real** schema: `system_domains` has one
-/// liveness column, `is_active` (`core/storage.rs` CREATE TABLE), and the
-/// migrations in `core/storage.rs` only create tables — no ALTER TABLE adds a
-/// validity/expiry column to any of them. So `valid = is_active` — there is
-/// no date column to consult. `exists` = a `system_domains` row whose
-/// `domain_addr` equals the
+/// `valid` = the `system_domains` row is active AND its
+/// `domain_addr_meta.expires_at` (the M3 address-lifecycle lease) has not
+/// passed. `exists` = a `system_domains` row whose `domain_addr` equals the
 /// probe AND belongs to the probed system.
 ///
 /// The struct having no other fields is load-bearing: the unit tests assert
@@ -1473,7 +1325,7 @@ impl AddressStatusResponse {
 /// probes addresses, never the bare-domain rows that share the table.
 async fn get_address_status(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path((tid, addr)): Path<(String, String)>,
 ) -> Result<Json<AddressStatusResponse>, (StatusCode, Json<ErrorResponse>)> {
     let addr = addr.trim().to_lowercase();
@@ -1528,12 +1380,31 @@ async fn get_address_status(
 
     // The row must belong to the probed system; a row of another system is
     // simply "not this system's address".
-    Ok(Json(match record.filter(|r| r.system_id == tid) {
-        Some(r) => AddressStatusResponse {
-            exists: true,
-            valid: r.is_active,
-        },
-        None => AddressStatusResponse::absent(),
+    let Some(record) = record.filter(|r| r.system_id == tid) else {
+        return Ok(Json(AddressStatusResponse::absent()));
+    };
+    let meta = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .get_domain_addr_meta(&addr)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    Ok(Json(AddressStatusResponse {
+        exists: true,
+        valid: record.is_active
+            && !crate::core::api::auth::address_expiry_passed(
+                meta.as_ref().and_then(|m| m.expires_at.as_deref()),
+            ),
     }))
 }
 
@@ -1543,7 +1414,7 @@ async fn get_address_status(
 /// SystemAdmin and AgentAdmin only. Webhook config is managed via system-domains.
 async fn update_agent_meta(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(email): Path<String>,
     Json(req): Json<UpdateAgentMetaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
@@ -1685,7 +1556,7 @@ async fn update_agent_meta(
 
 pub async fn create_whitelist(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(req): Json<CreateWhitelistRequest>,
 ) -> Result<(StatusCode, Json<WhitelistResponse>), (StatusCode, Json<ErrorResponse>)> {
     // ── Agent/AA scope: auto-set category='agent' and api_key_id
@@ -1755,7 +1626,7 @@ pub async fn create_whitelist(
                     .await
                     .as_deref(),
             )?;
-            Some(api_key.id)
+            api_key.id
         };
         // Whitelist per-key limit is enforced by a request interceptor in builds
         // that install one (POST /api/v1/whitelists intercept).
@@ -1776,7 +1647,7 @@ pub async fn create_whitelist(
             Ok(record) => {
                 info!(
                     operation = "whitelist_created",
-                    agent_id = %api_key.id,
+                    agent_id = ?api_key.id,
                     value = %req.value,
                     "Agent whitelist entry created"
                 );
@@ -1862,7 +1733,7 @@ struct ListWhitelistsQuery {
 
 async fn list_whitelists(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Query(query): Query<ListWhitelistsQuery>,
 ) -> Result<Json<Vec<WhitelistResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let domain = query.domain.as_deref().unwrap_or("");
@@ -1881,7 +1752,10 @@ async fn list_whitelists(
             Ok(records) => {
                 let filtered: Vec<WhitelistResponse> = records
                     .into_iter()
-                    .filter(|r| r.category == "agent" && r.api_key_id == Some(api_key.id))
+                    .filter(|r| {
+                        r.category == "agent"
+                            && r.domain_addr.eq_ignore_ascii_case(&api_key.email_address)
+                    })
                     .map(|r| r.into())
                     .collect();
                 Ok(Json(filtered))
@@ -1976,7 +1850,7 @@ fn default_whitelist_direction() -> String {
 
 async fn check_whitelist(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Query(query): Query<CheckWhitelistQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let is_platform_admin = is_platform_admin_scope(&api_key);
@@ -2089,7 +1963,7 @@ async fn check_whitelist(
 /// PUT /api/v1/whitelists/:id — Toggle a whitelist entry active/inactive.
 async fn update_whitelist(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(id): Path<i64>,
     Json(req): Json<UpdateWhitelistRequest>,
 ) -> Result<Json<WhitelistResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -2140,7 +2014,10 @@ async fn update_whitelist(
                         ));
                     }
                 } else {
-                    if entry.api_key_id != Some(api_key.id) {
+                    if !entry
+                        .domain_addr
+                        .eq_ignore_ascii_case(&api_key.email_address)
+                    {
                         return Err((
                             StatusCode::NOT_FOUND,
                             Json(ErrorResponse {
@@ -2238,7 +2115,7 @@ struct DeleteWhitelistByParams {
 
 async fn delete_whitelist_by_params(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Query(query): Query<DeleteWhitelistByParams>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     // ── Scope-tiered permission (same pattern as delete_whitelist by ID) ──
@@ -2298,7 +2175,8 @@ async fn delete_whitelist_by_params(
             })?;
         let found = entries.into_iter().find(|e| {
             e.value == query.value
-                && (is_agent_admin_scope(&api_key) || e.api_key_id == Some(api_key.id))
+                && (is_agent_admin_scope(&api_key)
+                    || e.domain_addr.eq_ignore_ascii_case(&api_key.email_address))
         });
         match found {
             Some(entry) => {
@@ -2416,7 +2294,7 @@ struct UpdateWhitelistByParams {
 
 async fn update_whitelist_by_params(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Query(query): Query<UpdateWhitelistByParams>,
     Json(req): Json<UpdateWhitelistRequest>,
 ) -> Result<Json<WhitelistResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -2477,7 +2355,8 @@ async fn update_whitelist_by_params(
             })?;
         let found = entries.into_iter().find(|e| {
             e.value == query.value
-                && (is_agent_admin_scope(&api_key) || e.api_key_id == Some(api_key.id))
+                && (is_agent_admin_scope(&api_key)
+                    || e.domain_addr.eq_ignore_ascii_case(&api_key.email_address))
         });
         match found {
             Some(entry) => {
@@ -2621,7 +2500,7 @@ async fn update_whitelist_by_params(
 /// DELETE /api/v1/whitelists/:id — Delete a whitelist entry by ID.
 async fn delete_whitelist(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     if is_agent_scope(&api_key) || is_agent_admin_scope(&api_key) {
@@ -2671,7 +2550,10 @@ async fn delete_whitelist(
                         ));
                     }
                 } else {
-                    if entry.api_key_id != Some(api_key.id) {
+                    if !entry
+                        .domain_addr
+                        .eq_ignore_ascii_case(&api_key.email_address)
+                    {
                         return Err((
                             StatusCode::NOT_FOUND,
                             Json(ErrorResponse {
@@ -2833,7 +2715,7 @@ async fn delete_whitelist(
 async fn get_agent_state(
     state: axum::extract::State<HttpState>,
     Path(key): Path<String>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["agent", "agent_admin", "system", "platform"])?;
     let agent_addr = &api_key.email_address;
@@ -2873,7 +2755,7 @@ async fn get_agent_state(
 async fn put_agent_state(
     state: axum::extract::State<HttpState>,
     Path(key): Path<String>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(body): Json<AgentStatePutRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["agent", "agent_admin", "system", "platform"])?;
@@ -2907,7 +2789,7 @@ async fn put_agent_state(
 async fn delete_agent_state(
     state: axum::extract::State<HttpState>,
     Path(key): Path<String>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["agent", "agent_admin", "system", "platform"])?;
     let agent_addr = &api_key.email_address;
@@ -2942,7 +2824,7 @@ async fn delete_agent_state(
 async fn put_contact_profile(
     state: axum::extract::State<HttpState>,
     Path(address): Path<String>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(body): Json<ContactProfileRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["agent", "agent_admin", "system", "platform"])?;
@@ -3011,7 +2893,7 @@ async fn put_contact_profile(
 async fn get_contact_profile(
     state: axum::extract::State<HttpState>,
     Path(address): Path<String>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["agent", "agent_admin", "system", "platform"])?;
     let agent_addr = &api_key.email_address;
@@ -3075,7 +2957,7 @@ async fn get_contact_profile(
 async fn get_contacts_by_name(
     state: axum::extract::State<HttpState>,
     Query(query): Query<ContactsByNameQuery>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["agent", "agent_admin", "system", "platform"])?;
     let agent_addr = &api_key.email_address;
@@ -3910,7 +3792,7 @@ struct AdminClientRebindRequest {
 /// and the supplied reason.
 async fn admin_rebind_aimail_client(
     axum::extract::State(state): axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(req): Json<AdminClientRebindRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     if !is_platform_admin_scope(&api_key) {
@@ -4088,7 +3970,14 @@ async fn admin_rebind_aimail_client(
             }),
         ));
     }
-    let actor = format!("platform:{} reason={}", api_key.id, reason);
+    let actor = format!(
+        "platform:{} reason={}",
+        api_key
+            .id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| api_key.email_address.clone()),
+        reason
+    );
     let moved = db
         .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor)
         .await
@@ -4121,7 +4010,7 @@ async fn admin_rebind_aimail_client(
         new_client_id = %new,
         system_ids = %systems.join(","),
         members = moved,
-        platform_key_id = api_key.id,
+        platform_key_id = ?api_key.id,
         reason = %reason,
         "AIMail Client forced rebind by platform administrator"
     );
@@ -4214,7 +4103,7 @@ struct AdminClientRemoveRequest {
 /// Platform-admin removal of one client member (no client key required).
 async fn admin_remove_aimail_client_member(
     axum::extract::State(state): axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(req): Json<AdminClientRemoveRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     if !is_platform_admin_scope(&api_key) {
@@ -4256,7 +4145,14 @@ async fn admin_remove_aimail_client_member(
             &client_id,
             &address,
             &system_id,
-            &format!("platform:{} reason={}", api_key.id, reason),
+            &format!(
+                "platform:{} reason={}",
+                api_key
+                    .id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| api_key.email_address.clone()),
+                reason
+            ),
         )
         .await
         .map_err(|error| {
@@ -4282,7 +4178,7 @@ async fn admin_remove_aimail_client_member(
         aimail_client_id = %client_id,
         address = %address,
         system_id = %system_id,
-        platform_key_id = api_key.id,
+        platform_key_id = ?api_key.id,
         reason = %reason,
         "AIMail Client member removed by platform administrator"
     );
@@ -4732,7 +4628,7 @@ pub(crate) async fn probe_reachability(addr: &str) -> serde_json::Value {
 
 async fn probe_webhook(
     _state: axum::extract::State<HttpState>,
-    axum::extract::Extension(api_key): axum::extract::Extension<ApiKeyRecord>,
+    api_key: crate::core::authz::Principal,
     Json(req): Json<ProbeWebhookRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_scope_any(&api_key, &["system"])?;
@@ -4784,6 +4680,7 @@ mod tests {
             is_active: true,
             created_at: "t".to_string(),
             updated_at: "t".to_string(),
+            expires_at: None,
         }
     }
 
@@ -5238,7 +5135,7 @@ mod tests {
 
     #[tokio::test]
     async fn administrator_can_rebind_after_old_key_loss() {
-        use axum::extract::{Extension, State};
+        use axum::extract::State;
         use base64::Engine as _;
         use ed25519_dalek::Signer as _;
 
@@ -5284,7 +5181,7 @@ mod tests {
         };
         let result = super::admin_rebind_aimail_client(
             State(state.clone()),
-            Extension(platform_key),
+            crate::core::authz::Principal::from(platform_key),
             axum::Json(super::AdminClientRebindRequest {
                 old_client_id: old.clone(),
                 new_client_id: new.clone(),
@@ -6061,6 +5958,33 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({"exists": false, "valid": false}));
+        assert_only_two_fields(&body);
+    }
+
+    /// An expired per-address lease makes `valid` false while `exists` stays
+    /// true — the M3 replacement for agent-key expiry.
+    #[tokio::test]
+    async fn address_probe_expired_lease_is_valid_false() {
+        let (db, state, _rx, _dir) = probe_fixture("expired-lease").await;
+        db.insert_system_domain("d1", "sys1", "alice@x.com", None, None)
+            .await
+            .unwrap();
+        let past = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.apply_address_activation_meta("alice@x.com", "sys1", None, Some(&past))
+            .await
+            .unwrap();
+        seed_key(&db, "sys1", "", &["system"], "syskey-exp01").await;
+
+        let (status, body) = signed_get(
+            probe_router(&state),
+            "syskey-exp01",
+            "sys1",
+            "/api/v1/admin/systems/sys1/addresses/alice%40x.com",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {body}");
+        assert_eq!(body, serde_json::json!({"exists": true, "valid": false}));
         assert_only_two_fields(&body);
     }
 

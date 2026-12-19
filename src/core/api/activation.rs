@@ -1,7 +1,7 @@
 //! Activation code handlers (core).
 
 use axum::{
-    extract::{ConnectInfo, Extension, State},
+    extract::{ConnectInfo, State},
     http::StatusCode,
     response::{Html, Json},
     routing::{get, post},
@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 /// application window (same as advanced shared-domain defaults).
 const ADDRESS_CODE_TTL_HOURS: i64 = 24;
 
-use crate::core::api::auth::require_scope_any;
 use crate::core::api::types::{ErrorResponse, HttpState};
-use crate::core::storage::{ApiKeyParams, ApiKeyRecord};
 
 /// Canonical activation prompt rendered into both base and advanced address
 /// activation emails. Keep this the single source of truth: advanced imports
@@ -234,37 +232,46 @@ pub async fn activate_address_code(
     db.ensure_agent_address_domain(&system_id, email_address)
         .await?;
 
-    // V2 self-service: the applicant who requested the code becomes the
-    // address's default manager (safety officer), with the advanced gateway's
-    // exact activation semantics: first activation writes the applicant; an
-    // existing non-empty manager is preserved (self-service change is not
-    // valid); persona/signature are never touched. The whitelist entry uses
-    // the EFFECTIVE manager (read back after the upsert) so the binding the
-    // agent persists cannot diverge from what the gateway set.
-    // Admin/batch codes carry no applicant → no-op (old behaviour preserved).
-    if let Ok(Some(applicant)) = db.get_activation_code_applicant(&hash).await {
-        if !applicant.eq_ignore_ascii_case(email_address) {
-            let effective = db
-                .set_domain_addr_meta_manager(email_address, &system_id, &applicant)
+    // V2 self-service + address lifecycle: the applicant becomes the
+    // address's default manager (first activation; an existing non-empty
+    // manager is preserved) and the code's validity becomes the address
+    // expiry. Signature/persona are never touched. The whitelist entry uses
+    // the EFFECTIVE manager read back after the write.
+    let applicant = db.get_activation_code_applicant(&hash).await?;
+    let validity_days = db.get_activation_code_address_validity(&hash).await?;
+    let address_expires_at = if validity_days > 0 {
+        Some(
+            (chrono::Utc::now() + chrono::Duration::days(validity_days))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+    } else {
+        None
+    };
+    if applicant.is_some() || validity_days > 0 {
+        let effective = db
+            .apply_address_activation_meta(
+                email_address,
+                &system_id,
+                applicant.as_deref(),
+                address_expires_at.as_deref(),
+            )
+            .await?;
+        if !effective.is_empty() {
+            if let Err(e) = factory
+                .create_whitelist_entry(
+                    email_address,
+                    "all",
+                    &effective,
+                    Some("Agent <-> Manager (auto-created)"),
+                )
                 .await
-                .unwrap_or(None);
-            if let Some(mgr) = effective {
-                if let Err(e) = factory
-                    .create_whitelist_entry(
-                        email_address,
-                        "all",
-                        &mgr,
-                        Some("Agent <-> Manager (auto-created)"),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        operation = "self_service_whitelist_failed",
-                        email = %email_address,
-                        error = %e,
-                        "Failed to whitelist self-service applicant as manager"
-                    );
-                }
+            {
+                tracing::warn!(
+                    operation = "self_service_whitelist_failed",
+                    email = %email_address,
+                    error = %e,
+                    "Failed to whitelist self-service applicant as manager"
+                );
             }
         }
     }
@@ -315,109 +322,6 @@ fn clear_activation_limit(ip: IpAddr) {
 }
 
 // ── Handlers ──────────────────────────────────────────────────────
-
-/// D12: parse the `count` field of a batch-code request. `None` field ->
-/// default 1; out of `[1, MAX_CODE_BATCH]` (or not fitting u32 on narrow
-/// targets) -> `None` so the caller rejects with 400 instead of silently
-/// narrowing.
-const MAX_CODE_BATCH: u64 = 10_000;
-
-fn parse_code_count(v: Option<&serde_json::Value>) -> Option<u32> {
-    let c = v.and_then(|x| x.as_u64())?;
-    // MAX_CODE_BATCH (10_000) is far below u32::MAX, so fitting the range
-    // also guarantees the narrowing to u32 is lossless on any target.
-    (1..=MAX_CODE_BATCH).contains(&c).then_some(c as u32)
-}
-
-pub async fn batch_generate_codes(
-    State(state): State<HttpState>,
-    Extension(api_key): Extension<ApiKeyRecord>,
-    Json(body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    require_scope_any(&api_key, &["platform", "system"])?;
-    let code_type = body
-        .get("code_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("address");
-    if code_type != "address" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Only code_type=address is supported".to_string(),
-                detail: None,
-            }),
-        ));
-    }
-    let system_id = body.get("system_id").and_then(|v| v.as_str()).unwrap_or("");
-    let domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-    let email = body.get("email_address").and_then(|v| v.as_str());
-    // D12: `count` arrives as u64 (JSON number) and is narrowed to u32 —
-    // validated in parse_code_count (no silent truncation, bounded batch).
-    // Field absent keeps the original default of 1.
-    let count = match body.get("count") {
-        None => 1,
-        Some(v) => match parse_code_count(Some(v)) {
-            Some(c) => c,
-            None => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: "count must be in [1, 10000]".to_string(),
-                        detail: None,
-                    }),
-                ))
-            }
-        },
-    };
-
-    if let Some(email) = email {
-        let record = state
-            .factories
-            .email
-            .env_factory
-            .lookup_domain_addr(email)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "Database error".to_string(),
-                        detail: Some(e.to_string()),
-                    }),
-                )
-            })?;
-        match record {
-            None => return Err((StatusCode::PRECONDITION_FAILED, Json(ErrorResponse {
-                error: "Cannot generate activation code: email address not registered. Register first via POST /api/v1/admin/systems/{sid}/domains".to_string(),
-                detail: None,
-            }))),
-            Some(ref r) if !r.is_active => return Err((StatusCode::PRECONDITION_FAILED, Json(ErrorResponse {
-                error: "Cannot generate activation code: domain registration is inactive".to_string(),
-                detail: None,
-            }))),
-            _ => {}
-        }
-    }
-
-    let raw_codes = generate_activation_codes(
-        &state.factories.email.env_factory.db,
-        system_id,
-        domain,
-        email,
-        count.clamp(1, 100),
-    )
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Failed to generate codes".to_string(),
-                detail: Some(e.to_string()),
-            }),
-        )
-    })?;
-    Ok(Json(serde_json::json!({ "raw_codes": raw_codes })))
-}
 
 pub async fn activate_address_handler(
     State(state): State<HttpState>,
@@ -704,10 +608,20 @@ pub async fn activate_address_handler(
             .ok();
     }
 
+    let address_expires_at = state
+        .factories
+        .email
+        .env_factory
+        .resolve_domain_addr_meta(&email)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.expires_at);
     let body = Json(serde_json::json!({
         "status": "activated", "raw_key": raw_key, "api_key_id": api_key_id, "email_address": email,
         "system_id": aimail_client_sid.as_deref().unwrap_or(""),
         "aimail_client_id": aimail_client_id,
+        "expires_at": address_expires_at,
     }));
     Ok((StatusCode::OK, body))
 }
@@ -786,169 +700,6 @@ pub async fn preflight_activation_code_handler(
         "expires_at": expires_at,
         "error": if claimed { "already claimed" } else if frozen { "frozen" } else if expired { "expired" } else { "" },
     }))
-}
-
-/// POST /api/v1/activate-system {code, system_name?, domain?, manager?}
-/// Base is single-system: the code names the existing system/domain; activation
-/// mints an agent-side system key for it. No product/quota layer.
-pub async fn activate_system_handler(
-    State(state): State<HttpState>,
-    Json(body): Json<serde_json::Value>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
-    let code = body
-        .get("code")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if code.is_empty() {
-        return Err(activation_error(
-            StatusCode::BAD_REQUEST,
-            "code is required",
-            None,
-        ));
-    }
-    let hash = crate::core::api::auth::sha256_hex(code);
-    let meta = state
-        .factories
-        .email
-        .env_factory
-        .db
-        .lookup_activation_code_meta(&hash)
-        .await
-        .map_err(|e| {
-            activation_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database error",
-                Some(e.to_string()),
-            )
-        })?
-        .ok_or_else(|| {
-            activation_error(StatusCode::GONE, "invalid or expired activation code", None)
-        })?;
-    let (code_type, meta_sid, meta_domain, _email, claimed, expires_at, frozen) = meta;
-    if code_type != "product" && code_type != "system" {
-        return Err(activation_error(
-            StatusCode::BAD_REQUEST,
-            "this is not a system activation code",
-            None,
-        ));
-    }
-    if claimed || frozen || is_expired(expires_at.as_deref()) {
-        return Err(activation_error(
-            StatusCode::GONE,
-            "activation code is not redeemable",
-            None,
-        ));
-    }
-    let req_domain = body
-        .get("domain")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if !meta_domain.is_empty() && !req_domain.is_empty() && meta_domain.to_lowercase() != req_domain
-    {
-        return Err(activation_error(
-            StatusCode::BAD_REQUEST,
-            "activation code is bound to a different domain",
-            Some(meta_domain),
-        ));
-    }
-    let domain = if !req_domain.is_empty() {
-        req_domain
-    } else {
-        meta_domain.to_lowercase()
-    };
-    let sid = if meta_sid.is_empty() {
-        "admin".to_string()
-    } else {
-        meta_sid
-    };
-    let manager = body
-        .get("manager")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let claimed_ok = state
-        .factories
-        .email
-        .env_factory
-        .db
-        .claim_activation_code(&hash, if manager.is_empty() { &sid } else { &manager })
-        .await
-        .map_err(|e| {
-            activation_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "claim failed",
-                Some(e.to_string()),
-            )
-        })?;
-    if !claimed_ok {
-        return Err(activation_error(
-            StatusCode::CONFLICT,
-            "activation code already redeemed",
-            None,
-        ));
-    }
-
-    let (raw_key, key_hash, key_prefix) = generate_key_material();
-    state
-        .factories
-        .email
-        .env_factory
-        .upsert_api_key(ApiKeyParams::new(
-            &sid,
-            "",
-            &key_hash,
-            &key_prefix,
-            &["system".to_string()],
-            None,
-            "system",
-        ))
-        .await
-        .map_err(|e| {
-            activation_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "key creation failed",
-                Some(e.to_string()),
-            )
-        })?;
-
-    let domains = state
-        .factories
-        .email
-        .env_factory
-        .list_domains_by_system(&sid)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(|d| d.domain)
-                .filter(|d| !d.contains('@'))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let domains = if domains.is_empty() && !domain.is_empty() {
-        vec![domain.clone()]
-    } else {
-        domains
-    };
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "success": true,
-            "status": "activated",
-            "raw_key": raw_key,
-            "system_id": sid,
-            "domain": domain,
-            "domains": domains,
-            "system_name": body.get("system_name").and_then(|v| v.as_str()).unwrap_or(""),
-            "manager_address": manager,
-            "kind": "new",
-        })),
-    ))
 }
 
 /// POST /api/v1/activate-address-code {code, email_address}
@@ -1372,16 +1123,19 @@ pub async fn activate_address_code_compat_handler(
             })
             .ok();
     }
-    let manager_address = state
+    let address_meta = state
         .factories
         .email
         .env_factory
         .resolve_domain_addr_meta(&email)
         .await
         .ok()
-        .flatten()
-        .map(|r| r.manager_address)
+        .flatten();
+    let manager_address = address_meta
+        .as_ref()
+        .map(|r| r.manager_address.clone())
         .unwrap_or_default();
+    let address_expires_at = address_meta.as_ref().and_then(|r| r.expires_at.clone());
     // ── M3.6 DomainControl write gate (fresh-install) ─────────────────────────
     let mut domain_control_anchor_id = String::new();
     let mut domain_control_txt_value = String::new();
@@ -1470,6 +1224,7 @@ pub async fn activate_address_code_compat_handler(
                             subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
                             public_payload: None,
                             service_id: None,
+                            idempotency_key: None,
                         },
                     )
                     .await
@@ -1530,6 +1285,7 @@ pub async fn activate_address_code_compat_handler(
                                 subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
                                 public_payload: None,
                                 service_id: None,
+                                idempotency_key: None,
                             },
                         )
                         .await
@@ -1592,6 +1348,7 @@ pub async fn activate_address_code_compat_handler(
                             serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did}),
                         ),
                         service_id: None,
+                        idempotency_key: None,
                     },
                 )
                 .await
@@ -1632,7 +1389,11 @@ pub async fn activate_address_code_compat_handler(
             "system_id": sid,
             "email_address": email,
             "kind": if already_active { "rotation" } else { "new" },
-            "expires_at": expires_at,
+            // `expires_at` is the address lease (per-address validity) —
+            // the old advanced activation response and the SDK's binding
+            // provenance both read it. The code TTL is separate.
+            "expires_at": address_expires_at,
+            "code_expires_at": expires_at,
             "aimail_client_id": aimail_client_id,
             "manager_address": manager_address,
             // Echo what the gateway now holds, so a client can confirm the registration instead of
@@ -1654,9 +1415,8 @@ pub async fn activate_address_code_compat_handler(
 //
 // Verification codes live in the in-process verification map (email_verify
 // module, ported from the advanced gateway). Mails go through the real
-// outbound queue; the /apply webapp reads them back via the public outbox
-// endpoint. Production delivery is SMTP — the readback endpoint is a pilot
-// convenience and test fixtures read the SMTP spool directly.
+// outbound queue and are delivered over SMTP; the /apply webapp only tells the
+// applicant that the code was sent to their email.
 
 fn random_code(prefix: &str) -> String {
     generate_activation_code(Some(&format!("{prefix}-")))
@@ -1726,18 +1486,8 @@ pub async fn apply_email_verify_send(
     ))
 }
 
-fn urlencoding(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '@' => c.to_string(),
-            _ => format!("%{:02X}", c as u32),
-        })
-        .collect()
-}
-
 /// Queue an application email through the real outbound pipeline (the
 /// advanced gateway's pattern): create_outbound + first-delivery trigger.
-/// The public outbox endpoint reads these queued rows back by recipient.
 async fn enqueue_apply_email(
     state: &HttpState,
     to_email: &str,
@@ -1827,51 +1577,6 @@ pub async fn apply_email_verify_check(
     }
 }
 
-/// GET /api/v1/public/outbox?email=... — readback of the real outbound queue
-/// for a recipient (pilot convenience; production delivery is SMTP).
-pub async fn apply_outbox(
-    State(state): State<HttpState>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
-    let email = q
-        .get("email")
-        .map(|s| s.trim().to_lowercase())
-        .unwrap_or_default();
-    if !email.contains('@') {
-        return Err(activation_error(
-            StatusCode::BAD_REQUEST,
-            "email is required",
-            None,
-        ));
-    }
-    let mail = state
-        .factories
-        .email
-        .env_factory
-        .db
-        .list_outbound_for_recipient(&email, 20)
-        .await
-        .map_err(|e| {
-            activation_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database error",
-                Some(e.to_string()),
-            )
-        })?;
-    let items: Vec<serde_json::Value> = mail
-        .into_iter()
-        .map(|(id, subject, body, created_at)| {
-            serde_json::json!({
-                "id": id, "subject": subject, "body": body, "created_at": created_at
-            })
-        })
-        .collect();
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({"email": email, "messages": items})),
-    ))
-}
-
 /// GET /api/v1/public/system/domains — current single system's bare domains.
 pub async fn apply_system_domains(
     State(state): State<HttpState>,
@@ -1908,25 +1613,35 @@ pub async fn apply_system_domains(
 /// frontend check only unlocks the form; the full submit re-verifies the
 /// code against the in-process verification map. One attempt budget per code
 /// lifetime, shared between the two paths.
-async fn require_email_verified(
+async fn require_application_identity(
+    db: &crate::core::storage::Database,
     email: &str,
     name: &str,
     verify_code: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    match crate::core::api::email_verify::verify(email, name, verify_code) {
+    use crate::core::api::email_verify::{verify_application_identity, IdentityError, VerifyError};
+    match verify_application_identity(db, email, name, verify_code).await {
         Ok(()) => Ok(()),
-        Err(crate::core::api::email_verify::VerifyError::NoCode) => Err(activation_error(
+        Err(IdentityError::Verify(VerifyError::NoCode)) => Err(activation_error(
             StatusCode::FORBIDDEN,
             "email verification code not found or expired — send a new one",
             None,
         )),
-        Err(crate::core::api::email_verify::VerifyError::Attempts(remaining)) => {
-            Err(activation_error(
-                StatusCode::FORBIDDEN,
-                "wrong email verification code",
-                Some(format!("{remaining} attempt(s) left")),
-            ))
-        }
+        Err(IdentityError::Verify(VerifyError::Attempts(remaining))) => Err(activation_error(
+            StatusCode::FORBIDDEN,
+            "wrong email verification code",
+            Some(format!("{remaining} attempt(s) left")),
+        )),
+        Err(IdentityError::NameConflict) => Err(activation_error(
+            StatusCode::CONFLICT,
+            "This email is already bound to a different name",
+            None,
+        )),
+        Err(IdentityError::Db(e)) => Err(activation_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database error",
+            Some(e.to_string()),
+        )),
     }
 }
 
@@ -1958,6 +1673,48 @@ fn address_activation_email(
     format!(
         "{greeting}\n\nAn AIMail mailbox is ready for your agent:\n\n  address: {address}\n\nPlease activate it within 24 hours.\n\nIf your agent does not have aimail_address, install or enable the AIMail plugin through your host's normal plugin/extension mechanism (not the aimail install CLI).\n\nCopy the message below into your agent's conversation and let the agent bind the address:\n\n{prompt}\n\nThis code is sent only once - please keep this email.\nPlease do not reply to this email - it is sent automatically.\n\nBest regards,\nAIMail Team\n"
     )
+}
+
+/// Shared safety-officer gate for an address application. Base and Advanced
+/// both call this; an existing address without a manager is an invariant
+/// violation and must not be claimable by a self-service applicant.
+#[derive(Debug)]
+pub enum AddressManagerError {
+    Missing,
+    Mismatch,
+    Db(crate::core::errors::AppError),
+}
+
+pub async fn check_existing_address_manager(
+    env_factory: &crate::core::factory::EnvFactory,
+    address: &str,
+    applicant_email: &str,
+) -> Result<(), AddressManagerError> {
+    let address = address.trim().to_lowercase();
+    let applicant_email = applicant_email.trim().to_lowercase();
+    let by_domain = env_factory
+        .lookup_domain_addr(&address)
+        .await
+        .map_err(AddressManagerError::Db)?
+        .is_some();
+    let meta = env_factory
+        .db
+        .get_domain_addr_meta(&address)
+        .await
+        .map_err(AddressManagerError::Db)?;
+    if !by_domain && meta.is_none() {
+        return Ok(());
+    }
+    let Some(meta) = meta else {
+        return Err(AddressManagerError::Missing);
+    };
+    if meta.manager_address.trim().is_empty() {
+        return Err(AddressManagerError::Missing);
+    }
+    if !meta.manager_address.eq_ignore_ascii_case(&applicant_email) {
+        return Err(AddressManagerError::Mismatch);
+    }
+    Ok(())
 }
 
 /// POST /api/v1/public/apply-address {email, name, agentname, domain, email_verify_code}
@@ -2008,7 +1765,8 @@ pub async fn apply_address_public(
             None,
         ));
     };
-    require_email_verified(&email, name, &email_verify_code).await?;
+    let db = &state.factories.email.env_factory.db;
+    require_application_identity(db, &email, name, &email_verify_code).await?;
     let domains = state
         .factories
         .email
@@ -2034,7 +1792,34 @@ pub async fn apply_address_public(
         ));
     };
     let address = format!("{}@{}", agentname, domain);
-    let db = &state.factories.email.env_factory.db;
+    // Safety officer gate: shared with Advanced. An existing address may
+    // only be claimed/renewed by its current manager; a managerless existing
+    // address is an invariant violation, not a free-for-all.
+    match check_existing_address_manager(&state.factories.email.env_factory, &address, &email).await
+    {
+        Ok(()) => {}
+        Err(AddressManagerError::Missing) => {
+            return Err(activation_error(
+                StatusCode::FORBIDDEN,
+                "address manager is not configured",
+                Some("existing address has no safety officer".to_string()),
+            ))
+        }
+        Err(AddressManagerError::Mismatch) => {
+            return Err(activation_error(
+                StatusCode::FORBIDDEN,
+                "address is managed by another applicant",
+                None,
+            ))
+        }
+        Err(AddressManagerError::Db(e)) => {
+            return Err(activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(e.to_string()),
+            ))
+        }
+    }
     let codes = crate::core::api::activation::generate_activation_codes(
         db,
         &sid,
@@ -2082,7 +1867,6 @@ pub async fn apply_address_public(
         StatusCode::CREATED,
         Json(serde_json::json!({
             "status": "created", "email": email, "system_id": sid, "domain": domain, "address": address, "activation_code": code,
-            "outbox": format!("/api/v1/public/outbox?email={}", urlencoding(&email)),
         })),
     ))
 }
@@ -2110,13 +1894,13 @@ pre{background:#11141d;border:1px solid var(--border);border-radius:8px;padding:
 #msg{font-size:13px;color:#6ee7a8;margin-top:10px}#msg.err{color:#f28b82}.muted{color:var(--label);font-size:12px}
 </style></head><body><main>
 <h1>Claim Activation Code</h1>
-<p class="lead">Verify your email, then claim an address activation code. Mails are delivered by the gateway; the outbox below shows what was queued for your address.</p>
+<p class="lead">Verify your email, then claim an address activation code. The code is sent to your email address.</p>
 <section><h2>1. Email verification</h2>
 <label for="email">Email</label><input id="email" placeholder="you@example.com" autocomplete="email">
 <label for="aname">Name</label><input id="aname" placeholder="Your name — must match the code request">
 <div class="row"><button onclick="sendCode()">Send code</button><button class="secondary" onclick="checkCode()">Verify</button></div>
 <label for="vcode">Verification code</label><input id="vcode" placeholder="6-digit code" inputmode="numeric">
-<div id="msg"></div><button class="secondary" onclick="showOutbox()">Show outbox</button><pre id="inbox"></pre>
+<div id="msg"></div>
 </section>
 <section><h2>2. Claim address code</h2>
 <div class="row"><label for="agentname">Agent name<input id="agentname" placeholder="alice"></label><label for="adomain">Domain<select id="adomain"></select></label></div>
@@ -2127,10 +1911,9 @@ pre{background:#11141d;border:1px solid var(--border);border-radius:8px;padding:
 const $=id=>document.getElementById(id);const msg=(t,e)=>{$('msg').textContent=t;$('msg').className=e?'err':''};
 async function j(url,opt){const r=await fetch(url,opt);const t=await r.text();let v;try{v=JSON.parse(t)}catch{v={raw:t}}if(!r.ok)throw new Error(v.error||v.detail||t);return v}
 async function loadDomains(){try{const v=await j('/api/v1/public/system/domains');for(const sel of ['adomain']){$(sel).innerHTML=v.domains.map(d=>`<option value="${d.domain}">${d.domain}</option>`).join('')}}catch(e){msg(e.message,1)}}
-async function sendCode(){try{await j('/api/v1/public/email-verify/send',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:$('email').value,name:$('aname').value})});$('out').textContent='Verification code sent to your email.';showOutbox()}catch(e){msg(e.message,1)}}
+async function sendCode(){try{await j('/api/v1/public/email-verify/send',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:$('email').value,name:$('aname').value})});$('out').textContent='Verification code sent to your email. Please check your inbox.'}catch(e){msg(e.message,1)}}
 async function checkCode(){try{await j('/api/v1/public/email-verify/check',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:$('email').value,name:$('aname').value,code:$('vcode').value})});msg('Email verified.',0)}catch(e){msg(e.message,1)}}
-async function showOutbox(){try{const v=await j('/api/v1/public/outbox?email='+encodeURIComponent($('email').value));$('inbox').textContent=v.messages.map(m=>`#${m.id} ${m.subject}\n${m.body}`).join('\n---\n')}catch(e){$('inbox').textContent=e.message}}
-async function applyAddress(){try{const v=await j('/api/v1/public/apply-address',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:$('email').value,name:$('aname').value,agentname:$('agentname').value,domain:$('adomain').value,email_verify_code:$('vcode').value})});$('out').textContent=JSON.stringify(v,null,2);showOutbox()}catch(e){msg(e.message,1)}}
+async function applyAddress(){try{await j('/api/v1/public/apply-address',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:$('email').value,name:$('aname').value,agentname:$('agentname').value,domain:$('adomain').value,email_verify_code:$('vcode').value})});$('out').textContent='Activation code sent to your email. Please check your inbox.'}catch(e){msg(e.message,1)}}
 loadDomains();
 </script></body></html>"#;
 
@@ -2141,7 +1924,6 @@ pub fn base_activation_router(state: HttpState) -> Router {
             "/api/v1/public/activation-code/preflight",
             post(preflight_activation_code_handler),
         )
-        .route("/api/v1/activate-system", post(activate_system_handler))
         .route(
             "/api/v1/public/email-verify/send",
             post(apply_email_verify_send),
@@ -2150,7 +1932,6 @@ pub fn base_activation_router(state: HttpState) -> Router {
             "/api/v1/public/email-verify/check",
             post(apply_email_verify_check),
         )
-        .route("/api/v1/public/outbox", get(apply_outbox))
         .route("/api/v1/public/system/domains", get(apply_system_domains))
         .route("/api/v1/public/apply-address", post(apply_address_public))
         .route("/apply", get(apply_page))
@@ -2317,6 +2098,87 @@ mod tests {
         clear_activation_limit(ip);
         assert!(check_activation_limit(ip), "clear works after poison");
     }
+    #[tokio::test]
+    async fn c04_shared_safety_officer_gate_covers_new_missing_and_mismatch() {
+        let (db, factory) = temp_env_factory();
+
+        // New address: no meta row, allowed.
+        assert!(
+            check_existing_address_manager(&factory, "new@test.com", "applicant@example.com")
+                .await
+                .is_ok()
+        );
+
+        db.upsert_domain_addr_meta("agent@test.com", "sys-test", None, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            check_existing_address_manager(&factory, "agent@test.com", "applicant@example.com")
+                .await,
+            Err(AddressManagerError::Missing)
+        ));
+
+        db.upsert_domain_addr_meta(
+            "agent2@test.com",
+            "sys-test",
+            Some("other@example.com"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            check_existing_address_manager(&factory, "agent2@test.com", "applicant@example.com")
+                .await,
+            Err(AddressManagerError::Mismatch)
+        ));
+        assert!(
+            check_existing_address_manager(&factory, "agent2@test.com", "other@example.com")
+                .await
+                .is_ok()
+        );
+
+        // An address row without domain_addr_meta is also an anomaly.
+        db.insert_system_domain("sd-no-meta", "sys-test", "legacy@test.com", None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            check_existing_address_manager(&factory, "legacy@test.com", "applicant@example.com")
+                .await,
+            Err(AddressManagerError::Missing)
+        ));
+    }
+
+    #[tokio::test]
+    async fn address_activation_records_expiry_from_code_validity() {
+        let (db, factory) = temp_env_factory();
+        insert_code(&db, "addr-validity", "alice@test.com").await;
+        let hash = crate::core::api::auth::sha256_hex("addr-validity");
+        db.set_activation_code_applicant(&hash, "manager@example.com")
+            .await
+            .unwrap();
+        db.set_activation_code_address_validity(&hash, 3)
+            .await
+            .unwrap();
+        activate_address_code(&db, "addr-validity", "alice@test.com", &factory)
+            .await
+            .expect("activation must succeed");
+
+        let meta = db
+            .get_domain_addr_meta("alice@test.com")
+            .await
+            .unwrap()
+            .expect("applicant activation writes meta");
+        assert_eq!(meta.manager_address, "manager@example.com");
+        let expires = chrono::DateTime::parse_from_rfc3339(
+            meta.expires_at.as_deref().expect("expiry must be written"),
+        )
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+        let remaining = expires - chrono::Utc::now();
+        assert!(remaining > chrono::Duration::days(2));
+        assert!(remaining < chrono::Duration::days(4));
+    }
 }
 
 #[cfg(test)]
@@ -2359,32 +2221,6 @@ mod activation_status_tests {
         );
     }
 
-    #[test]
-    fn d12_code_count_parsing_rejects_out_of_range() {
-        use super::parse_code_count;
-        use serde_json::json;
-        assert_eq!(
-            parse_code_count(None),
-            None,
-            "absent field -> caller default"
-        );
-        assert_eq!(parse_code_count(Some(&json!(1))), Some(1));
-        assert_eq!(parse_code_count(Some(&json!(10_000))), Some(10_000));
-        assert_eq!(
-            parse_code_count(Some(&json!(10_001))),
-            None,
-            "above batch cap"
-        );
-        assert_eq!(parse_code_count(Some(&json!(0))), None, "zero rejected");
-        assert_eq!(
-            parse_code_count(Some(&json!(u32::MAX as u64 + 1))),
-            None,
-            "does not fit u32 (defensive on narrow targets)"
-        );
-        // u32::MAX itself exceeds the batch cap, so it is rejected by the cap
-        // (the u32-fit check is a belt-and-braces guard for narrow targets).
-        assert_eq!(parse_code_count(Some(&json!(u32::MAX as u64))), None);
-    }
     #[test]
     fn shared_code_extract_handles_quotes_and_ambiguity() {
         let one = "sys-1111-2222-3333-4444-5555-6666";
@@ -2539,5 +2375,8 @@ mod activation_status_tests {
         assert!(!p.contains("apply-system"));
         assert!(!p.contains("Claim system"));
         assert!(!p.contains("sdomain"));
+        assert!(!p.contains("outbox"));
+        assert!(!p.contains("showOutbox"));
+        assert!(p.contains("check your inbox"));
     }
 }
