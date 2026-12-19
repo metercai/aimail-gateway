@@ -140,12 +140,9 @@ pub fn precheck_mime_with_limits(
             continue;
         };
         let mut ix_boundary_end = ix_body_end + boundary.len();
-        loop {
-            // mailparse: find the newline ending the boundary line, then the
-            // part runs until the next boundary line (or end of message).
-            let Some(nl) = find_from_u8(part, ix_boundary_end, b"\n") else {
-                break;
-            };
+        // mailparse: find the newline ending the boundary line, then the
+        // part runs until the next boundary line (or end of message).
+        while let Some(nl) = find_from_u8(part, ix_boundary_end, b"\n") {
             let ix_part_start = nl + 1;
             let ix_part_end = find_from_u8_line_prefix(part, ix_part_start, boundary.as_bytes())
                 .unwrap_or(part.len());

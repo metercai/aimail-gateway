@@ -781,10 +781,8 @@ fn check_domain_access<C: Credential + ?Sized>(
         // relation checked by the caller; it is not address/domain authority.
         "agent_admin" => {}
         // Agent: exact own address only.
-        "agent" => {
-            if !key.email_address().is_empty() && key.email_address() == target {
-                return Ok(());
-            }
+        "agent" if !key.email_address().is_empty() && key.email_address() == target => {
+            return Ok(());
         }
         _ => {}
     }
@@ -858,10 +856,8 @@ pub fn check_whitelist_access<C: Credential + ?Sized>(
                 return Ok(());
             }
         }
-        "agent" => {
-            if is_agent_scope(key) && key.email_address() == domain_addr {
-                return Ok(());
-            }
+        "agent" if is_agent_scope(key) && key.email_address() == domain_addr => {
+            return Ok(());
         }
         _ => {}
     }
@@ -1040,11 +1036,11 @@ mod tests {
     use crate::core::storage::ApiKeyRecord;
 
     fn key(system_id: &str, email: &str, scopes: &[&str]) -> ApiKeyRecord {
-        let category = if scopes.iter().any(|s| *s == "platform") {
+        let category = if scopes.contains(&"platform") {
             "platform"
-        } else if scopes.iter().any(|s| *s == "system") {
+        } else if scopes.contains(&"system") {
             "system"
-        } else if scopes.iter().any(|s| *s == "agent_admin") {
+        } else if scopes.contains(&"agent_admin") {
             "agent_admin"
         } else {
             "agent"
