@@ -21,11 +21,19 @@ pub struct Server {
     metrics: Arc<Metrics>,
     /// Activation code encryption key.
     pub base_key: std::sync::OnceLock<[u8; 32]>,
+    /// ServiceDID loaded before the database was opened. Passed to the anchor
+    /// source so it does not have to reopen/bootstrap the identity.
+    service_did: Option<String>,
 }
 
 impl Server {
     /// Create a new server instance.
-    pub fn new(config: Config, db_path: PathBuf, db_key: Option<&str>) -> AppResult<Self> {
+    pub fn new(
+        config: Config,
+        db_path: PathBuf,
+        db_key: Option<&str>,
+        service_did: Option<String>,
+    ) -> AppResult<Self> {
         info!(db_path = ?db_path, "Opening database");
 
         if db_key.is_some() {
@@ -46,6 +54,7 @@ impl Server {
             db,
             metrics,
             base_key: std::sync::OnceLock::new(),
+            service_did,
         })
     }
 
@@ -131,6 +140,7 @@ impl Server {
         let db = self.db;
         let metrics = self.metrics;
         let config = self.config;
+        let service_did = self.service_did;
 
         let endpoint = aimail_base::core::server::api_endpoint_url(&config);
         info!(%endpoint, "HTTP API endpoint");
@@ -151,7 +161,9 @@ impl Server {
             Arc::new(aimail_base::base::strategy::BaseSystemStore);
 
         let dns_resolver = aimail_base::core::server::create_dns_resolver(&config)?;
-        let anchor_client = aimail_base::core::anchor::from_config(&config.chain_anchor)?;
+        let anchor_client =
+            aimail_base::core::anchor::from_config(&config.chain_anchor, service_did.as_deref())
+                .await?;
         let mut factories =
             aimail_base::core::email::factory::MailFactories::new_with_signature_auth(
                 db_arc.clone(),

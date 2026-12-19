@@ -199,7 +199,7 @@ hostname = "mail.example.com"           # 必填：EHLO/PTR 名，须与 VPS 的
 # readying_stuck_secs = 30
 
 [storage]
-path = "./data"
+path = "/data"
 # pool_size = 25
 # encryption = false                    # SQLCipher 页级加密；DB 密钥由 ServiceDID 派生
 # admin_key_file = "/etc/aimail/admin.key"   # ServiceDID 派生的 admin Bearer 叶子
@@ -232,6 +232,24 @@ Agent/地址请求使用地址 DID（`X-Aimail-*` / `AIMail-HttpSig-v1`）。管
 HMAC-SHA256（方法/路径/时间戳/正文），明文 Key 不过网，旧的 `X-Api-Key` 头已不再接受。
 base 只保留启动自举的 admin/system key、自身轮换（`POST /api/v1/key/rotate`）和 `/whoami`；
 管理面 API key CRUD 由 advanced 版提供。完整权限矩阵见 [PERMISSIONS.md](./PERMISSIONS.md)。
+
+### ServiceDID 与 EmailBindingVC
+
+ServiceDID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 与 system key 都由它派生。
+开启 `[chain_anchor]` 时，`controller_did`、`operator_key`、`participant_did_key`、
+`service_id`、`service_did_key` 与 `attestation_trust_root` 均为必填。托管身份状态写入
+`<key_vault_path>/gateway-service.self-identity.json`（Advanced 使用 `advanced-` 前缀）；
+未显式配置 chain-anchor KeyVault 时，状态与回退 KeyVault 位于 `<storage>` 下的
+`service-identity-keys/`。state 文件是 0600 元数据，信任根仍是 KeyVault。状态丢失但
+密钥材料仍在时，网关失败关闭，不会自动生成替代身份。每个 ServiceDID/state 目录只应有一个
+活跃网关实例，生产环境所有身份、密码、VC 钱包与数据库路径都应配置为绝对路径或持久卷。
+
+对于每个新建的 mail-signing EmailBinding 事实锚，网关签发一个 `EmailBindingVC`，并在激活、
+`/api/v1/did/bindings` 与 `/api/v1/did/bindings/renew` 的 mail-signing 响应中内联返回字段
+`email_binding_vc`。VC 的 `credentialStatus.anchorId` 指向 chain-owner 中的事实锚；chain-owner
+只保存该锚。AIMail 将 VC 保存到本地凭证库，用于 R2，并通过网关的 attested anchor 接口校验
+锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
+没有 host `did:web` resolver。
 
 ### 环境变量覆盖
 

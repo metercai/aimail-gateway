@@ -213,7 +213,7 @@ hostname = "mail.example.com"           # Required: EHLO/PTR name, must match th
 # readying_stuck_secs = 30
 
 [storage]
-path = "./data"
+path = "/data"
 # pool_size = 25
 # encryption = false                    # SQLCipher page encryption; DB key derived from ServiceDID
 # admin_key_file = "/etc/aimail/admin.key"   # ServiceDID-derived admin Bearer leaf
@@ -249,6 +249,32 @@ timestamp and body — the raw key never crosses the wire, and the old
 admin/system keys, self-rotation (`POST /api/v1/key/rotate`) and `/whoami`;
 the management API-key CRUD is served by the advanced edition. The full
 actor/target permission matrix is in [PERMISSIONS.md](./PERMISSIONS.md).
+
+### ServiceDID and EmailBindingVC
+
+The ServiceDID is the sole runtime root: the DB, seal, activation-code, admin and
+system keys are all derived from it. With `[chain_anchor]` enabled, all of
+`controller_did`, `operator_key`, `participant_did_key`, `service_id`,
+`service_did_key` and `attestation_trust_root` are required. The managed identity
+state is written to `<key_vault_path>/gateway-service.self-identity.json` (the
+`advanced-` prefix is used by Advanced); without an explicit chain-anchor vault
+it lives under `<storage>` with the fallback keystore at
+`<storage>/service-identity-keys/`. These state files are 0600 metadata, while
+the keystore remains the trust root. If the state is lost while key material is
+still present the gateway fails closed and does not mint a replacement identity.
+Run one active gateway instance per ServiceDID/state directory and use absolute,
+persistent paths or volumes for all identity, password, VC-wallet and database
+paths.
+
+The gateway issues an `EmailBindingVC` for each new mail-signing EmailBinding
+fact anchor and returns it inline as `email_binding_vc` in the activation
+response and in mail-signing `/api/v1/did/bindings` and
+`/api/v1/did/bindings/renew` responses. The VC's `credentialStatus.anchorId`
+references the chain-owner anchor; chain-owner stores only that anchor. AIMail
+saves the VC in its local credential store and uses it for R2, checking the
+anchor through the gateway's attested anchor endpoint. Use a `did:key`
+IssuerDID as `controller_did` for AIMail delivery: AIMail's did-sdk has no
+host `did:web` resolver.
 
 ### Environment Variable Overrides
 

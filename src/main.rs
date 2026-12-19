@@ -129,7 +129,12 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
     let storage_dir = config.storage.path.clone();
     let db_path_owned = db_path.clone();
 
-    let server = server::Server::new(config, db_path, db_key.as_deref())?;
+    let server = server::Server::new(
+        config,
+        db_path,
+        db_key.as_deref(),
+        Some(service_identity.service_did.clone()),
+    )?;
     let _ = server.base_key.set(root_keys.code_key);
 
     // Provision admin/system API Bearer leaves from the ServiceDID root.

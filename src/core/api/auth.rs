@@ -486,10 +486,11 @@ async fn did_auth_layer(
     if binding.0 != "api-access" {
         return unauthorized("did_unbound: wrong binding purpose");
     }
-    let address_meta = match env_factory.db.get_domain_addr_meta(&verified.address).await {
-        Ok(meta) => meta,
-        Err(_) => None,
-    };
+    let address_meta: Option<crate::core::storage::DomainAddrMetaRecord> = env_factory
+        .db
+        .get_domain_addr_meta(&verified.address)
+        .await
+        .unwrap_or_default();
     if let Some(meta) = address_meta.as_ref() {
         if address_expiry_passed(meta.expires_at.as_deref()) {
             return unauthorized("address_expired");

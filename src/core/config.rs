@@ -628,6 +628,41 @@ impl Config {
                     .to_string(),
             );
         }
+        if self.chain_anchor.enabled {
+            for (field, value) in [
+                ("controller_did", self.chain_anchor.controller_did.as_str()),
+                ("operator_key", self.chain_anchor.operator_key.as_str()),
+                (
+                    "participant_did_key",
+                    self.chain_anchor.participant_did_key.as_str(),
+                ),
+                ("service_id", self.chain_anchor.service_id.as_str()),
+                (
+                    "service_did_key",
+                    self.chain_anchor.service_did_key.as_str(),
+                ),
+                ("endpoint", self.chain_anchor.endpoint.as_str()),
+            ] {
+                if value.trim().is_empty() {
+                    errors.push(format!(
+                        "chain_anchor.{field} is required when [chain_anchor].enabled = true"
+                    ));
+                }
+            }
+            if self
+                .chain_anchor
+                .attestation_trust_root
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                errors.push(
+                    "chain_anchor.attestation_trust_root is required when [chain_anchor].enabled = true"
+                        .to_string(),
+                );
+            }
+        }
         if self.smtp.max_connections == 0 {
             errors.push("smtp.max_connections must be > 0".to_string());
         }
@@ -1256,6 +1291,13 @@ mod tests {
         config.m3.fresh_install = true;
         assert!(config.validate().is_err());
         config.chain_anchor.enabled = true;
+        config.chain_anchor.endpoint = "http://127.0.0.1:18080".into();
+        config.chain_anchor.controller_did = "did:key:test".into();
+        config.chain_anchor.operator_key = "chain-account/test".into();
+        config.chain_anchor.participant_did_key = "issuer-did/test".into();
+        config.chain_anchor.service_id = "service:test".into();
+        config.chain_anchor.service_did_key = "service-did/test".into();
+        config.chain_anchor.attestation_trust_root = Some("did:key:test".into());
         if let Err(error) = config.validate() {
             panic!("unexpected config error: {error}");
         }

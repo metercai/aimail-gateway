@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
+use crate::core::binding_vc::EmailBindingVcIssuer;
 use async_trait::async_trait;
-use chain_sdk::keyvault_core::{KeyId, KeyNamespace, PublicKey};
 use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
     AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor, ChainSdk,
     ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys,
-    ParticipantConfig, SdkRole,
+    ParticipantConfig, SdkRole, VerifiableCredential,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -68,11 +68,29 @@ pub trait AnchorSource: Send + Sync {
             "anchor source does not implement subject-scoped listing".into(),
         ))
     }
+
+    /// Issue the EmailBindingVC for a gateway-created EmailBinding fact anchor.
+    ///
+    /// The default keeps lightweight test/embedding anchor sources usable. The
+    /// production chain-sdk source overrides it and returns the signed VC.
+    async fn issue_email_binding_vc(
+        &self,
+        subject_did: &str,
+        email: &str,
+        anchor_id: &str,
+    ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
+        let _ = (subject_did, email, anchor_id);
+        Ok(None)
+    }
 }
 
-/// Build the gateway anchor client from `[chain_anchor]`.
-pub fn from_config(
+/// Build the gateway anchor client from `[chain_anchor]` and the resolved ServiceDID.
+///
+/// The node's runtime ServiceDID is passed in from `ServiceIdentity::load` so this
+/// function never opens a second identity manager and never blocks on keystore I/O.
+pub async fn from_config(
     config: &crate::core::config::ChainAnchorConfig,
+    service_did: Option<&str>,
 ) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
     if !config.enabled {
         return Ok(None);
@@ -119,39 +137,38 @@ pub fn from_config(
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
     let sdk = build_centralized_chain_sdk_with_vault(&sdk_config, vault.clone())
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
-    let service_did = if config.service_did_key.trim().is_empty() {
-        None
-    } else {
-        // The ServiceDID lifecycle/state is owned by `core::service_identity`
-        // (LocalServiceIdentity). This anchor client only needs the public DID
-        // of the configured active key; reading it from the same host KeyVault
-        // avoids maintaining a second identity state store here.
-        let key = KeyId(config.service_did_key.trim().to_string());
-        if key.namespace() != Some(KeyNamespace::ServiceDid) {
-            return Err(crate::core::errors::AppError::Config(format!(
-                "service_did_key {} is not in the service-did namespace",
-                config.service_did_key
-            )));
-        }
-        let public = futures_executor::block_on(vault.public_key(&key)).map_err(|error| {
-            crate::core::errors::AppError::Config(format!(
-                "service_did_key {} could not be loaded: {error}",
-                config.service_did_key
-            ))
+    let service_did = service_did
+        .map(str::trim)
+        .filter(|did| !did.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            crate::core::errors::AppError::Config(
+                "chain_anchor requires the resolved ServiceDID from the runtime identity bootstrap"
+                    .into(),
+            )
         })?;
-        let PublicKey::Ed25519(bytes) = public else {
-            return Err(crate::core::errors::AppError::Config(format!(
-                "service_did_key {} must be an Ed25519 service-did key",
-                config.service_did_key
-            )));
-        };
-        Some(chain_sdk::keyvault_core::crypto::encode_did_key(&bytes))
-    };
+    sdk.preflight().await.map_err(|error| {
+        crate::core::errors::AppError::Config(format!("chain_anchor preflight: {error}"))
+    })?;
+    if !config.controller_did.starts_with("did:key:") {
+        tracing::warn!(
+            operation = "email_binding_vc_issuer_did_web",
+            controller_did = %config.controller_did,
+            "EmailBindingVC delivery to AIMail currently requires a did:key issuer; \
+             did:web issuer proofs need a host DID resolver"
+        );
+    }
+    let vc_issuer = EmailBindingVcIssuer::new(
+        sdk.clone(),
+        config.service_id.clone(),
+        config.vc_storage_path.clone(),
+    );
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
         config.attestation_trust_root.clone(),
         config.service_id.clone(),
-        service_did,
+        Some(service_did),
+        vc_issuer,
     ))))
 }
 
@@ -189,6 +206,7 @@ pub struct ChainSdkAnchorClient {
     trust_root: Option<String>,
     service_id: String,
     service_did: Option<String>,
+    vc_issuer: EmailBindingVcIssuer,
 }
 
 impl ChainSdkAnchorClient {
@@ -200,12 +218,14 @@ impl ChainSdkAnchorClient {
         trust_root: Option<String>,
         service_id: String,
         service_did: Option<String>,
+        vc_issuer: EmailBindingVcIssuer,
     ) -> Self {
         Self {
             sdk,
             trust_root,
             service_id,
             service_did,
+            vc_issuer,
         }
     }
 
@@ -261,6 +281,18 @@ impl AnchorSource for ChainSdkAnchorClient {
         self.sdk.list_anchors_by_subject(subject, anchor_type).await
     }
 
+    async fn issue_email_binding_vc(
+        &self,
+        subject_did: &str,
+        email: &str,
+        anchor_id: &str,
+    ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
+        self.vc_issuer
+            .issue(subject_did, email, anchor_id)
+            .await
+            .map(Some)
+    }
+
     async fn get_anchor_attested(
         &self,
         anchor_id: &str,
@@ -279,19 +311,22 @@ mod tests {
     use super::*;
     use crate::core::config::ChainAnchorConfig;
 
-    #[test]
-    fn disabled_config_returns_no_client() {
+    #[tokio::test]
+    async fn disabled_config_returns_no_client() {
         let config = ChainAnchorConfig::default();
-        assert!(from_config(&config).unwrap().is_none());
+        assert!(from_config(&config, None).await.unwrap().is_none());
     }
 
-    #[test]
-    fn enabled_config_requires_identity_fields() {
+    #[tokio::test]
+    async fn enabled_config_requires_identity_fields() {
         let config = ChainAnchorConfig {
             enabled: true,
             ..Default::default()
         };
-        let error = from_config(&config).err().expect("config error");
+        let error = from_config(&config, None)
+            .await
+            .err()
+            .expect("config error");
         assert!(error.to_string().contains("controller_did"));
     }
 }

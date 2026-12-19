@@ -1,6 +1,7 @@
 pub mod anchor;
 pub mod api;
 pub mod authz;
+pub mod binding_vc;
 pub mod cli;
 pub mod client;
 pub mod config;

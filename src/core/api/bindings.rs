@@ -242,12 +242,36 @@ pub async fn enroll_did_binding(
         .find(|binding| binding.did == did)
         .map(|binding| binding.is_primary)
         .unwrap_or(false);
+    let email_binding_vc = if purpose == "mail-signing" {
+        client
+            .issue_email_binding_vc(&did, &address, &anchor_id)
+            .await
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::BAD_GATEWAY,
+                    "email_binding_vc_failed",
+                    &error.to_string(),
+                )
+            })?
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "email_binding_vc_serialization_failed",
+                    &error.to_string(),
+                )
+            })?
+    } else {
+        None
+    };
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,
         "purpose": purpose,
         "anchor_id": anchor_id,
         "is_primary": primary,
+        "email_binding_vc": email_binding_vc,
     })))
 }
 
@@ -401,6 +425,21 @@ pub async fn renew_binding(
                 &error.to_string(),
             )
         })?;
+    // A renewal replaces the active fact anchor. Invalidate the previous anchor
+    // before switching the DB row so an old VC cannot outlive the binding it
+    // replaces (AIMail R2 accepts any matching valid VC).
+    match client.revoke_anchor(&existing.anchor_id).await {
+        Ok(()) => {}
+        Err(chain_sdk::ChainSdkError::AnchorRevoked(_))
+        | Err(chain_sdk::ChainSdkError::AnchorNotFound(_)) => {}
+        Err(error) => {
+            return Err(binding_error(
+                StatusCode::BAD_GATEWAY,
+                "binding_previous_anchor_revoke_failed",
+                &error.to_string(),
+            ));
+        }
+    }
     let updated = db
         .update_did_binding_anchor(&did, &address, &purpose, &anchor_id)
         .await
@@ -418,6 +457,29 @@ pub async fn renew_binding(
             "no active binding for this DID",
         ));
     }
+    let email_binding_vc = if purpose == "mail-signing" {
+        client
+            .issue_email_binding_vc(&did, &address, &anchor_id)
+            .await
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::BAD_GATEWAY,
+                    "email_binding_vc_failed",
+                    &error.to_string(),
+                )
+            })?
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "email_binding_vc_serialization_failed",
+                    &error.to_string(),
+                )
+            })?
+    } else {
+        None
+    };
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,
@@ -425,6 +487,7 @@ pub async fn renew_binding(
         "anchor_id": anchor_id,
         "previous_anchor_id": existing.anchor_id,
         "valid_until": valid_until,
+        "email_binding_vc": email_binding_vc,
     })))
 }
 

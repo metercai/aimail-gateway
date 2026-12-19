@@ -145,10 +145,15 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         panic!("expected ed25519");
     };
     let issuer_did = encode_did_key(&public);
-    let service_did = futures_executor::block_on(
+    let service_did_key = futures_executor::block_on(
         keystore.generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519),
     )
     .unwrap();
+    let service_public = futures_executor::block_on(keystore.public_key(&service_did_key)).unwrap();
+    let PublicKey::Ed25519(service_public) = service_public else {
+        panic!("expected ed25519");
+    };
+    let service_did = encode_did_key(&service_public);
     let operator_local = operator
         .0
         .strip_prefix("chain-account/")
@@ -253,11 +258,12 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         allow_auto_generate_password: false,
         operator_key: operator.0.clone(),
         participant_did_key: issuer_key.0.clone(),
-        service_did_key: service_did.0.clone(),
+        service_did_key: service_did_key.0.clone(),
         vc_storage_path: dir.path().join("gateway-vc"),
         attestation_trust_root: Some(trust_root),
     };
-    let source = from_config(&gateway_config)
+    let source = from_config(&gateway_config, Some(&service_did))
+        .await
         .unwrap()
         .expect("gateway anchor client");
     assert_eq!(source.service_id(), Some("service:test"));
@@ -609,6 +615,72 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         activated.subject,
         Some(AnchorSubject::Email(activation_email.into()))
     );
+    assert!(
+        activated.public_payload.is_none(),
+        "chain-owner stores the fact anchor, not the VC body"
+    );
+    let activation_preimage =
+        aimail_protocol::anchor::email_binding_preimage(&user_did, activation_email, &issuer_did)
+            .unwrap();
+    assert_eq!(
+        activated.payload_hash,
+        aimail_protocol::anchor::payload_hash(&activation_preimage)
+    );
+    let activation_vc_value = activation
+        .get("email_binding_vc")
+        .cloned()
+        .expect("activation carries the EmailBindingVC");
+    assert!(!activation_vc_value.is_null());
+    let activation_vc: chain_sdk::did_sdk::VerifiableCredential =
+        serde_json::from_value(activation_vc_value).unwrap();
+    assert!(activation_vc
+        .types
+        .iter()
+        .any(|kind| kind == "EmailBindingVC"));
+    assert_eq!(activation_vc.issuer, issuer_did);
+    assert_eq!(
+        activation_vc
+            .credential_status
+            .as_ref()
+            .and_then(|status| status.get("anchorId"))
+            .and_then(serde_json::Value::as_str),
+        Some(activated_anchor)
+    );
+    assert_eq!(
+        activation_vc
+            .credential_subject
+            .get("id")
+            .and_then(serde_json::Value::as_str),
+        Some(user_did.as_str())
+    );
+    assert_eq!(
+        activation_vc
+            .credential_subject
+            .get("email")
+            .and_then(serde_json::Value::as_str),
+        Some(activation_email)
+    );
+    assert!(
+        activation_vc.anchor_id.is_none(),
+        "EmailBindingVC is not a credential-anchor IssuedVc"
+    );
+    let verification = user_sdk.verify_vc(&activation_vc).await.unwrap();
+    assert!(verification.verified, "{:?}", verification.reason);
+    let vc_hash = user_sdk.store_vc(activation_vc.clone()).await.unwrap();
+    assert!(
+        did_config
+            .vc_storage_path
+            .join(format!("{vc_hash}.json"))
+            .is_file(),
+        "SDK local credential store must contain the delivered VC"
+    );
+    let subject_anchors = source
+        .list_anchors_by_subject(activation_email, None)
+        .await
+        .unwrap();
+    assert!(subject_anchors
+        .iter()
+        .any(|anchor| anchor.anchor_id == activated_anchor));
     let api_anchor = activation["did_api_anchor_id"].as_str().unwrap();
     assert_ne!(api_anchor, activated_anchor);
     assert_eq!(
@@ -717,6 +789,34 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let binding: serde_json::Value = serde_json::from_slice(&binding_bytes).unwrap();
     let new_binding_anchor = binding["anchor_id"].as_str().unwrap();
     assert_eq!(binding["is_primary"], false);
+    let enroll_vc_value = binding
+        .get("email_binding_vc")
+        .cloned()
+        .expect("enrollment carries the EmailBindingVC");
+    assert!(!enroll_vc_value.is_null());
+    let enroll_vc: chain_sdk::did_sdk::VerifiableCredential =
+        serde_json::from_value(enroll_vc_value).unwrap();
+    assert_eq!(
+        enroll_vc
+            .credential_status
+            .as_ref()
+            .and_then(|status| status.get("anchorId"))
+            .and_then(serde_json::Value::as_str),
+        Some(new_binding_anchor)
+    );
+    assert_eq!(
+        enroll_vc
+            .credential_subject
+            .get("id")
+            .and_then(serde_json::Value::as_str),
+        Some(new_mail_did.as_str())
+    );
+    let enroll_verification = user_sdk.verify_vc(&enroll_vc).await.unwrap();
+    assert!(
+        enroll_verification.verified,
+        "{:?}",
+        enroll_verification.reason
+    );
     let new_binding_anchor_record = source.get_anchor(new_binding_anchor).await.unwrap();
     assert_eq!(
         new_binding_anchor_record.anchor_type,
@@ -780,6 +880,40 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .unwrap();
     let renew: serde_json::Value = serde_json::from_slice(&renew_bytes).unwrap();
     assert_ne!(renew["anchor_id"].as_str().unwrap(), new_binding_anchor);
+    let replaced_anchor = source.get_anchor(new_binding_anchor).await.unwrap();
+    assert!(
+        replaced_anchor.revoked,
+        "renewal must revoke the replaced EmailBinding anchor"
+    );
+    let renew_anchor = renew["anchor_id"].as_str().unwrap();
+    let renew_vc_value = renew
+        .get("email_binding_vc")
+        .cloned()
+        .expect("renewal carries the EmailBindingVC");
+    assert!(!renew_vc_value.is_null());
+    let renew_vc: chain_sdk::did_sdk::VerifiableCredential =
+        serde_json::from_value(renew_vc_value).unwrap();
+    assert_eq!(
+        renew_vc
+            .credential_status
+            .as_ref()
+            .and_then(|status| status.get("anchorId"))
+            .and_then(serde_json::Value::as_str),
+        Some(renew_anchor)
+    );
+    assert_eq!(
+        renew_vc
+            .credential_subject
+            .get("id")
+            .and_then(serde_json::Value::as_str),
+        Some(new_mail_did.as_str())
+    );
+    let renew_verification = user_sdk.verify_vc(&renew_vc).await.unwrap();
+    assert!(
+        renew_verification.verified,
+        "{:?}",
+        renew_verification.reason
+    );
     let renewed = db
         .list_did_bindings(activation_email, "mail-signing")
         .await

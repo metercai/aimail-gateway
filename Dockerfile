@@ -2,7 +2,7 @@
 # GIT_COMMIT drives the version string embedded by build.rs (there is no .git in
 # the build context, so it must be passed explicitly).
 ARG GIT_COMMIT=unknown
-FROM rust:slim-bookworm AS builder
+FROM rust:1.98.1-slim-bookworm AS builder
 
 # build.rs reads GIT_VERSION; a global ARG is not visible after FROM, so the
 # ARG has to be re-declared inside the stage before ENV can use it.

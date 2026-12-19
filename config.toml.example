@@ -74,7 +74,7 @@ hostname = "mail.example.com"            # REQUIRED: EHLO/HELO banner and PTR na
 # ── Storage ─────────────────────────────────────────────────────────────
 
 [storage]
-path = "./data"                           # data directory. DB → {path}/aimail.db, attachments → {path}/attachments/ (default ./data)
+path = "/data"                            # data directory. DB → {path}/aimail.db, attachments → {path}/attachments/ (use an absolute persistent volume in production)
 # pool_size = 25                          # r2d2 SQLite connection pool size (default 25)
 # encryption = false                      # SQLCipher page-level encryption (default false).
 #                                         # Needs a binary built with `--features sqlcipher`; the
@@ -120,21 +120,34 @@ path = "./data"                           # data directory. DB → {path}/aimail
 # identity here, or leave this disabled/empty to let the gateway create a local
 # KeyVault under <storage>/service-identity-keys. Chain-owner connectivity is
 # only required when `enabled = true`.
+#
+# When enabled, every identity field below (including service_did_key and
+# attestation_trust_root) is mandatory. The ServiceDID state is persisted as
+# <key_vault_path>/gateway-service.self-identity.json (Advanced uses the
+# `advanced-` prefix); with no explicit vault it lives under <storage>/. Losing
+# the state while key material remains fails closed and never mints a
+# replacement identity. Use absolute, persistent paths in production.
 # enabled = false                          # true makes chain-owner the anchor authority (M3)
 # endpoint = "http://127.0.0.1:18080"     # chain-owner centralized endpoint
 # participant_id = 0                      # gateway Issuer participant id in chain-owner
-# controller_did = "did:key:..."            # AIMail service participant IssuerDID (or generic did:web)
+# controller_did = "did:key:..."          # use a did:key IssuerDID for AIMail EmailBindingVC delivery
 # key_vault_scheme = "file-keystore"      # or memory-keystore for tests
-# key_vault_path = "./aimail-gateway-chain-keys"
+# key_vault_path = "/data/gateway-chain-keys"
 # password_env = "AIMAILGW_CHAIN_KEYSTORE_PASSWORD"
-# password_file = "./aimail-gateway-chain-keyvault.password"
-# allow_auto_generate_password = true
+# password_file = "/data/gateway-chain-keyvault.password"
+# allow_auto_generate_password = false    # production: manage the 0600 password file explicitly
 # operator_key = "chain-account/..."      # chain-account sr25519 key id
 # participant_did_key = "participant-did/..." # participant-did/ or issuer-did/ ed25519 key id
 # service_id = "svc:base"                 # stable ServiceID for service-scoped anchors
-# service_did_key = "service-did/..."     # ServiceDID key id (required when enabled; empty => local generated identity)
-# vc_storage_path = "./aimail-gateway-chain-vc"
-# attestation_trust_root = "did:key:..."  # pinned chain-owner attestation signer
+# service_did_key = "service-did/..."     # explicit ServiceDID key; required when enabled
+# vc_storage_path = "/data/gateway-chain-vc" # chain-sdk VC wallet path (gateway does not store the VC body)
+# attestation_trust_root = "did:key:..."  # REQUIRED pinned chain-owner attestation signer
+#
+# EmailBindingVC delivery: activation and mail-signing binding/renewal responses
+# include `email_binding_vc` inline. The VC's credentialStatus.anchorId points
+# at the chain-owner EmailBinding fact anchor. AIMail stores the VC locally and
+# checks it through the gateway's attested anchor endpoint. did:key issuers are
+# required until AIMail ships a host did:web resolver.
 
 # ── Inbound DID results (M3.1) ──────────────────────────────────────────
 

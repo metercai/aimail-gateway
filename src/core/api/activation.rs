@@ -612,7 +612,7 @@ pub async fn activate_address_handler(
         .factories
         .email
         .env_factory
-        .resolve_domain_addr_meta(&email)
+        .resolve_domain_addr_meta(email)
         .await
         .ok()
         .flatten()
@@ -1184,6 +1184,7 @@ pub async fn activate_address_code_compat_handler(
     let mut did_api_anchor_id: Option<String> = None;
     let mut key_encryption_anchor_id: Option<String> = None;
     let mut did_issuer: Option<String> = None;
+    let mut email_binding_vc: Option<serde_json::Value> = None;
     if !did.is_empty() {
         let Some(client) = state.anchor_client.as_ref() else {
             return Err(activation_error(
@@ -1253,6 +1254,27 @@ pub async fn activate_address_code_compat_handler(
             }
         };
         did_anchor_id = Some(anchor);
+        if let Some(anchor_id) = did_anchor_id.as_deref() {
+            if let Some(vc) = client
+                .issue_email_binding_vc(&did, &email, anchor_id)
+                .await
+                .map_err(|error| {
+                    activation_error(
+                        StatusCode::BAD_GATEWAY,
+                        "email_binding_vc_failed",
+                        Some(error.to_string()),
+                    )
+                })?
+            {
+                email_binding_vc = Some(serde_json::to_value(vc).map_err(|error| {
+                    activation_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "email_binding_vc_serialization_failed",
+                        Some(error.to_string()),
+                    )
+                })?);
+            }
+        }
         if !did_api.is_empty() {
             let existing_api = db.get_did_binding(&did_api, &email).await.map_err(|e| {
                 activation_error(
@@ -1401,6 +1423,7 @@ pub async fn activate_address_code_compat_handler(
             "anchor_id": anchor_id,
             // M2: the DID side has its own names, deliberately not `anchor_id`.
             "did_anchor_id": did_anchor_id,
+            "email_binding_vc": email_binding_vc,
             "did_api_anchor_id": did_api_anchor_id,
             "key_encryption_anchor_id": key_encryption_anchor_id,
             "domain_control_anchor_id": domain_control_anchor_id,

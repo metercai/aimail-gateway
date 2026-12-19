@@ -134,92 +134,109 @@ impl ServiceIdentity {
             })?;
 
         let configured_key = anchor.service_did_key.trim();
-        let mut service_identities = manager
+        let service_identities = manager
             .list_service_dids()
             .await
             .map_err(|error| AppError::Config(format!("list ServiceDID identities: {error}")))?;
 
         let identity: SelfIdentity = if !configured_key.is_empty() {
-            let mut found = service_identities
-                .iter()
-                .find(|identity| identity.key_id.0 == configured_key)
-                .cloned();
-            if found.is_none() {
-                // Do not silently generate a replacement when a configured
-                // ServiceDID key exists only in the KeyVault (pre-state-store
-                // installs). Explicit adoption makes the key visible to the
-                // state-backed manager.
-                manager.adopt_existing_keys().await.map_err(|error| {
-                    AppError::Config(format!("adopt existing service identity keys: {error}"))
-                })?;
-                service_identities = manager.list_service_dids().await.map_err(|error| {
-                    AppError::Config(format!("list ServiceDID identities: {error}"))
-                })?;
-                found = service_identities
-                    .iter()
-                    .find(|identity| identity.key_id.0 == configured_key)
-                    .cloned();
-            }
-            found.ok_or_else(|| {
-                AppError::Config(format!(
-                    "service_did_key {} is not present in the ServiceDID KeyVault ({}). \
-                     Configure an existing key or leave service_did_key empty to let \
-                     the service create its local identity",
-                    configured_key,
-                    data_dir.display()
-                ))
-            })?
-        } else if let Some(identity) = service_identities
-            .iter()
-            .find(|identity| identity.state == SelfIdentityState::Active)
-            .cloned()
-        {
-            identity
-        } else if service_identities.is_empty() {
-            // Adopt pre-existing vault keys explicitly instead of generating a
-            // replacement identity for an empty state store. Only a truly
-            // fresh installation (no ServiceDID key exists) may generate.
-            let existing = vault
+            // Pre-check the explicit key before adoption: `adopt_existing_keys`
+            // imports both namespaces, and a typo must not persist unrelated
+            // identities before failing.
+            let service_keys = vault
                 .list_keys(Some(KeyNamespace::ServiceDid))
                 .await
                 .map_err(|error| {
                     AppError::Config(format!("inspect ServiceDID KeyVault: {error}"))
                 })?;
-            if existing.is_empty() {
-                if !allow_generate_service_did {
-                    return Err(AppError::Config(format!(
-                        "no ServiceDID found in {} and generation is disabled; configure \
-                         [chain_anchor].service_did_key or initialize the service identity first",
-                        data_dir.display()
-                    )));
-                }
-                manager
-                    .generate_service_did(Some(domain.generated_name()))
-                    .await
-                    .map_err(|error| AppError::Internal(format!("generate ServiceDID: {error}")))?
-            } else {
+            if !service_keys.iter().any(|key| key.0 == configured_key) {
+                return Err(AppError::Config(format!(
+                    "service_did_key {} is not present in the ServiceDID KeyVault ({}). \
+                     Configure an existing key or initialize the service identity first",
+                    configured_key,
+                    data_dir.display()
+                )));
+            }
+            let mut found = manager
+                .find_active_service_did(configured_key)
+                .await
+                .map_err(|error| {
+                    AppError::Config(format!("resolve configured ServiceDID: {error}"))
+                })?;
+            if found.is_none() {
+                // Explicit adoption for pre-state-store installations. Never
+                // generate when the operator configured an exact identity.
                 manager.adopt_existing_keys().await.map_err(|error| {
                     AppError::Config(format!("adopt existing service identity keys: {error}"))
                 })?;
-                let adopted = manager.list_service_dids().await.map_err(|error| {
-                    AppError::Config(format!("list ServiceDID identities: {error}"))
-                })?;
-                adopted
-                    .into_iter()
-                    .find(|identity| identity.state == SelfIdentityState::Active)
-                    .ok_or_else(|| {
-                        AppError::Config(format!(
-                            "ServiceDID keys exist in {}, but no active ServiceDID is managed; \
-                             refusing to generate a replacement",
-                            data_dir.display()
-                        ))
-                    })?
+                found = manager
+                    .find_active_service_did(configured_key)
+                    .await
+                    .map_err(|error| {
+                        AppError::Config(format!("resolve configured ServiceDID: {error}"))
+                    })?;
             }
+            found.ok_or_else(|| {
+                AppError::Config(format!(
+                    "service_did_key {} is not an active managed ServiceDID in {}; \
+                     refusing to generate a replacement",
+                    configured_key,
+                    data_dir.display()
+                ))
+            })?
         } else {
-            return Err(AppError::Config(format!(
-                "ServiceDID identities exist in {}, but none is active; refusing to generate a replacement",
-                data_dir.display()
-            )));
+            let mut active = service_identities
+                .iter()
+                .filter(|identity| identity.state == SelfIdentityState::Active)
+                .cloned();
+            let first = active.next();
+            if active.next().is_some() {
+                return Err(AppError::Config(format!(
+                    "multiple active ServiceDID identities exist in {}; \
+                     configure [chain_anchor].service_did_key explicitly",
+                    data_dir.display()
+                )));
+            }
+            match first {
+                Some(identity) => identity,
+                None if !service_identities.is_empty() => {
+                    return Err(AppError::Config(format!(
+                        "ServiceDID identities exist in {}, but none is active; refusing to generate a replacement",
+                        data_dir.display()
+                    )));
+                }
+                None => {
+                    let existing = vault
+                        .list_keys(Some(KeyNamespace::ServiceDid))
+                        .await
+                        .map_err(|error| {
+                            AppError::Config(format!("inspect ServiceDID KeyVault: {error}"))
+                        })?;
+                    if !existing.is_empty() {
+                        // Key material exists without managed state. Reading it
+                        // automatically would resurrect an old identity after a
+                        // state loss; require explicit configuration/initialization.
+                        return Err(AppError::Config(format!(
+                            "ServiceDID key material exists in {}, but no managed ServiceDID state exists; \
+                             configure [chain_anchor].service_did_key or initialize the identity explicitly",
+                            data_dir.display()
+                        )));
+                    }
+                    if !allow_generate_service_did {
+                        return Err(AppError::Config(format!(
+                            "no ServiceDID found in {} and generation is disabled; configure \
+                             [chain_anchor].service_did_key or initialize the service identity first",
+                            data_dir.display()
+                        )));
+                    }
+                    manager
+                        .generate_service_did(Some(domain.generated_name()))
+                        .await
+                        .map_err(|error| {
+                            AppError::Internal(format!("generate ServiceDID: {error}"))
+                        })?
+                }
+            }
         };
         if identity.state != SelfIdentityState::Active {
             return Err(AppError::Config(format!(
@@ -554,5 +571,128 @@ mod tests {
         assert_ne!(first.db_key_hex, advanced_keys.db_key_hex);
         assert_ne!(first.seal_key, advanced_keys.seal_key);
         assert_ne!(first.admin_key, advanced_keys.admin_key);
+    }
+
+    fn file_config(root: &std::path::Path) -> Config {
+        let mut config = Config::default();
+        config.storage.path = root.to_path_buf();
+        config
+    }
+
+    #[tokio::test]
+    async fn file_state_persists_the_service_did_across_restart() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = file_config(temp.path());
+        let first = ServiceIdentity::load(&config, true, RootDomain::Gateway)
+            .await
+            .expect("first ServiceDID");
+        let first_key = first.service_key.clone();
+        let first_did = first.service_did.clone();
+        let first_keys = first
+            .derive_runtime_keys()
+            .await
+            .expect("first runtime keys");
+        let state_file = temp.path().join("gateway-service.self-identity.json");
+        assert!(
+            state_file.is_file(),
+            "service identity state must be persisted"
+        );
+
+        let second = ServiceIdentity::load(&config, true, RootDomain::Gateway)
+            .await
+            .expect("restart ServiceDID");
+        assert_eq!(second.service_key.0, first_key.0);
+        assert_eq!(second.service_did, first_did);
+        let second_keys = second
+            .derive_runtime_keys()
+            .await
+            .expect("second runtime keys");
+        assert_eq!(first_keys.db_key_hex, second_keys.db_key_hex);
+        assert_eq!(first_keys.seal_key, second_keys.seal_key);
+        assert_eq!(first_keys.admin_key, second_keys.admin_key);
+    }
+
+    #[tokio::test]
+    async fn lost_state_does_not_auto_adopt_or_replace_an_existing_service_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = file_config(temp.path());
+        let first = ServiceIdentity::load(&config, true, RootDomain::Gateway)
+            .await
+            .expect("first ServiceDID");
+        let key_id = first.service_key.0.clone();
+        std::fs::remove_file(temp.path().join("gateway-service.self-identity.json"))
+            .expect("remove service state");
+
+        let error = ServiceIdentity::load(&config, true, RootDomain::Gateway)
+            .await
+            .err()
+            .expect("state loss must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("key material exists") || message.contains("no managed ServiceDID"),
+            "unexpected error: {message}"
+        );
+        let vault = load_key_vault(&config, RootDomain::Gateway).expect("vault");
+        let keys = vault
+            .list_keys(Some(KeyNamespace::ServiceDid))
+            .await
+            .expect("list service keys");
+        assert_eq!(keys.len(), 1, "no replacement identity may be generated");
+        assert_eq!(keys[0].0, key_id);
+    }
+
+    #[tokio::test]
+    async fn configured_service_did_key_is_explicitly_adopted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = file_config(temp.path());
+        let first = ServiceIdentity::load(&base, true, RootDomain::Gateway)
+            .await
+            .expect("first ServiceDID");
+        let key_id = first.service_key.0.clone();
+        let did = first.service_did.clone();
+
+        let key_vault_path = temp.path().join("service-identity-keys");
+        let password_file = temp.path().join("service-identity-keyvault.password");
+        let mut explicit = Config::default();
+        explicit.storage.path = temp.path().to_path_buf();
+        explicit.chain_anchor.service_did_key = key_id.clone();
+        explicit.chain_anchor.key_vault_path = key_vault_path.clone();
+        explicit.chain_anchor.password_file = password_file;
+        let adopted = ServiceIdentity::load(&explicit, true, RootDomain::Gateway)
+            .await
+            .expect("adopt configured ServiceDID");
+        assert_eq!(adopted.service_key.0, key_id);
+        assert_eq!(adopted.service_did, did);
+        assert!(
+            key_vault_path
+                .join("gateway-service.self-identity.json")
+                .is_file(),
+            "adoption must persist the managed state"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_missing_service_key_does_not_generate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let key_vault_path = temp.path().join("keys");
+        let mut explicit = Config::default();
+        explicit.storage.path = temp.path().to_path_buf();
+        explicit.chain_anchor.service_did_key = "service-did/missing".into();
+        explicit.chain_anchor.key_vault_path = key_vault_path;
+        explicit.chain_anchor.password_file = temp.path().join("password");
+        let error = ServiceIdentity::load(&explicit, true, RootDomain::Gateway)
+            .await
+            .err()
+            .expect("missing configured key must fail");
+        assert!(
+            error.to_string().contains("is not present"),
+            "unexpected error: {error}"
+        );
+        let vault = load_key_vault(&explicit, RootDomain::Gateway).expect("vault");
+        let keys = vault
+            .list_keys(Some(KeyNamespace::ServiceDid))
+            .await
+            .expect("list service keys");
+        assert!(keys.is_empty(), "no ServiceDID key may be generated");
     }
 }
