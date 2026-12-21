@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "aimail-contract"
 version = "0.0.0"
-source = "git+https://github.com/metercai/aimail?rev=3a8fee6f72be52ccf35c6d20f8d16030037cfcc3#3a8fee6f72be52ccf35c6d20f8d16030037cfcc3"
+source = "git+https://github.com/metercai/aimail?rev=4bf9470f514085e242e926646ef147141e42c5e2#4bf9470f514085e242e926646ef147141e42c5e2"
 dependencies = [
  "serde",
  "serde_json",
@@ -123,7 +123,7 @@ dependencies = [
 [[package]]
 name = "aimail-protocol"
 version = "0.0.0"
-source = "git+https://github.com/metercai/aimail?rev=3a8fee6f72be52ccf35c6d20f8d16030037cfcc3#3a8fee6f72be52ccf35c6d20f8d16030037cfcc3"
+source = "git+https://github.com/metercai/aimail?rev=4bf9470f514085e242e926646ef147141e42c5e2#4bf9470f514085e242e926646ef147141e42c5e2"
 dependencies = [
  "aimail-contract",
  "aimail-types",
@@ -141,7 +141,7 @@ dependencies = [
 [[package]]
 name = "aimail-types"
 version = "0.0.0"
-source = "git+https://github.com/metercai/aimail?rev=3a8fee6f72be52ccf35c6d20f8d16030037cfcc3#3a8fee6f72be52ccf35c6d20f8d16030037cfcc3"
+source = "git+https://github.com/metercai/aimail?rev=4bf9470f514085e242e926646ef147141e42c5e2#4bf9470f514085e242e926646ef147141e42c5e2"
 dependencies = [
  "aimail-contract",
  "serde",
