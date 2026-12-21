@@ -250,6 +250,11 @@ impl Server {
             config.webhook.pending_ttl_hours,
             cancel.clone(),
         );
+        // First-activation welcome delivery (woken by activation, periodic scan fallback).
+        // The worker exits on the shared cancellation token and is not part of
+        // `wait_for_services` (keeps the shared shutdown API stable for other editions).
+        let _welcome_handle =
+            aimail_base::core::server::spawn_welcome_worker(&http_state_for_worker, cancel.clone());
 
         // D5: batch-flush last_used_at (30 s cadence). The worker exits on
         // cancel WITHOUT flushing; the final flush runs below, after the

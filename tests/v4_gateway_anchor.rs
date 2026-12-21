@@ -415,6 +415,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .await
     .unwrap();
     let activation_email = email;
+    let host_id = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let workspace_binding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let proof_ts = chrono::Utc::now().timestamp();
     let api_did = user_sdk.generate_did_key().await.unwrap();
     let proof_preimage =
@@ -472,10 +474,11 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let client_preimage = aimail_base::core::client::client_join_preimage(
         "sys-test",
         &client_id,
+        host_id,
         activation_email,
         &api_did,
         &sha256_hex(activation_code),
-        "",
+        workspace_binding,
         client_nonce,
         proof_ts,
     )
@@ -485,6 +488,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let activation_body = serde_json::json!({
         "code": activation_code,
         "email_address": activation_email,
+        "host_id": host_id,
+        "workspace_binding": workspace_binding,
         "did": user_did,
         "proof_signature": aimail_protocol::mail::base64url_encode(&proof_signature.0),
         "proof_ts": proof_ts,
@@ -511,6 +516,26 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .await
         .unwrap();
     let activation: serde_json::Value = serde_json::from_slice(&activation_bytes).unwrap();
+    assert_eq!(activation["host_id"], host_id);
+    assert_eq!(activation["workspace_binding"], workspace_binding);
+    assert_eq!(activation["mapping_version"], 1);
+    assert_eq!(activation["binding_state"], "active");
+    let binding_row = db
+        .get_address_workspace_binding(activation_email)
+        .await
+        .unwrap()
+        .expect("activation must persist AddressWorkspaceBinding");
+    assert_eq!(binding_row.holder_host_id, host_id);
+    assert_eq!(binding_row.workspace_binding, workspace_binding);
+    assert_eq!(binding_row.mapping_version, 1);
+    assert_eq!(binding_row.state, "active");
+    assert_eq!(
+        db.aimail_client_membership_host(&client_id, activation_email, "sys-test")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(host_id)
+    );
     assert!(
         db.get_api_key_by_email(activation_email)
             .await
@@ -542,10 +567,11 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let second_preimage = aimail_base::core::client::client_join_preimage(
         "sys-test",
         &second_client_id,
+        host_id,
         activation_email,
         "",
         &sha256_hex(second_code),
-        "",
+        workspace_binding,
         second_nonce,
         second_ts,
     )
@@ -555,6 +581,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let second_body = serde_json::json!({
         "code": second_code,
         "email_address": activation_email,
+        "host_id": host_id,
+        "workspace_binding": workspace_binding,
         "client_proof_signature": second_proof,
         "client_proof_ts": second_ts,
         "client_proof_nonce": second_nonce,
@@ -592,6 +620,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let no_proof_body = serde_json::json!({
         "code": third_code,
         "email_address": activation_email,
+        "host_id": host_id,
+        "workspace_binding": workspace_binding,
     });
     let no_proof_request = Request::builder()
         .method("POST")

@@ -601,8 +601,8 @@ async fn client_auth_layer(
         _ => return unauthorized("client_unbound"),
     };
     let membership_hash = crate::core::client::membership_hash(&rows);
-    let claims = crate::core::api::http::parse_anchor_claims(&headers);
-    let anchor_hash = crate::core::client::anchor_hash(&claims);
+    let claims = crate::core::api::http::parse_workspace_binding_claims(&headers);
+    let workspace_binding_hash = crate::core::client::workspace_binding_hash(&claims);
     let input = crate::core::client::client_signature_preimage(
         &method,
         &path,
@@ -611,7 +611,7 @@ async fn client_auth_layer(
         &bytes,
         &client_id,
         &membership_hash,
-        &anchor_hash,
+        &workspace_binding_hash,
     );
     if !crate::core::client::verify_client_signature(&client_id, &input, &signature) {
         return unauthorized("client_signature_invalid");
@@ -1260,10 +1260,10 @@ mod tests {
         let mut data = vec![0xed, 0x01];
         data.extend_from_slice(&public);
         let client_id = format!("z{}", bs58::encode(data).into_string());
-        db.bind_aimail_client_address(&client_id, "a@test.com", "sys1")
+        db.bind_aimail_client_address(&client_id, "a@test.com", "sys1", "host_test")
             .await
             .unwrap();
-        db.bind_aimail_client_address(&client_id, "b@test.com", "sys2")
+        db.bind_aimail_client_address(&client_id, "b@test.com", "sys2", "host_test")
             .await
             .unwrap();
         let env = EnvFactory::new(
@@ -1307,7 +1307,7 @@ mod tests {
         let mut claims = std::collections::HashMap::new();
         claims.insert("a@test.com".to_string(), "a".repeat(64));
         claims.insert("b@test.com".to_string(), "b".repeat(64));
-        let anchors = crate::core::client::anchor_hash(&claims);
+        let anchors = crate::core::client::workspace_binding_hash(&claims);
         let input = crate::core::client::client_signature_preimage(
             "POST",
             path,

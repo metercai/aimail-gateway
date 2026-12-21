@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use crate::core::errors::AppError;
 use tracing::{info, warn};
 
-use crate::core::api::activation::activate_address_handler;
 use crate::core::api::auth::{
     auth_layer, check_whitelist_access, is_admin_scope, is_agent_admin_scope, is_agent_scope,
     is_platform_admin_scope, is_system_admin_scope, require_domain_match, require_scope_any,
@@ -134,6 +133,11 @@ pub fn create_router(
         )
         // Admin: agent metadata (manager, signature, persona, webhook)
         .route("/api/v1/admin/agent-meta/:email", put(update_agent_meta))
+        // Platform-only manager recovery (explicit break-glass; audited).
+        .route(
+            "/api/v1/platform/agent-meta/:email/manager-recover",
+            post(recover_agent_manager),
+        )
         // Admin: agent-scoped key-value state (profiles, summaries, message metadata)
         .route("/api/v1/agent-state/:key", get(get_agent_state))
         .route("/api/v1/agent-state/:key", put(put_agent_state))
@@ -224,13 +228,16 @@ pub fn create_router(
             "/api/v1/domain-control/:domain/status",
             get(crate::core::api::domain_control::get_domain_control_status),
         )
-        // Activation: address code redemption (no auth — code IS the credential).
-        // The SDK-facing path is `activate-address-code`; `/activate-address` remains the legacy
-        // alias for older hosts.
-        .route("/api/v1/activate-address", post(activate_address_handler))
+        // Activation: the only address activation path (v2, ClientJoin-v2). The
+        // legacy `/activate-address` route and ClientJoin-v1 are gone.
         .route(
             "/api/v1/activate-address-code",
             post(crate::core::api::activation::activate_address_code_compat_handler),
+        )
+        // Owner release (HostDID-signed AIMail-AddressRelease-v1, no API key).
+        .route(
+            "/api/v1/address/workspace-binding/release",
+            post(crate::core::api::activation::release_workspace_binding_handler),
         )
         // The self-adapting installer: ONE url per host, whatever the OS. Served as plain text so
         // `curl ... | sh` and `iwr ... | iex` work directly, no OS guessing by the agent.
@@ -1478,11 +1485,30 @@ async fn update_agent_meta(
         ));
     }
 
+    // The manager/safety-officer field is NOT writable through this daily admin API.
+    // Manager changes go through the two-phase mail flow; platform recovery uses the
+    // dedicated `/platform/agent-meta/:email/manager-recover` entry. Echoing the current
+    // value is tolerated so old clients that send the full record still work.
+    if let Some(requested) = req.manager_address.as_deref() {
+        if !requested
+            .trim()
+            .eq_ignore_ascii_case(&existing.manager_address)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "manager_address_not_writable".to_string(),
+                    detail: Some(
+                        "manager_address cannot be changed through the admin agent-meta API; use \
+                         the manager transfer mail commands or the platform recovery endpoint"
+                            .to_string(),
+                    ),
+                }),
+            ));
+        }
+    }
     // Merge: keep existing values where request field is None
-    let manager = req
-        .manager_address
-        .as_deref()
-        .unwrap_or(&existing.manager_address);
+    let manager = existing.manager_address.as_str();
     let signature = req
         .agent_signature
         .as_deref()
@@ -1516,39 +1542,108 @@ async fn update_agent_meta(
 
     info!(operation = "agent_meta_updated", email = %email, "Agent metadata updated");
 
-    // Sync whitelist when manager_address changes
-    if manager != existing.manager_address {
-        let _system_id = &existing.system_id;
-        // Remove old manager whitelist entry if it existed
-        if !existing.manager_address.is_empty() {
-            let _ = state
-                .factories
-                .email
-                .env_factory
-                .delete_whitelist_entry_by_value(&email, &existing.manager_address)
-                .await;
-        }
-        // Create new manager whitelist entry
-        if !manager.is_empty() {
-            let _ = state
-                .factories
-                .email
-                .env_factory
-                .create_whitelist_entry(
-                    &email,
-                    "all",
-                    manager,
-                    Some("Agent ↔ Manager (auto-synced)"),
-                )
-                .await;
-        }
-    }
-
     Ok(Json(serde_json::json!({
         "email": email,
         "manager_address": manager,
         "agent_signature": signature,
         "agent_persona": persona,
+    })))
+}
+
+/// POST /api/v1/platform/agent-meta/:email/manager-recover
+///
+/// Explicit platform-only recovery path. Requires the platform scope, a concrete
+/// administrator identity (the authenticated key) and a non-empty reason. It
+/// updates manager + whitelist transactionally, cancels any pending transfer and
+/// writes a durable `manager_recoveries` audit row.
+async fn recover_agent_manager(
+    state: axum::extract::State<HttpState>,
+    api_key: crate::core::authz::Principal,
+    Path(email): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if !is_platform_admin_scope(&api_key) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "platform_scope_required".to_string(),
+                detail: Some("manager recovery requires a platform API key".to_string()),
+            }),
+        ));
+    }
+    let email = email.trim().to_lowercase();
+    let new_manager = body
+        .get("manager_address")
+        .and_then(|v| v.as_str())
+        .or_else(|| body.get("new_manager").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !email.contains('@') || !new_manager.contains('@') || reason.is_empty() || reason.len() > 256
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "email, manager_address and a non-empty reason are required".to_string(),
+                detail: Some("reason must be at most 256 characters".to_string()),
+            }),
+        ));
+    }
+    let actor = format!(
+        "platform:{}",
+        api_key
+            .id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| api_key.email_address.clone())
+    );
+    let outcome = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .recover_address_manager(&email, &new_manager, &actor, &reason)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    let Some(outcome) = outcome else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "Agent not found".to_string(),
+                detail: Some(format!("No metadata for agent '{email}'")),
+            }),
+        ));
+    };
+    tracing::warn!(
+        operation = "manager_recovered",
+        email = %email,
+        old_manager = %outcome.old_manager,
+        new_manager = %outcome.new_manager,
+        actor = %actor,
+        reason = %reason,
+        "Address manager recovered by platform administrator"
+    );
+    Ok(Json(serde_json::json!({
+        "status": "recovered",
+        "email": email,
+        "system_id": outcome.system_id,
+        "old_manager": outcome.old_manager,
+        "manager_address": outcome.new_manager,
+        "actor": actor,
+        "reason": reason,
     })))
 }
 
@@ -3229,13 +3324,13 @@ fn aimail_client_slot_id(aimail_client_id: &str) -> i64 {
     -((hasher.finish() & 0x7fff_ffff_ffff_ffff) as i64) - 1
 }
 
-/// Parse the client's anchor claims from `X-Aimail-Anchor: <email>;<sha256>` headers.
+/// Parse workspace-binding claims from `X-Aimail-Anchor: <email>;<64-hex>` headers.
 ///
-/// The anchor itself is an AGENT-side concept (dsh: workspace path, pi: cwd, openclaw: agent
-/// workspace), so the gateway never learns or interprets it — it only compares the opaque hash the
-/// client computed at activation with the one the request presents now. Multiple addresses ride in
-/// multiple header values because one aggregate pull covers a whole AimailClientId.
-pub(crate) fn parse_anchor_claims(
+/// The header name is retained as an anonymous digest carrier, but the value is the
+/// AddressWorkspaceBinding-v1 digest. The gateway never learns the raw workspace path; it
+/// compares the digest registered at activation with the one presented now. Multiple addresses
+/// ride in multiple header values because one aggregate pull covers a whole AimailClientId.
+pub(crate) fn parse_workspace_binding_claims(
     headers: &axum::http::HeaderMap,
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
@@ -3256,55 +3351,56 @@ pub(crate) fn parse_anchor_claims(
     out
 }
 
-/// Contract §7.1 (anchor binding) — STRICT: a pull that cannot prove its anchors is refused.
+/// Pull gate: a membership may pull only while its address has an active, unexpired
+/// AddressWorkspaceBinding whose holder equals the membership host_id and whose digest equals the
+/// presented `X-Aimail-Anchor` claim.
 ///
-/// Owner ruling 2026-11-25: there is no production deployment yet, so there is no legitimate
-/// anchor-less client to stay compatible with — the lenient rollout ("no record ⇒ allow") is gone.
 /// A pull is accepted only when:
 ///
-/// 1. the request carries `X-Aimail-Anchor` claims at all (`anchor_required`);
-/// 2. every address this AimailClientId owns has a registered anchor (`anchor_unregistered`);
-/// 3. every claim equals the hash registered at activation (`anchor_mismatch`).
-///
-/// This is what makes "edit the local binding file and the mailbox moves" impossible: the anchor is
-/// registered at activation, so a client that re-points its address locally presents a different
-/// hash and is refused here — before any mail is handed out.
-async fn enforce_anchor_binding(
+/// 1. the request carries `X-Aimail-Anchor` claims at all (`workspace_binding_required`);
+/// 2. every address this AimailClientId owns has an active binding for the same stable host_id,
+///    within its validity window (`workspace_binding_inactive`);
+/// 3. every claim equals the digest recorded at activation (`workspace_binding_mismatch`).
+async fn enforce_workspace_binding(
     db: &crate::core::storage::Database,
     aimail_client_id: &str,
     headers: &axum::http::HeaderMap,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    let claimed = parse_anchor_claims(headers);
+    let claimed = parse_workspace_binding_claims(headers);
+    enforce_workspace_binding_claims(db, aimail_client_id, &claimed).await
+}
+
+/// The same gate, evaluated against a claim snapshot (used to keep long-lived SSE
+/// streams honest after the membership/binding changes).
+async fn enforce_workspace_binding_claims(
+    db: &crate::core::storage::Database,
+    aimail_client_id: &str,
+    claimed: &std::collections::HashMap<String, String>,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     if claimed.is_empty() {
         tracing::warn!(
-            operation = "anchor_refused",
-            reason = "anchor_required",
+            operation = "workspace_binding_refused",
+            reason = "workspace_binding_required",
             aimail_client_id = %aimail_client_id,
             "aggregate pull without X-Aimail-Anchor"
         );
-        return Err(anchor_refusal(
-            "anchor_required",
+        return Err(workspace_binding_refusal(
+            "workspace_binding_required",
             "this pull carries no X-Aimail-Anchor claim. Every aggregate pull MUST present \
-             `email;sha256(anchor)` for each address of the AimailClientId (contract §7.1); \
-             the client hashes the agent's own stable anchor (dsh/openclaw: the workspace, \
-             pi: ~/.pi/agent)."
+             `email;<workspace_binding>` for each address of the AimailClientId."
                 .to_string(),
         ));
     }
-    // ONE query for the whole decision (addresses + their registered anchor): this runs on every
-    // SSE connect, every long-poll and every ack, so it must cost the same as the lenient version
-    // that preceded it (one indexed statement) — not two.
     let rows = db
-        .aimail_client_address_anchors_cached(aimail_client_id)
+        .aimail_client_address_witnesses_cached(aimail_client_id)
         .await
         .map_err(|e| {
-            // Fail CLOSED, not open: if the witness cannot be read, the anchor cannot be proven, and
-            // "cannot prove" must never turn into "let it through" (v2.5 makes this a hard rule).
+            // Fail CLOSED, not open: if the witness cannot be read, the binding cannot be proven.
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
                     error: "Database error".to_string(),
-                    detail: Some(format!("cannot verify the anchor binding: {e}")),
+                    detail: Some(format!("cannot verify the workspace binding: {e}")),
                 }),
             )
         })?;
@@ -3312,45 +3408,42 @@ async fn enforce_anchor_binding(
         // No address is bound to this AimailClientId ⇒ no mail can be handed out. Nothing to verify.
         return Ok(());
     }
-    // 2) every address of the group must have an anchor: an activation that did not register one
-    //    leaves the address movable by editing the binding file, which is exactly what §7.1 forbids.
-    // 3) the claims must match what activation registered (including "this address is missing").
-    let mut unregistered: Vec<String> = Vec::new();
+    // 2) every address of the group must have an active mapping for its stable host_id;
+    // 3) the claims must match the digest recorded at activation.
+    let now = chrono::Utc::now();
+    let mut inactive: Vec<String> = Vec::new();
     let mut bad: Vec<String> = Vec::new();
-    // One scratch buffer, reused: `parse_anchor_claims` already lowercased the keys, so a per-row
-    // `to_lowercase()` would allocate twice per address for nothing. This loop is O(addresses) and
-    // runs on every pull; keep it allocation-free apart from the (rare) refusal lists.
     let mut key = String::new();
-    for (address, registered) in rows.iter() {
-        match registered {
-            None => unregistered.push(address.clone()),
-            Some(want) => {
-                key.clear();
-                key.push_str(address);
-                key.make_ascii_lowercase();
-                let got = claimed.get(&key).map(|v| v.as_str()).unwrap_or("");
-                if !got.eq_ignore_ascii_case(want) {
-                    bad.push(address.clone());
-                }
-            }
+    for row in rows.iter() {
+        if !row.is_active_at(now) {
+            inactive.push(row.address.clone());
+            continue;
+        }
+        key.clear();
+        key.push_str(&row.address);
+        key.make_ascii_lowercase();
+        let got = claimed.get(&key).map(|v| v.as_str()).unwrap_or("");
+        let want = row.workspace_binding.as_deref().unwrap_or("");
+        if !got.eq_ignore_ascii_case(want) {
+            bad.push(row.address.clone());
         }
     }
-    if !unregistered.is_empty() {
-        unregistered.sort();
+    if !inactive.is_empty() {
+        inactive.sort();
         tracing::warn!(
-            operation = "anchor_refused",
-            reason = "anchor_unregistered",
+            operation = "workspace_binding_refused",
+            reason = "workspace_binding_inactive",
             aimail_client_id = %aimail_client_id,
-            addresses = %unregistered.join(","),
-            "addresses without a registered anchor cannot be pulled"
+            addresses = %inactive.join(","),
+            "addresses without an active, unexpired workspace binding cannot be pulled"
         );
-        return Err(anchor_refusal(
-            "anchor_unregistered",
+        return Err(workspace_binding_refusal(
+            "workspace_binding_inactive",
             format!(
-                "no anchor is registered for: {}. The address must be (re-)activated with an \
-                 anchor before it can be pulled — an unanchored address could be moved by editing \
-                 the local binding file (contract §7.1).",
-                unregistered.join(", ")
+                "the address has no active workspace binding (or its HostID/validity does not \
+                 match the current membership): {}. The address must be (re-)activated before it \
+                 can be pulled.",
+                inactive.join(", ")
             ),
         ));
     }
@@ -3358,8 +3451,6 @@ async fn enforce_anchor_binding(
         return Ok(());
     }
     bad.sort();
-    // The foreign anchor is part of the record: contract §9.3 asks for the edge that was refused and
-    // what arrived in its place, and neither was recoverable from a 4xx body alone.
     let foreign: Vec<String> = bad
         .iter()
         .map(|a| {
@@ -3372,24 +3463,24 @@ async fn enforce_anchor_binding(
         })
         .collect();
     tracing::warn!(
-        operation = "anchor_refused",
-        reason = "anchor_mismatch",
+        operation = "workspace_binding_refused",
+        reason = "workspace_binding_mismatch",
         aimail_client_id = %aimail_client_id,
         mismatched = %foreign.join(","),
-        "anchor claim does not match the anchor registered at activation"
+        "workspace binding claim does not match the binding registered at activation"
     );
-    Err(anchor_refusal(
-        "anchor_mismatch",
+    Err(workspace_binding_refusal(
+        "workspace_binding_mismatch",
         format!(
-            "the anchor registered at activation does not match this request for: {}. \
-             The anchor is fixed by activation — re-activate to move an address.",
+            "the workspace binding registered at activation does not match this request for: {}. \
+             The binding is fixed by activation — an owner release is required to move an address.",
             bad.join(", ")
         ),
     ))
 }
 
-/// One 403 shape for every anchor refusal (the client must be able to tell the three apart).
-fn anchor_refusal(error: &str, detail: String) -> (StatusCode, Json<ErrorResponse>) {
+/// One 403 shape for every workspace-binding refusal.
+fn workspace_binding_refusal(error: &str, detail: String) -> (StatusCode, Json<ErrorResponse>) {
     (
         StatusCode::FORBIDDEN,
         Json(ErrorResponse {
@@ -3407,13 +3498,15 @@ async fn aimail_client_stream(
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
-    enforce_anchor_binding(db, &aimail_client_id, &headers).await?;
+    enforce_workspace_binding(db, &aimail_client_id, &headers).await?;
+    let workspace_claims = parse_workspace_binding_claims(&headers);
     sse_response_scoped(
         state,
         std::time::Duration::from_secs(SSE_HEARTBEAT_SECS),
         std::time::Duration::from_secs(SSE_MAX_LIFE_SECS),
         client_id.0,
         aimail_client_id,
+        Some(workspace_claims),
     )
     .await
 }
@@ -3427,7 +3520,7 @@ async fn list_aimail_client_pending(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
-    enforce_anchor_binding(db, &aimail_client_id, &headers).await?;
+    enforce_workspace_binding(db, &aimail_client_id, &headers).await?;
     // One consumer per (AimailClientId, Gateway): the aggregate stream and the
     // aggregate long-poll share the same synthetic slot, so a second client
     // cannot double-deliver the same ASID mailbox.
@@ -3481,7 +3574,7 @@ async fn ack_aimail_client_pending(
     }
     let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
-    enforce_anchor_binding(db, &aimail_client_id, &headers).await?;
+    enforce_workspace_binding(db, &aimail_client_id, &headers).await?;
     let count = db
         .ack_pending_for_aimail_client(&aimail_client_id, &req.ids)
         .await
@@ -3520,6 +3613,7 @@ struct ClientRebindRequest {
     new_client_id: String,
     system_ids: Vec<String>,
     membership_hash: String,
+    host_id: String,
     client_rebind_nonce: String,
     client_rebind_ts: u64,
     old_client_proof_signature: String,
@@ -3564,6 +3658,16 @@ async fn rebind_aimail_client(
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: "new_client_id must be a different valid Ed25519 did:key".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let host_id = req.host_id.trim().to_string();
+    if !crate::core::client::valid_host_id(&host_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "host_id must be host_ followed by 64 lowercase hex characters".to_string(),
                 detail: None,
             }),
         ));
@@ -3672,6 +3776,7 @@ async fn rebind_aimail_client(
     let preimage = crate::core::client::client_rebind_preimage(
         &systems,
         &membership,
+        &host_id,
         &old,
         &new,
         &nonce,
@@ -3730,7 +3835,7 @@ async fn rebind_aimail_client(
         ));
     }
     let moved = db
-        .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor)
+        .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor, &host_id)
         .await
         .map_err(|error| match error {
             crate::core::errors::AppError::Conflict(message) => (
@@ -3779,6 +3884,7 @@ struct AdminClientRebindRequest {
     new_client_id: String,
     system_ids: Vec<String>,
     membership_hash: String,
+    host_id: String,
     client_rebind_nonce: String,
     client_rebind_ts: u64,
     new_client_proof_signature: String,
@@ -3840,6 +3946,16 @@ async fn admin_rebind_aimail_client(
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: "reason is required for administrator recovery".to_string(),
+                detail: None,
+            }),
+        ));
+    }
+    let host_id = req.host_id.trim().to_string();
+    if !crate::core::client::valid_host_id(&host_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "host_id must be host_ followed by 64 lowercase hex characters".to_string(),
                 detail: None,
             }),
         ));
@@ -3926,6 +4042,7 @@ async fn admin_rebind_aimail_client(
     let preimage = crate::core::client::client_rebind_preimage(
         &systems,
         &membership,
+        &host_id,
         &old,
         &new,
         &nonce,
@@ -3979,7 +4096,7 @@ async fn admin_rebind_aimail_client(
         reason
     );
     let moved = db
-        .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor)
+        .rebind_aimail_client_addresses(&old, &new, &systems, &membership, &actor, &host_id)
         .await
         .map_err(|error| match error {
             crate::core::errors::AppError::Conflict(message) => (
@@ -4254,6 +4371,11 @@ struct SseStreamState {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// When set, this stream is scoped to an AimailClientId (aggregate mode).
     aimail_client_id: Option<String>,
+    /// The workspace-binding claims that authorized this connection. Long-lived
+    /// streams re-check them before emitting; a membership/binding change (e.g. a
+    /// newly activated address) closes the stream so the client must reconnect
+    /// with the new claim before it can consume that address's welcome.
+    workspace_claims: Option<std::collections::HashMap<String, String>>,
     /// Single-slot claim: released on drop (abrupt disconnect, zero grace)
     /// or explicitly on the max-life rotation (grace window).
     guard: SlotGuard,
@@ -4307,6 +4429,30 @@ fn occupied_error(detail: String) -> (StatusCode, Json<ErrorResponse>) {
 /// clients that send no `X-Aimail-Client` header.
 fn client_id_of(cid: &ClientId) -> &str {
     &cid.0
+}
+
+/// Re-evaluate a long-lived stream's authorization snapshot. `None` claims (direct
+/// handler tests / non-aggregate streams) skip the check.
+async fn sse_workspace_claims_still_valid(st: &SseStreamState) -> bool {
+    let Some(claims) = st.workspace_claims.as_ref() else {
+        return true;
+    };
+    let Some(client_id) = st.aimail_client_id.as_deref() else {
+        return true;
+    };
+    match enforce_workspace_binding_claims(&st.db, client_id, claims).await {
+        Ok(()) => true,
+        Err((_, Json(err))) => {
+            tracing::info!(
+                operation = "stream_closed",
+                reason = "workspace_binding_changed",
+                aimail_client_id = %client_id,
+                error = %err.error,
+                "long-lived pull stream closed after membership/binding change"
+            );
+            false
+        }
+    }
 }
 
 /// Take up to `budget` bytes of queued records (always at least one) for the NEXT frame.
@@ -4367,6 +4513,9 @@ async fn sse_stream_step(mut st: SseStreamState) -> Option<(SseItem, SseStreamSt
     // Anything already queued (connect snapshot or a previous over-budget fetch) goes out first,
     // one BUDGETED frame at a time — never the whole queue in one allocation.
     if !st.queue.is_empty() {
+        if !sse_workspace_claims_still_valid(&st).await {
+            return None;
+        }
         let batch = drain_frame_batch(&mut st.queue, st.snapshot_bytes);
         if !batch.is_empty() {
             st.watermark = batch.iter().map(|r| r.id).max().unwrap_or(st.watermark);
@@ -4409,6 +4558,9 @@ async fn sse_stream_step(mut st: SseStreamState) -> Option<(SseItem, SseStreamSt
                     }
                 }
                 if !st.queue.is_empty() {
+                    if !sse_workspace_claims_still_valid(&st).await {
+                        return None;
+                    }
                     let batch = drain_frame_batch(&mut st.queue, st.snapshot_bytes);
                     st.watermark = batch.iter().map(|r| r.id).max().unwrap_or(st.watermark);
                     return Some((sse_mail_frame(&group_pending_batches(&batch)), st));
@@ -4449,6 +4601,7 @@ async fn sse_response_scoped(
     life: std::time::Duration,
     client_id: String,
     aimail_client_id: String,
+    workspace_claims: Option<std::collections::HashMap<String, String>>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     // Capacity FIRST: a reconnect storm must be refused cheaply (503) before it allocates the
     // slot, the snapshot or the stream state. The permit rides in the stream state, so an abrupt
@@ -4520,6 +4673,7 @@ async fn sse_response_scoped(
         snapshot_bytes: state.config.http.connect_snapshot_bytes,
         _permit: Some(permit),
         aimail_client_id: Some(aimail_client_id),
+        workspace_claims,
         guard: SlotGuard::new(state.delivery_slot.clone(), slot_key, client_id.as_str()),
     };
     // Audit: "is the agent connected?" used to be answerable only from the SDK's stderr line, which
@@ -4654,6 +4808,8 @@ fn is_atext_no_dot(b: u8) -> bool {
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+
+    const TEST_HOST: &str = "host_1111111111111111111111111111111111111111111111111111111111111111";
 
     // ─── P3-8: domain response meta enrichment ───
 
@@ -4843,15 +4999,28 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
             .await
             .unwrap();
-        db.bind_aimail_client_address("as-agg", "a@x.com", "sys1")
-            .await
-            .unwrap();
-        db.bind_aimail_client_address("as-agg", "b@x.com", "sys1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@x.com", &"a".repeat(64))
-            .await
-            .unwrap();
+        db.commit_address_workspace_binding(
+            "as-agg",
+            "a@x.com",
+            "sys1",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        db.commit_address_workspace_binding(
+            "as-agg",
+            "b@x.com",
+            "sys1",
+            TEST_HOST,
+            &"b".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-1").await;
         seed_pending(&db, "sys1", "a@x.com", "a@x.com", "hello-a").await;
         seed_pending(&db, "sys1", "b@x.com", "b@x.com", "hello-b").await;
@@ -4861,6 +5030,7 @@ mod tests {
             Duration::from_secs(10),
             "agg-1".to_string(),
             "as-agg".to_string(),
+            None,
         )
         .await
         .unwrap();
@@ -4878,6 +5048,7 @@ mod tests {
             Duration::from_secs(10),
             "agg-stranger".to_string(),
             "as-agg".to_string(),
+            None,
         )
         .await
         .expect_err("second consumer must be refused");
@@ -4905,10 +5076,17 @@ mod tests {
             .await
             .unwrap();
         for (asid, email) in [("as-agg", "a@x.com"), ("as-other", "z@x.com")] {
-            db.bind_aimail_client_address(asid, email, "sys1")
-                .await
-                .unwrap();
-            db.set_address_anchor(email, &"a".repeat(64)).await.unwrap();
+            db.commit_address_workspace_binding(
+                asid,
+                email,
+                "sys1",
+                TEST_HOST,
+                &"a".repeat(64),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
         }
         seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-2").await;
         seed_pending(&db, "sys1", "a@x.com", "a@x.com", "mine").await;
@@ -4973,12 +5151,17 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "a@x.com", None, None)
             .await
             .unwrap();
-        db.bind_aimail_client_address("as-agg", "a@x.com", "sys1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@x.com", &"a".repeat(64))
-            .await
-            .unwrap();
+        db.commit_address_workspace_binding(
+            "as-agg",
+            "a@x.com",
+            "sys1",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         seed_key(&db, "sys1", "a@x.com", &["agent"], "aggkey-slot").await;
         let mut headers = anchor_header(&[("a@x.com", &"a".repeat(64))]);
         headers.insert("x-aimail-client-id", "as-agg".parse().unwrap());
@@ -5043,7 +5226,7 @@ mod tests {
             .unwrap();
         let (old, old_signing) = client_identity_for_test([11u8; 32]);
         let (new, new_signing) = client_identity_for_test([12u8; 32]);
-        db.bind_aimail_client_address(&old, "a@x.com", "sys1")
+        db.bind_aimail_client_address(&old, "a@x.com", "sys1", TEST_HOST)
             .await
             .unwrap();
         let rows = db.list_aimail_client_addresses(&old).await.unwrap();
@@ -5054,6 +5237,7 @@ mod tests {
         let preimage = crate::core::client::client_rebind_preimage(
             &systems,
             &membership,
+            TEST_HOST,
             &old,
             &new,
             &nonce,
@@ -5067,6 +5251,7 @@ mod tests {
             new_client_id: new.clone(),
             system_ids: systems.clone(),
             membership_hash: membership.clone(),
+            host_id: TEST_HOST.to_string(),
             client_rebind_nonce: nonce.clone(),
             client_rebind_ts: ts,
             old_client_proof_signature: sign(&old_signing),
@@ -5098,10 +5283,10 @@ mod tests {
         // Two systems require platform approval; without the approval headers the handler refuses.
         let old2 = new.clone();
         let (new2, _) = client_identity_for_test([13u8; 32]);
-        db.bind_aimail_client_address("sys2", "b@x.com", "sys2")
+        db.bind_aimail_client_address("sys2", "b@x.com", "sys2", TEST_HOST)
             .await
             .unwrap();
-        db.bind_aimail_client_address(&old2, "b@x.com", "sys2")
+        db.bind_aimail_client_address(&old2, "b@x.com", "sys2", TEST_HOST)
             .await
             .unwrap();
         let rows2 = db.list_aimail_client_addresses(&new).await.unwrap();
@@ -5112,6 +5297,7 @@ mod tests {
             new_client_id: new2.clone(),
             system_ids: systems2,
             membership_hash: membership2,
+            host_id: TEST_HOST.to_string(),
             client_rebind_nonce: aimail_protocol::httpsig::fresh_nonce().unwrap(),
             client_rebind_ts: crate::core::api::auth::now_ms(),
             old_client_proof_signature: String::new(),
@@ -5145,7 +5331,7 @@ mod tests {
             .unwrap();
         let (old, _) = client_identity_for_test([21u8; 32]);
         let (new, new_signing) = client_identity_for_test([22u8; 32]);
-        db.bind_aimail_client_address(&old, "a@x.com", "sys1")
+        db.bind_aimail_client_address(&old, "a@x.com", "sys1", TEST_HOST)
             .await
             .unwrap();
         let rows = db.list_aimail_client_addresses(&old).await.unwrap();
@@ -5156,6 +5342,7 @@ mod tests {
         let preimage = crate::core::client::client_rebind_preimage(
             &systems,
             &membership,
+            TEST_HOST,
             &old,
             &new,
             &nonce,
@@ -5187,6 +5374,7 @@ mod tests {
                 new_client_id: new.clone(),
                 system_ids: systems,
                 membership_hash: membership,
+                host_id: TEST_HOST.to_string(),
                 client_rebind_nonce: nonce,
                 client_rebind_ts: ts,
                 new_client_proof_signature: proof,
@@ -5216,7 +5404,7 @@ mod tests {
             .await
             .unwrap();
         let owner = "z6MkLeaveClient";
-        db.bind_aimail_client_address(owner, "a@x.com", "sys1")
+        db.bind_aimail_client_address(owner, "a@x.com", "sys1", TEST_HOST)
             .await
             .unwrap();
         let left = super::leave_aimail_client(
@@ -5249,7 +5437,7 @@ mod tests {
         use crate::core::pending_notifier::{NotifyKey, PendingNotifier};
 
         let (db, state, _rx, dir) = probe_fixture("sse-wake").await;
-        db.bind_aimail_client_address("as-wake", "w@test.local", "shared_addr_1")
+        db.bind_aimail_client_address("as-wake", "w@test.local", "shared_addr_1", TEST_HOST)
             .await
             .unwrap();
         let notifier = PendingNotifier::global();
@@ -5269,6 +5457,7 @@ mod tests {
             snapshot_bytes: 32 * 1024,
             _permit: None,
             aimail_client_id: Some("as-wake".to_string()),
+            workspace_claims: None,
             guard: SlotGuard::new(state.delivery_slot.clone(), 1, "wake-test"),
         };
 
@@ -5763,73 +5952,31 @@ mod tests {
 
     // ─── POST /api/v1/system/welcome — unified endpoint (agent + system) ───
 
-    /// Agent branch: an agent-scope key with a bound, active address gets
-    /// the welcome for ITS OWN address; the body `to` is ignored (a
-    /// bogus address in the body must not change the outcome).
+    /// Agent-scope keys can no longer trigger a welcome for their own address; the
+    /// Gateway worker sends first-activation welcomes internally. The scope gate is
+    /// checked directly because HMAC agent keys cannot authenticate at all anymore.
     #[tokio::test]
-    async fn welcome_agent_branch_derives_to_from_key_and_ignores_body() {
-        let (db, state, _rx, _dir) = probe_fixture("welcome-agent").await;
-        db.insert_system_domain("d1", "sys1", "agent1@x.com", None, None)
-            .await
-            .unwrap();
-        seed_key(
-            &db,
-            "sys1",
-            "agent1@x.com",
-            &["agent", "system"],
-            "agentkey01",
+    async fn welcome_agent_scope_is_rejected() {
+        let (_db, state, _rx, _dir) = probe_fixture("welcome-agent").await;
+        let principal = crate::core::authz::Principal {
+            id: Some(1),
+            system_id: "sys1".to_string(),
+            email_address: "agent1@x.com".to_string(),
+            key_prefix: "agentkey".to_string(),
+            scopes: vec!["agent".to_string()],
+            category: "agent".to_string(),
+            scheme: crate::core::authz::AuthScheme::Hmac,
+        };
+        let err = crate::core::api::welcome::send_welcome(
+            axum::extract::State(state),
+            principal,
+            axum::Json(crate::core::api::welcome::WelcomeRequest {
+                to: vec!["agent1@x.com".to_string()],
+            }),
         )
-        .await;
-
-        let body = serde_json::json!({"to": ["nobody@nowhere.test"]});
-        let (status, resp) = signed_post(
-            probe_router(&state),
-            "agentkey01",
-            "sys1",
-            "/api/v1/system/welcome",
-            &body,
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::OK, "body was {resp}");
-        assert!(resp["email_id"].as_str().is_some(), "body was {resp}");
-        assert!(resp["message_id"].as_str().is_some(), "body was {resp}");
-        // The agent has no manager meta → no cc.
-        assert_eq!(resp["cc"], serde_json::json!([]), "body was {resp}");
-        // The derived record's `to` is the key's own address, not the body.
-        let email_id = resp["email_id"].as_str().unwrap().to_string();
-        let rec = state
-            .factories
-            .email
-            .env_factory
-            .db
-            .get_email(&email_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            rec.recipients.contains("\"to\":[\"agent1@x.com\"]"),
-            "record to must be the key's own address, got {}",
-            rec.recipients
-        );
-    }
-
-    /// Agent branch: an agent-scope key without a bound address is rejected.
-    #[tokio::test]
-    async fn welcome_agent_branch_key_without_bound_address_rejected() {
-        let (db, state, _rx, _dir) = probe_fixture("welcome-agent-nobound").await;
-        seed_key(&db, "sys1", "", &["agent", "system"], "agentkey02").await;
-
-        let (status, resp) = signed_post(
-            probe_router(&state),
-            "agentkey02",
-            "sys1",
-            "/api/v1/system/welcome",
-            &serde_json::json!({"to": []}),
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::FORBIDDEN, "body was {resp}");
+        .await
+        .expect_err("agent-scope welcome trigger must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
     /// System branch regression anchor: a system-scope key still welcomes
@@ -5840,6 +5987,17 @@ mod tests {
         db.insert_system_domain("d1", "sys1", "agent2@x.com", None, None)
             .await
             .unwrap();
+        db.commit_address_workspace_binding(
+            "client-welcome",
+            "agent2@x.com",
+            "sys1",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         seed_key(&db, "sys1", "", &["system"], "syskey0003").await;
 
         let (status, resp) = signed_post(
@@ -5868,6 +6026,17 @@ mod tests {
         db.insert_system_domain("dB", "sysB", "b@x.com", None, None)
             .await
             .unwrap();
+        db.commit_address_workspace_binding(
+            "client-welcome",
+            "b@x.com",
+            "sysB",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         seed_key(&db, "sysA", "", &["system"], "xsyskeyA01").await;
 
         let (status, resp) = signed_post(
@@ -5905,6 +6074,17 @@ mod tests {
         db.insert_system_domain("dB", "sysB", "b@x.com", None, None)
             .await
             .unwrap();
+        db.commit_address_workspace_binding(
+            "client-welcome",
+            "b@x.com",
+            "sysB",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         seed_key(&db, "sysA", "", &["platform"], "xsyskeyP01").await;
 
         let (status, resp) = signed_post(
@@ -6411,11 +6591,410 @@ mod tests {
             wl
         );
     }
+    #[tokio::test]
+    async fn welcome_worker_delivers_first_activation_once_with_deterministic_records() {
+        let (db, state, _rx, _dir) = probe_fixture("welcome-worker").await;
+        let email = "w@x.com";
+        db.insert_system_domain("d1", "sys1", email, None, None)
+            .await
+            .unwrap();
+        db.upsert_domain_addr_meta(email, "sys1", Some("mgr@ext.com"), None, None)
+            .await
+            .unwrap();
+        db.commit_address_workspace_binding(
+            "client-w",
+            email,
+            "sys1",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_address_workspace_binding(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .welcome_state,
+            "pending"
+        );
+
+        let delivered = crate::core::api::welcome::process_pending_welcomes(&state).await;
+        assert_eq!(delivered, 1, "first activation delivers the welcome");
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.welcome_state, "sent");
+        let welcome_at = row.welcome_at.expect("welcome_at recorded on claim");
+        let welcome_ids = |emails: &[crate::core::email::storage::EmailRecord]| {
+            emails
+                .iter()
+                .filter(|m| m.subject.starts_with("Welcome to AIMail World"))
+                .map(|m| m.id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let emails = db.list_emails(50).await.unwrap();
+        let ids = welcome_ids(&emails);
+        assert_eq!(
+            ids.len(),
+            2,
+            "one agent inbound record + one external-manager cc record"
+        );
+
+        // Simulate a crash after the welcome records were written but before the state
+        // transition to sent: the retry must reuse the deterministic records.
+        let email_owned = email.to_string();
+        let welcome_at_owned = welcome_at.clone();
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE address_workspace_binding
+                 SET welcome_state = 'pending', welcome_at = ?2
+                 WHERE email_address = ?1",
+                rusqlite::params![email_owned, welcome_at_owned],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let delivered_again = crate::core::api::welcome::process_pending_welcomes(&state).await;
+        assert_eq!(delivered_again, 1);
+        let emails_after = db.list_emails(50).await.unwrap();
+        assert_eq!(
+            ids,
+            welcome_ids(&emails_after),
+            "worker retry must not create duplicate welcome records"
+        );
+        assert_eq!(
+            db.get_address_workspace_binding(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .welcome_state,
+            "sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn welcome_worker_does_not_send_after_release_or_without_manager() {
+        let (db, state, _rx, _dir) = probe_fixture("welcome-worker-skip").await;
+        let email = "released@x.com";
+        db.insert_system_domain("d1", "sys1", email, None, None)
+            .await
+            .unwrap();
+        db.upsert_domain_addr_meta(email, "sys1", Some("mgr@ext.com"), None, None)
+            .await
+            .unwrap();
+        db.commit_address_workspace_binding(
+            "client-rel",
+            email,
+            "sys1",
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        db.release_address_workspace_binding("client-rel", email, TEST_HOST, &"a".repeat(64))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::core::api::welcome::process_pending_welcomes(&state).await,
+            0,
+            "a released address must not get the welcome"
+        );
+        assert!(db.list_emails(50).await.unwrap().is_empty());
+
+        // A pending row whose manager disappeared is abandoned without sending.
+        let email2 = "nomanager@x.com";
+        db.insert_system_domain("d2", "sys1", email2, None, None)
+            .await
+            .unwrap();
+        db.upsert_domain_addr_meta(email2, "sys1", None, None, None)
+            .await
+            .unwrap();
+        db.commit_address_workspace_binding(
+            "client-nm",
+            email2,
+            "sys1",
+            TEST_HOST,
+            &"b".repeat(64),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::core::api::welcome::process_pending_welcomes(&state).await,
+            0
+        );
+        assert_eq!(
+            db.get_address_workspace_binding(email2)
+                .await
+                .unwrap()
+                .unwrap()
+                .welcome_state,
+            "none"
+        );
+        assert!(db.list_emails(50).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_agent_meta_cannot_change_manager() {
+        let (db, state, _rx, _dir) = probe_fixture("meta-manager").await;
+        db.upsert_domain_addr_meta("agent@x.com", "sys1", Some("mgr@x.com"), None, None)
+            .await
+            .unwrap();
+        seed_key(&db, "sys1", "", &["system"], "metakey01").await;
+
+        let (status, resp) = signed_put(
+            probe_router(&state),
+            "metakey01",
+            "sys1",
+            "/api/v1/admin/agent-meta/agent@x.com",
+            &serde_json::json!({
+                "manager_address": "attacker@evil.example",
+                "agent_signature": "new sig"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body was {resp}");
+        assert_eq!(resp["error"], "manager_address_not_writable");
+        let meta = db
+            .get_domain_addr_meta("agent@x.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "mgr@x.com");
+        assert_eq!(meta.agent_signature, "");
+
+        // Echoing the unchanged manager while updating other fields still works.
+        let (status, resp) = signed_put(
+            probe_router(&state),
+            "metakey01",
+            "sys1",
+            "/api/v1/admin/agent-meta/agent@x.com",
+            &serde_json::json!({
+                "manager_address": "mgr@x.com",
+                "agent_signature": "sig-two"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        let meta = db
+            .get_domain_addr_meta("agent@x.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "mgr@x.com");
+        assert_eq!(meta.agent_signature, "sig-two");
+    }
+
+    #[tokio::test]
+    async fn platform_manager_recovery_updates_manager_whitelist_and_audits() {
+        let (db, state, _rx, _dir) = probe_fixture("mgr-recover").await;
+        let email = "agent@x.com";
+        db.insert_system_domain("d1", "sys1", email, None, None)
+            .await
+            .unwrap();
+        db.upsert_domain_addr_meta(
+            email,
+            "sys1",
+            Some("old@x.com"),
+            Some("sig"),
+            Some("persona"),
+        )
+        .await
+        .unwrap();
+        db.insert_whitelist(
+            "sys1",
+            email,
+            "all",
+            "old@x.com",
+            "system",
+            None,
+            Some("old whitelist"),
+        )
+        .await
+        .unwrap();
+        seed_key(&db, "sys1", "", &["system"], "sysrecover1").await;
+        seed_key(&db, "platform-sys", "", &["platform"], "platrecover1").await;
+        let path = format!("/api/v1/platform/agent-meta/{email}/manager-recover");
+        let body = serde_json::json!({
+            "manager_address": "new@x.com",
+            "reason": "operator break-glass"
+        });
+
+        let (status, resp) =
+            signed_post(probe_router(&state), "sysrecover1", "sys1", &path, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body was {resp}");
+        assert_eq!(
+            db.get_domain_addr_meta(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .manager_address,
+            "old@x.com"
+        );
+
+        let (status, resp) = signed_post(
+            probe_router(&state),
+            "platrecover1",
+            "platform-sys",
+            &path,
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["status"], "recovered");
+        assert_eq!(resp["old_manager"], "old@x.com");
+        assert_eq!(resp["manager_address"], "new@x.com");
+        let meta = db.get_domain_addr_meta(email).await.unwrap().unwrap();
+        assert_eq!(meta.manager_address, "new@x.com");
+        assert_eq!(meta.agent_signature, "sig");
+        assert_eq!(meta.agent_persona, "persona");
+        assert!(db
+            .get_whitelist("sys1", email, "old@x.com")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_whitelist("sys1", email, "new@x.com")
+            .await
+            .unwrap()
+            .is_some());
+        let audit_rows: i64 = db
+            .call(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM manager_recoveries", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(audit_rows, 1);
+    }
+    #[tokio::test]
+    async fn legacy_activate_address_route_is_not_mounted() {
+        let (_db, state, _rx, _dir) = probe_fixture("no-legacy-activate").await;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/activate-address")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(probe_router(&state), req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    #[tokio::test]
+    async fn long_lived_stream_closes_when_a_new_address_is_missing_from_its_claims() {
+        use super::{sse_stream_step, SseStreamState};
+        use crate::core::api::types::SlotGuard;
+        use crate::core::pending_notifier::{NotifyKey, PendingNotifier};
+
+        let (db, state, _rx, _dir) = probe_fixture("stream-new-binding").await;
+        let client = "as-stream";
+        let old_digest = "a".repeat(64);
+        let new_digest = "b".repeat(64);
+        db.commit_address_workspace_binding(
+            client,
+            "a@x.com",
+            "sys1",
+            TEST_HOST,
+            &old_digest,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut old_claims = std::collections::HashMap::new();
+        old_claims.insert("a@x.com".to_string(), old_digest.clone());
+
+        // A new address joins the same pull group (first activation, pending welcome).
+        db.commit_address_workspace_binding(
+            client,
+            "new@x.com",
+            "sys1",
+            TEST_HOST,
+            &new_digest,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        db.insert_pending_delivery(
+            "sys1",
+            "example.com",
+            "new@x.com",
+            "{}",
+            "{\"body\":\"welcome\"}",
+        )
+        .await
+        .unwrap();
+        let records = db.list_pending_for_aimail_client(client, 20).await.unwrap();
+
+        let notifier = PendingNotifier::global();
+        let nkey = NotifyKey::AimailClient(client.to_string());
+        let st = SseStreamState {
+            db: db.clone(),
+            nkey: nkey.clone(),
+            req: super::PendingPollRequest { limit: 20 },
+            watermark: 0,
+            since: notifier.snapshot(&nkey),
+            heartbeat: std::time::Duration::from_secs(30),
+            life: std::time::Duration::from_secs(300),
+            started: tokio::time::Instant::now(),
+            queue: records.into_iter().collect(),
+            snapshot_bytes: 32 * 1024,
+            _permit: None,
+            aimail_client_id: Some(client.to_string()),
+            workspace_claims: Some(old_claims),
+            guard: SlotGuard::new(state.delivery_slot.clone(), 2, "old-claims"),
+        };
+        assert!(
+            !super::sse_workspace_claims_still_valid(&st).await,
+            "the old claim snapshot no longer covers the new address"
+        );
+        assert!(
+            sse_stream_step(st).await.is_none(),
+            "the existing stream must close instead of delivering the welcome before the local binding is saved"
+        );
+
+        // Once the client reconnects with the new claim, the queued welcome is deliverable.
+        let mut claims = std::collections::HashMap::new();
+        claims.insert("a@x.com".to_string(), old_digest);
+        claims.insert("new@x.com".to_string(), new_digest);
+        let records = db.list_pending_for_aimail_client(client, 20).await.unwrap();
+        let st = SseStreamState {
+            db: db.clone(),
+            nkey,
+            req: super::PendingPollRequest { limit: 20 },
+            watermark: 0,
+            since: notifier.snapshot(&NotifyKey::AimailClient(client.to_string())),
+            heartbeat: std::time::Duration::from_secs(30),
+            life: std::time::Duration::from_secs(300),
+            started: tokio::time::Instant::now(),
+            queue: records.into_iter().collect(),
+            snapshot_bytes: 32 * 1024,
+            _permit: None,
+            aimail_client_id: Some(client.to_string()),
+            workspace_claims: Some(claims),
+            guard: SlotGuard::new(state.delivery_slot.clone(), 3, "new-claims"),
+        };
+        let (item, _st) = sse_stream_step(st)
+            .await
+            .expect("with the new claim the welcome frame is emitted");
+        assert!(item.expect("frame").contains("new@x.com"));
+    }
 }
 
 #[cfg(test)]
-mod anchor_header_tests {
-    use super::parse_anchor_claims;
+mod workspace_binding_header_tests {
+    use super::parse_workspace_binding_claims;
     use axum::http::{HeaderMap, HeaderValue};
 
     fn hash(c: char) -> String {
@@ -6433,7 +7012,7 @@ mod anchor_header_tests {
             "x-aimail-anchor",
             HeaderValue::from_str(&format!("B@Example.com;{}", hash('b'))).unwrap(),
         );
-        let got = parse_anchor_claims(&h);
+        let got = parse_workspace_binding_claims(&h);
         assert_eq!(got.get("a@example.com"), Some(&hash('a')));
         assert_eq!(
             got.get("b@example.com"),
@@ -6454,7 +7033,7 @@ mod anchor_header_tests {
             ))
             .unwrap(),
         );
-        let got = parse_anchor_claims(&h);
+        let got = parse_workspace_binding_claims(&h);
         assert_eq!(got.len(), 2);
     }
 
@@ -6470,18 +7049,19 @@ mod anchor_header_tests {
             "x-aimail-anchor",
             HeaderValue::from_static("not-an-address;"),
         ); // no hash
-        assert!(parse_anchor_claims(&h).is_empty());
+        assert!(parse_workspace_binding_claims(&h).is_empty());
     }
 }
 
 #[cfg(test)]
-mod anchor_enforcement_tests {
-    //! Owner ruling 2026-11-25: the lenient rollout ("no recorded anchor ⇒ allow") is gone. A pull
-    //! is refused unless it presents claims, every address of the group is anchored, and every claim
-    //! matches. These cases pin all three refusals plus the one acceptance path.
-    use super::enforce_anchor_binding;
+mod workspace_binding_enforcement_tests {
+    //! The pull gate requires a claim, an active/unexpired AddressWorkspaceBinding whose holder
+    //! equals the membership host_id, and a claim matching that binding's digest.
+    use super::enforce_workspace_binding;
     use crate::core::storage::Database;
     use axum::http::{HeaderMap, HeaderValue};
+
+    const HOST: &str = "host_1111111111111111111111111111111111111111111111111111111111111111";
 
     fn temp_db() -> Database {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -6508,36 +7088,45 @@ mod anchor_enforcement_tests {
         h
     }
 
+    async fn seed_active(db: &Database, address: &str, digest: &str) {
+        db.commit_address_workspace_binding(
+            "as-1",
+            address,
+            "shared_addr_1",
+            HOST,
+            digest,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
     async fn seed(db: &Database) {
-        db.bind_aimail_client_address("as-1", "a@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@example.com", &hash('a'))
-            .await
-            .unwrap();
+        seed_active(db, "a@example.com", &hash('a')).await;
     }
 
     #[tokio::test]
     async fn refuses_a_pull_that_carries_no_claim() {
         let db = temp_db();
         seed(&db).await;
-        let err = enforce_anchor_binding(&db, "as-1", &HeaderMap::new())
+        let err = enforce_workspace_binding(&db, "as-1", &HeaderMap::new())
             .await
-            .expect_err("an anchor-less pull must be refused");
-        assert_eq!(err.1.error, "anchor_required");
+            .expect_err("a claim-less pull must be refused");
+        assert_eq!(err.1.error, "workspace_binding_required");
     }
 
     #[tokio::test]
-    async fn refuses_an_address_whose_activation_registered_no_anchor() {
+    async fn refuses_an_address_without_an_active_binding() {
         let db = temp_db();
-        db.bind_aimail_client_address("as-1", "a@example.com", "shared_addr_1")
+        // Membership exists but there is no AddressWorkspaceBinding row.
+        db.bind_aimail_client_address("as-1", "a@example.com", "shared_addr_1", HOST)
             .await
             .unwrap();
-        // No set_address_anchor: the address could be moved by editing the binding file.
-        let err = enforce_anchor_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
             .await
-            .expect_err("an unanchored address must be refused");
-        assert_eq!(err.1.error, "anchor_unregistered");
+            .expect_err("a binding-less address must be refused");
+        assert_eq!(err.1.error, "workspace_binding_inactive");
         assert!(err
             .1
             .detail
@@ -6547,29 +7136,57 @@ mod anchor_enforcement_tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_claim_that_does_not_match_the_registration() {
+    async fn refuses_an_unbound_binding() {
         let db = temp_db();
         seed(&db).await;
-        let err = enforce_anchor_binding(&db, "as-1", &claims(&[("a@example.com", hash('b'))]))
+        db.release_address_workspace_binding("as-1", "a@example.com", HOST, &hash('a'))
             .await
-            .expect_err("a moved anchor must be refused");
-        assert_eq!(err.1.error, "anchor_mismatch");
+            .unwrap();
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+            .await
+            .expect_err("an unbound address must be refused");
+        assert_eq!(err.1.error, "workspace_binding_inactive");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_membership_host_id_that_does_not_match_the_binding_holder() {
+        let db = temp_db();
+        seed(&db).await;
+        // Re-bind the membership with a different stable HostID while the active binding
+        // still belongs to HOST.
+        db.bind_aimail_client_address(
+            "as-1",
+            "a@example.com",
+            "shared_addr_1",
+            "host_2222222222222222222222222222222222222222222222222222222222222222",
+        )
+        .await
+        .unwrap();
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+            .await
+            .expect_err("host_id mismatch must be refused");
+        assert_eq!(err.1.error, "workspace_binding_inactive");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_claim_that_does_not_match_the_binding() {
+        let db = temp_db();
+        seed(&db).await;
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('b'))]))
+            .await
+            .expect_err("a mismatched digest must be refused");
+        assert_eq!(err.1.error, "workspace_binding_mismatch");
     }
 
     #[tokio::test]
     async fn refuses_when_one_address_of_the_group_is_missing_from_the_claims() {
         let db = temp_db();
         seed(&db).await;
-        db.bind_aimail_client_address("as-1", "b@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("b@example.com", &hash('b'))
-            .await
-            .unwrap();
-        let err = enforce_anchor_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+        seed_active(&db, "b@example.com", &hash('b')).await;
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
             .await
             .expect_err("a partial claim list must be refused");
-        assert_eq!(err.1.error, "anchor_mismatch");
+        assert_eq!(err.1.error, "workspace_binding_mismatch");
         assert!(err
             .1
             .detail
@@ -6579,44 +7196,112 @@ mod anchor_enforcement_tests {
     }
 
     #[tokio::test]
-    async fn a_re_anchored_address_is_refused_on_the_next_pull() {
-        // Cache correctness at the enforcement level: the second call must see the new witness and
-        // refuse the OLD claim. A cache that outlived its writer would be an enforcement bypass.
+    async fn a_released_and_remapped_address_is_refused_with_the_old_claim() {
+        // Cache correctness at the enforcement level: the next call must see the new witness.
         let db = temp_db();
         seed(&db).await;
-        enforce_anchor_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+        enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
             .await
-            .expect("the registered anchor is accepted");
+            .expect("the registered binding is accepted");
 
-        db.set_address_anchor("a@example.com", &hash('b'))
+        db.release_address_workspace_binding("as-1", "a@example.com", HOST, &hash('a'))
             .await
             .unwrap();
-        let err = enforce_anchor_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+        db.commit_address_workspace_binding(
+            "as-1",
+            "a@example.com",
+            "shared_addr_1",
+            HOST,
+            &hash('b'),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
             .await
             .expect_err("the stale claim must be refused right away");
-        assert_eq!(err.1.error, "anchor_mismatch");
+        assert_eq!(err.1.error, "workspace_binding_mismatch");
 
-        enforce_anchor_binding(&db, "as-1", &claims(&[("a@example.com", hash('b'))]))
+        enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('b'))]))
             .await
             .expect("the new claim is accepted");
     }
 
     #[tokio::test]
-    async fn accepts_a_pull_that_proves_every_anchor() {
+    async fn accepts_a_pull_that_proves_every_binding() {
         let db = temp_db();
         seed(&db).await;
-        db.bind_aimail_client_address("as-1", "b@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("b@example.com", &hash('b'))
-            .await
-            .unwrap();
-        enforce_anchor_binding(
+        seed_active(&db, "b@example.com", &hash('b')).await;
+        enforce_workspace_binding(
             &db,
             "as-1",
             &claims(&[("a@example.com", hash('a')), ("b@example.com", hash('b'))]),
         )
         .await
         .expect("a fully proven pull is allowed");
+    }
+
+    #[tokio::test]
+    async fn refuses_an_expired_binding() {
+        let db = temp_db();
+        let past = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.commit_address_workspace_binding(
+            "as-1",
+            "a@example.com",
+            "shared_addr_1",
+            HOST,
+            &hash('a'),
+            Some(&past),
+            false,
+        )
+        .await
+        .unwrap();
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+            .await
+            .expect_err("an expired binding must be refused");
+        assert_eq!(err.1.error, "workspace_binding_inactive");
+    }
+    #[tokio::test]
+    async fn new_address_welcome_cannot_be_pulled_before_its_binding_claim_is_present() {
+        let db = temp_db();
+        seed(&db).await; // as-1 owns old@example.com with an active binding
+        db.commit_address_workspace_binding(
+            "as-1",
+            "new@example.com",
+            "shared_addr_1",
+            HOST,
+            &hash('b'),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.list_pending_welcome_bindings(10).await.unwrap().len(),
+            1,
+            "new address has a pending welcome"
+        );
+        // The client's existing pull still only presents the old address's claim: the
+        // pull is refused, so the welcome cannot be consumed before the local binding
+        // (and its claim) exists.
+        let err = enforce_workspace_binding(&db, "as-1", &claims(&[("a@example.com", hash('a'))]))
+            .await
+            .expect_err("missing claim for the new address must refuse the pull");
+        assert_eq!(err.1.error, "workspace_binding_mismatch");
+        assert!(err
+            .1
+            .detail
+            .clone()
+            .unwrap_or_default()
+            .contains("new@example.com"));
+        enforce_workspace_binding(
+            &db,
+            "as-1",
+            &claims(&[("a@example.com", hash('a')), ("new@example.com", hash('b'))]),
+        )
+        .await
+        .expect("once the new claim is present the pull is allowed");
     }
 }

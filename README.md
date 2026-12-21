@@ -276,6 +276,21 @@ anchor through the gateway's attested anchor endpoint. Use a `did:key`
 IssuerDID as `controller_did` for AIMail delivery: AIMail's did-sdk has no
 host `did:web` resolver.
 
+### Address workspace binding and manager transfer
+
+HostID is the stable `SelfIdentity.self_id`, while the HostDID stays the
+self-certifying `did:key`. Address activation now uses
+`AIMail-ClientJoin-v2` with `host_id` and `workspace_binding`; the
+`address_workspace_binding` table is the sole authority for active/unbound
+mappings and the pull header `X-Aimail-Anchor` carries the new workspace
+binding digest. HostDID rotation uses `AIMail-ClientRebind-v2` and keeps the
+HostID. Owner unbind calls `POST /api/v1/address/workspace-binding/release`
+with an `AIMail-AddressRelease-v1` proof. Manager changes are two-phase
+(`[CMD] confirm manager` / `[CMD] cancel manager`), and the daily agent-meta
+API can no longer change the manager. See
+[docs/address-workspace-binding.md](./docs/address-workspace-binding.md) for
+the schemas, signed preimages, endpoints and the welcome worker contract.
+
 ### Environment Variable Overrides
 
 The following environment variables override the matching settings. Precedence: built-in defaults < `config.toml` < environment variables (handy for container/CI deployments where you'd rather not edit the config file):

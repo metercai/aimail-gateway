@@ -83,6 +83,40 @@ pub async fn send_email_core(
     // Use base address for all subsequent internal matching (whitelist, domain, etc.)
     let sender = sender_base.as_str();
 
+    // ── 2.1 Active AddressWorkspaceBinding gate ──
+    // Holding an address key is not enough to send: the address must still have an
+    // active, unexpired workspace binding. An owner release therefore stops sending
+    // immediately, without revoking the address key or EmailBindingVC.
+    let binding_active = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .is_workspace_binding_active(api_key.email_address.as_str(), chrono::Utc::now())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    if !binding_active {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "workspace_binding_inactive".to_string(),
+                detail: Some(format!(
+                    "'{}' has no active AddressWorkspaceBinding; activate the address or ask the \
+                     owner to release it before re-binding",
+                    api_key.email_address
+                )),
+            }),
+        ));
+    }
+
     // ── 2a. Resolve attachments from server-side metadata ──
     // The request may only name previously uploaded attachment ids. The
     // filename/content_type are display data from metadata; never trust the
@@ -1627,5 +1661,90 @@ mod tests {
             eps.contains("http://hook.internal/hook"),
             "endpoints must hold the webhook url: {eps}"
         );
+    }
+    #[tokio::test]
+    async fn send_requires_active_workspace_binding_and_stops_after_release() {
+        use crate::core::api::types::{HttpState, SendEmailRequest, SingleSlotLock};
+        use crate::core::authz::{AuthScheme, Principal};
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("aimailgw-send-gate-{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(
+            crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap(),
+        );
+        let mut config = crate::core::config::Config::default();
+        config.storage.path = dir.clone();
+        let (trigger_tx, _rx) = tokio::sync::mpsc::channel(8);
+        let state = HttpState {
+            factories: crate::core::email::factory::MailFactories::new(
+                db.clone(),
+                &dir,
+                std::sync::Arc::new(crate::base::strategy::BaseSystemStore),
+            ),
+            metrics: std::sync::Arc::new(crate::core::api::monitor::Metrics::new()),
+            config,
+            trigger_tx,
+            extensions: std::sync::Arc::new(crate::core::strategy::ExtensionProviders::base()),
+            dns_resolver: None,
+            domain_control_resolver: None,
+            send_deduper: crate::core::api::dedup::SendDeduper::new(
+                std::time::Duration::from_secs(60),
+                64,
+            ),
+            delivery_slot: SingleSlotLock::new(),
+            sse_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                tokio::sync::Semaphore::MAX_PERMITS,
+            )),
+            anchor_client: None,
+            health_extra: None,
+        };
+        let email = "alice@test.com";
+        let host = "host_1111111111111111111111111111111111111111111111111111111111111111";
+        let digest = "a".repeat(64);
+        db.insert_system_domain("d1", "sys1", email, None, None)
+            .await
+            .unwrap();
+        db.commit_address_workspace_binding(
+            "client-send",
+            email,
+            "sys1",
+            host,
+            &digest,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        // Owner release (Gateway state) must stop sending immediately.
+        db.release_address_workspace_binding("client-send", email, host, &digest)
+            .await
+            .unwrap();
+        let principal = Principal {
+            id: Some(1),
+            system_id: "sys1".to_string(),
+            email_address: email.to_string(),
+            key_prefix: "sendkey".to_string(),
+            scopes: vec!["agent".to_string()],
+            category: "agent".to_string(),
+            scheme: AuthScheme::Hmac,
+        };
+        let req = SendEmailRequest {
+            sender: None,
+            to: "bob@ext.example".to_string(),
+            cc: None,
+            subject: Some("hi".to_string()),
+            markdown: "hello".to_string(),
+            attachments: None,
+            headers: None,
+            body_signed: None,
+        };
+        let err = super::send_email_core(axum::extract::State(state), principal, req)
+            .await
+            .expect_err("send without an active binding must be refused");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.1.error, "workspace_binding_inactive");
     }
 }

@@ -22,26 +22,40 @@ use crate::core::whitelist::{is_whitelisted_wildcard, WhitelistCache};
 /// Cached domain lookups: `domain -> (fetched_at, record)`.
 pub type DomainCacheMap = Arc<RwLock<HashMap<String, (Instant, Option<SystemDomainRecord>)>>>;
 
-/// One AimailClientId's anchor witnesses: `(address, Some(anchor_id) | None)`.
-pub type AnchorWitnesses = Arc<Vec<(String, Option<String>)>>;
-
-/// Per-AimailClientId anchor witnesses: `(insertion seq, witnesses)`.
+/// One membership's workspace-binding witness, as read by pull enforcement.
 ///
-/// `enforce_anchor_binding` runs on EVERY aggregate pull — SSE connect, every long-poll round and
-/// every ack — and the pull loop is the gateway's steady-state traffic. The witness set only changes
-/// when a writer touches `address_anchor` or `aimail_client_addresses` (activation / re-anchoring /
-/// unbinding), and those writers PATCH the cached entry in place instead of dropping it, so an
-/// activation costs no re-read at all.
-///
-/// Bounded: a gateway that served many AimailClientIds over its lifetime must not keep growing, so the
-/// map is capped and the oldest INSERTION is evicted on overflow. The hot path never takes the write
-/// lock (no hit-refresh), so eviction is approximate-LRU; a miss costs one indexed statement.
-pub type AnchorCacheMap = Arc<RwLock<HashMap<String, (u64, AnchorWitnesses)>>>;
+/// `address_workspace_binding` is the sole authority for the workspace witness
+/// (`workspace_binding` / holder / state / validity); `aimail_client_addresses`
+/// supplies the stable `host_id` that must equal the binding holder and the
+/// server-side HostDID that owns the pull group.
+#[derive(Debug, Clone)]
+pub struct WorkspaceBindingWitness {
+    pub address: String,
+    pub host_id: String,
+    pub workspace_binding: Option<String>,
+    pub binding_state: Option<String>,
+    pub holder_host_id: Option<String>,
+    pub valid_until: Option<String>,
+}
 
-/// Upper bound on cached witness sets (see [`AnchorCacheMap`]). One entry per AimailClientId that has
-/// actually pulled; a 3-address group is ~200 B, so the cap is well under 1 MiB even for a gateway
-/// that has rotated through thousands of agents.
-pub const ANCHOR_CACHE_MAX: usize = 4096;
+/// One AimailClientId's workspace-binding witnesses.
+pub type WorkspaceBindingWitnesses = Arc<Vec<WorkspaceBindingWitness>>;
+
+/// Per-AimailClientId workspace-binding witnesses: `(insertion seq, witnesses)`.
+///
+/// `enforce_workspace_binding` runs on EVERY aggregate pull — SSE connect, every long-poll round
+/// and every ack — and the pull loop is the gateway's steady-state traffic. The witness set only
+/// changes when a writer touches `address_workspace_binding` or `aimail_client_addresses`
+/// (activation / release / rebind / leave), and those writers invalidate the affected group, so a
+/// stale witness set can never be served.
+///
+/// Bounded: a gateway that served many AimailClientIds over its lifetime must not keep growing, so
+/// the map is capped and the oldest INSERTION is evicted on overflow. The hot path never takes the
+/// write lock (no hit-refresh), so eviction is approximate-LRU; a miss costs one indexed statement.
+pub type WorkspaceBindingCacheMap = Arc<RwLock<HashMap<String, (u64, WorkspaceBindingWitnesses)>>>;
+
+/// Upper bound on cached witness sets (see [`WorkspaceBindingCacheMap`]).
+pub const WORKSPACE_BINDING_CACHE_MAX: usize = 4096;
 
 /// Thread-safe, cloneable database handle backed by an `r2d2_sqlite` connection pool.
 #[derive(Clone)]
@@ -50,10 +64,10 @@ pub struct Database {
     pub whitelist_cache: Arc<WhitelistCache>,
     /// Domain lookup cache.
     pub domain_cache: DomainCacheMap,
-    /// Anchor witnesses per AimailClientId (see [`AnchorCacheMap`]).
-    pub anchor_cache: AnchorCacheMap,
-    /// Monotonic insertion counter for the approximate-LRU eviction of `anchor_cache`.
-    anchor_cache_seq: Arc<AtomicU64>,
+    /// Workspace-binding witnesses per AimailClientId (see [`WorkspaceBindingCacheMap`]).
+    pub workspace_binding_cache: WorkspaceBindingCacheMap,
+    /// Monotonic insertion counter for the approximate-LRU eviction of the witness cache.
+    workspace_binding_cache_seq: Arc<AtomicU64>,
 }
 
 /// Fail closed when encryption is requested but the binary has no SQLCipher.
@@ -229,8 +243,8 @@ impl Database {
                             pool: pool2,
                             whitelist_cache: Arc::new(WhitelistCache::new()),
                             domain_cache: Arc::new(RwLock::new(HashMap::new())),
-                            anchor_cache: Arc::new(RwLock::new(HashMap::new())),
-                            anchor_cache_seq: Arc::new(AtomicU64::new(0)),
+                            workspace_binding_cache: Arc::new(RwLock::new(HashMap::new())),
+                            workspace_binding_cache_seq: Arc::new(AtomicU64::new(0)),
                         });
                     }
                     return Err(e);
@@ -245,8 +259,8 @@ impl Database {
             pool,
             whitelist_cache: Arc::new(WhitelistCache::new()),
             domain_cache: Arc::new(RwLock::new(HashMap::new())),
-            anchor_cache: Arc::new(RwLock::new(HashMap::new())),
-            anchor_cache_seq: Arc::new(AtomicU64::new(0)),
+            workspace_binding_cache: Arc::new(RwLock::new(HashMap::new())),
+            workspace_binding_cache_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -434,20 +448,68 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_domain_addr_meta_system ON domain_addr_meta(system_id);
 
-        -- Address ↔ anchor identifier (2026-11-25). The anchor is the AGENT-side binding anchor
-        -- (dsh: workspace path, pi: cwd, openclaw: agent workspace) and is therefore NOT part of the
-        -- address model: the client hashes it together with the address, registers the hash at
-        -- activation, and sends it on every pull. The gateway only stores/compares an opaque token,
-        -- so a new host type needs no gateway change — only its own anchor string.
-        CREATE TABLE IF NOT EXISTS address_anchor (
-            email_address TEXT PRIMARY KEY,
-            anchor_id     TEXT NOT NULL,
-            updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+        -- AddressWorkspaceBinding: the authoritative address ↔ workspace/Host mapping. The
+        -- workspace path never reaches the gateway; clients send the
+        -- AddressWorkspaceBinding-v1 digest that includes lower(email), the stable ClientHostID and
+        -- the canonical local workspace path. HostDID rotation does not change this digest.
+        CREATE TABLE IF NOT EXISTS address_workspace_binding (
+            email_address      TEXT PRIMARY KEY,
+            system_id          TEXT NOT NULL,
+            holder_host_id     TEXT NOT NULL,
+            workspace_binding  TEXT NOT NULL,
+            mapping_version    INTEGER NOT NULL CHECK (mapping_version >= 1),
+            state              TEXT NOT NULL CHECK (state IN ('active', 'unbound')),
+            valid_until        TEXT,
+            welcome_state      TEXT NOT NULL DEFAULT 'none'
+                               CHECK (welcome_state IN ('none', 'pending', 'sending', 'sent', 'cancelled')),
+            welcome_at         TEXT,
+            created_at         TEXT NOT NULL,
+            updated_at         TEXT NOT NULL,
+            unbound_at         TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_address_workspace_binding_holder
+            ON address_workspace_binding(holder_host_id);
+        CREATE INDEX IF NOT EXISTS idx_address_workspace_binding_welcome
+            ON address_workspace_binding(state, welcome_state);
+        -- The pre-v2 address↔anchor table is no longer part of the protocol. Drop it on open
+        -- (direct switch; no data migration and no compatibility read path).
+        DROP TABLE IF EXISTS address_anchor;
 
-        -- M2 DID binding and anchor tables. `address_anchor` above is the AGENT-side binding
-        -- anchor (workspace path hash); these two are the DID facts and are deliberately named
-        -- `did_*` so the two concepts never share a column or a log line.
+        -- Two-phase manager changes: the old manager requests, the new manager confirms with a
+        -- one-time token mailed to them. Only the token hash is stored.
+        CREATE TABLE IF NOT EXISTS manager_transfers (
+            id          TEXT PRIMARY KEY,
+            system_id   TEXT NOT NULL,
+            address     TEXT NOT NULL,
+            old_manager TEXT NOT NULL,
+            new_manager TEXT NOT NULL,
+            token_hash  TEXT NOT NULL,
+            state       TEXT NOT NULL
+                        CHECK (state IN ('pending', 'confirmed', 'cancelled', 'expired')),
+            expires_at  TEXT NOT NULL,
+            created_at  TEXT NOT NULL,
+            resolved_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_manager_transfers_one_pending
+            ON manager_transfers(address) WHERE state = 'pending';
+        CREATE INDEX IF NOT EXISTS idx_manager_transfers_address
+            ON manager_transfers(address, created_at);
+        -- Durable audit trail for the platform-only manager recovery entry point.
+        CREATE TABLE IF NOT EXISTS manager_recoveries (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            email_address TEXT NOT NULL,
+            system_id     TEXT NOT NULL,
+            old_manager   TEXT NOT NULL,
+            new_manager   TEXT NOT NULL,
+            actor         TEXT NOT NULL,
+            reason        TEXT NOT NULL,
+            created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_manager_recoveries_address
+            ON manager_recoveries(email_address, id);
+
+        -- M2 DID binding and anchor tables. These are the DID facts and are deliberately named
+        -- `did_*` so they never share a column or a log line with workspace bindings.
         CREATE TABLE IF NOT EXISTS did_bindings (
             did        TEXT NOT NULL,
             address    TEXT NOT NULL,
@@ -544,6 +606,7 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             address          TEXT PRIMARY KEY,
             aimail_client_id  TEXT NOT NULL,
             system_id        TEXT NOT NULL,
+            host_id           TEXT NOT NULL DEFAULT '',
             created_at       TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE INDEX IF NOT EXISTS idx_aimail_client_addresses_owner
@@ -839,6 +902,28 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         }
     }
 
+    // Stable HostID carried by host membership rows. Additive and idempotent;
+    // old rows keep '' and must be re-activated under the v2 protocol.
+    {
+        let has_host_id: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('aimail_client_addresses') WHERE name = 'host_id'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        if has_host_id == 0 {
+            conn.execute(
+                "ALTER TABLE aimail_client_addresses ADD COLUMN host_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            tracing::info!(
+                operation = "schema_migration",
+                "Added aimail_client_addresses.host_id column to pre-existing database"
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -933,6 +1018,178 @@ pub struct PendingDeliveryRecord {
     pub payload: String,
     pub status: String,
     pub created_at: String,
+}
+
+/// One row of `address_workspace_binding` (the authoritative address mapping).
+#[derive(Debug, Clone)]
+pub struct AddressWorkspaceBindingRecord {
+    pub email_address: String,
+    pub system_id: String,
+    pub holder_host_id: String,
+    pub workspace_binding: String,
+    pub mapping_version: i64,
+    pub state: String,
+    pub valid_until: Option<String>,
+    pub welcome_state: String,
+    pub welcome_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub unbound_at: Option<String>,
+}
+
+/// Is a binding in the active state AND inside its validity window?
+///
+/// Expiry does not delete the row: the state machine keeps `active`/`unbound`
+/// as the mapping truth and treats an expired `active` row as not active for
+/// pull/send/delivery. A malformed timestamp fails closed.
+#[must_use]
+pub fn workspace_binding_active_at(
+    state: &str,
+    valid_until: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if state != "active" {
+        return false;
+    }
+    match valid_until {
+        None => true,
+        Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|t| t.with_timezone(&chrono::Utc) > now)
+            .unwrap_or(false),
+    }
+}
+
+impl AddressWorkspaceBindingRecord {
+    #[must_use]
+    pub fn is_active_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        workspace_binding_active_at(&self.state, self.valid_until.as_deref(), now)
+    }
+}
+
+/// Result of the atomic activation commit's mapping transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceBindingTransition {
+    Created,
+    Renewed,
+    Restored,
+    Remapped,
+}
+
+impl WorkspaceBindingTransition {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "new",
+            Self::Renewed => "renewal",
+            Self::Restored => "restored",
+            Self::Remapped => "remapped",
+        }
+    }
+}
+
+/// Result of an owner release call.
+#[derive(Debug, Clone)]
+pub enum WorkspaceBindingRelease {
+    Released {
+        mapping_version: i64,
+        welcome_state: String,
+    },
+    AlreadyUnbound {
+        mapping_version: Option<i64>,
+    },
+}
+
+impl WorkspaceBindingWitness {
+    #[must_use]
+    pub fn is_active_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let Some(state) = self.binding_state.as_deref() else {
+            return false;
+        };
+        let holder_ok = self
+            .holder_host_id
+            .as_deref()
+            .is_some_and(|holder| !holder.is_empty() && holder == self.host_id);
+        holder_ok
+            && self.workspace_binding.is_some()
+            && workspace_binding_active_at(state, self.valid_until.as_deref(), now)
+    }
+}
+
+/// A pending/two-phase manager transfer row.
+#[derive(Debug, Clone)]
+pub struct ManagerTransferRecord {
+    pub id: String,
+    pub system_id: String,
+    pub address: String,
+    pub old_manager: String,
+    pub new_manager: String,
+    pub token_hash: String,
+    pub state: String,
+    pub expires_at: String,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ManagerTransferOutcome {
+    Confirmed {
+        old_manager: String,
+        new_manager: String,
+        system_id: String,
+    },
+    Cancelled {
+        old_manager: String,
+        new_manager: String,
+        system_id: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct ManagerRecoveryOutcome {
+    pub old_manager: String,
+    pub new_manager: String,
+    pub system_id: String,
+}
+
+fn address_workspace_binding_row(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<AddressWorkspaceBindingRecord> {
+    Ok(AddressWorkspaceBindingRecord {
+        email_address: r.get(0)?,
+        system_id: r.get(1)?,
+        holder_host_id: r.get(2)?,
+        workspace_binding: r.get(3)?,
+        mapping_version: r.get(4)?,
+        state: r.get(5)?,
+        valid_until: r.get(6)?,
+        welcome_state: r.get(7)?,
+        welcome_at: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        unbound_at: r.get(11)?,
+    })
+}
+
+fn manager_transfer_row(r: &rusqlite::Row) -> rusqlite::Result<ManagerTransferRecord> {
+    Ok(ManagerTransferRecord {
+        id: r.get(0)?,
+        system_id: r.get(1)?,
+        address: r.get(2)?,
+        old_manager: r.get(3)?,
+        new_manager: r.get(4)?,
+        token_hash: r.get(5)?,
+        state: r.get(6)?,
+        expires_at: r.get(7)?,
+        created_at: r.get(8)?,
+        resolved_at: r.get(9)?,
+    })
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn system_domain_row(r: &rusqlite::Row) -> rusqlite::Result<SystemDomainRecord> {
@@ -1879,12 +2136,12 @@ impl Database {
         aimail_client_id: &str,
         address: &str,
         system_id: &str,
+        host_id: &str,
     ) -> AppResult<()> {
         let id = aimail_client_id.trim().to_string();
-        let cache_key = id.clone(); // survives the closure move; the group we patch
         let addr = address.trim().to_lowercase();
-        let bind_addr = addr.clone();
         let sid = system_id.trim().to_string();
+        let host_id = host_id.trim().to_string();
         // The address may be TRANSFERRED from another AimailClientId (upsert on the address PK), in
         // which case both groups' witness sets change.
         let previous_owner: Option<String> = self
@@ -1899,12 +2156,13 @@ impl Database {
                     )
                     .optional()?;
                 conn.execute(
-                    "INSERT INTO aimail_client_addresses (address, aimail_client_id, system_id)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO aimail_client_addresses (address, aimail_client_id, system_id, host_id)
+                     VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(address) DO UPDATE SET
                        aimail_client_id = excluded.aimail_client_id,
-                       system_id = excluded.system_id",
-                    params![addr, id_for_write, sid],
+                       system_id = excluded.system_id,
+                       host_id = excluded.host_id",
+                    params![addr, id_for_write, sid, host_id],
                 )?;
                 if let Some(previous_owner) = previous.as_deref() {
                     if previous_owner != id_for_write {
@@ -1920,14 +2178,13 @@ impl Database {
             })
             .await?;
         if let Some(prev) = previous_owner.as_deref() {
-            if prev != cache_key {
-                self.anchor_cache_remove_address(prev, &bind_addr);
+            if prev != aimail_client_id {
+                self.invalidate_workspace_binding_witnesses(prev);
             }
         }
-        // Patch, not invalidate: a first-time activation of this group has no cached entry (nothing to
-        // do), and adding an address to a warm group keeps it warm — the strict rule still sees the
-        // new address as "bound but unanchored" until `set_address_anchor` runs.
-        self.anchor_cache_add_address(&cache_key, &bind_addr);
+        // The group's witness set (membership + binding) changed: force the next pull
+        // to read the authoritative rows.
+        self.invalidate_workspace_binding_witnesses(aimail_client_id);
         Ok(())
     }
 
@@ -1942,6 +2199,7 @@ impl Database {
         system_ids: &[String],
         membership_hash: &str,
         actor: &str,
+        host_id: &str,
     ) -> AppResult<u64> {
         let old = old_client_id.trim().to_string();
         let new = new_client_id.trim().to_string();
@@ -1954,62 +2212,82 @@ impl Database {
         wanted_systems.dedup();
         let expected_hash = membership_hash.trim().to_string();
         let actor = actor.trim().to_string();
-        self.call_tx(move |tx| {
-            let mut stmt = tx.prepare(
-                "SELECT address, system_id FROM aimail_client_addresses
+        let expected_host = host_id.trim().to_string();
+        let old_for_cache = old.clone();
+        let new_for_cache = new.clone();
+        let moved = self
+            .call_tx(move |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT address, system_id, host_id FROM aimail_client_addresses
                  WHERE aimail_client_id = ?1 ORDER BY address",
-            )?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map(params![&old], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if rows.is_empty() {
-                return Err(AppError::NotFound("old client has no members".to_string()));
-            }
-            if crate::core::client::membership_hash(&rows) != expected_hash {
-                return Err(AppError::Conflict(
-                    "membership hash no longer matches the client".to_string(),
-                ));
-            }
-            let actual_systems: Vec<String> = rows
-                .iter()
-                .map(|(_, system_id)| system_id.trim().to_string())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if actual_systems != wanted_systems {
-                return Err(AppError::Conflict(
-                    "system_ids do not match the client membership".to_string(),
-                ));
-            }
-            let new_members: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM aimail_client_addresses WHERE aimail_client_id = ?1",
-                params![&new],
-                |r| r.get(0),
-            )?;
-            if new_members > 0 {
-                return Err(AppError::Conflict(
-                    "new client already has members".to_string(),
-                ));
-            }
-            let moved = tx.execute(
-                "UPDATE aimail_client_addresses SET aimail_client_id = ?1
+                )?;
+                let rows: Vec<(String, String, String)> = stmt
+                    .query_map(params![&old], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if rows.is_empty() {
+                    return Err(AppError::NotFound("old client has no members".to_string()));
+                }
+                if rows
+                    .iter()
+                    .any(|(_, _, row_host)| row_host != &expected_host)
+                {
+                    return Err(AppError::Conflict(
+                        "host_id does not match the client membership".to_string(),
+                    ));
+                }
+                let membership_rows: Vec<(String, String)> = rows
+                    .iter()
+                    .map(|(address, system_id, _)| (address.clone(), system_id.clone()))
+                    .collect();
+                if crate::core::client::membership_hash(&membership_rows) != expected_hash {
+                    return Err(AppError::Conflict(
+                        "membership hash no longer matches the client".to_string(),
+                    ));
+                }
+                let actual_systems: Vec<String> = rows
+                    .iter()
+                    .map(|(_, system_id, _)| system_id.trim().to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if actual_systems != wanted_systems {
+                    return Err(AppError::Conflict(
+                        "system_ids do not match the client membership".to_string(),
+                    ));
+                }
+                let new_members: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM aimail_client_addresses WHERE aimail_client_id = ?1",
+                    params![&new],
+                    |r| r.get(0),
+                )?;
+                if new_members > 0 {
+                    return Err(AppError::Conflict(
+                        "new client already has members".to_string(),
+                    ));
+                }
+                let moved = tx.execute(
+                    "UPDATE aimail_client_addresses SET aimail_client_id = ?1
                  WHERE aimail_client_id = ?2",
-                params![&new, &old],
-            )?;
-            if moved != rows.len() {
-                return Err(AppError::Internal(
-                    "client membership changed during rebind".to_string(),
-                ));
-            }
-            tx.execute(
-                "INSERT INTO aimail_client_rebinds
+                    params![&new, &old],
+                )?;
+                if moved != rows.len() {
+                    return Err(AppError::Internal(
+                        "client membership changed during rebind".to_string(),
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO aimail_client_rebinds
                  (old_client_id, new_client_id, system_ids, membership_hash, actor)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&old, &new, actual_systems.join(","), &expected_hash, &actor],
-            )?;
-            Ok(moved as u64)
-        })
-        .await
+                    params![&old, &new, actual_systems.join(","), &expected_hash, &actor],
+                )?;
+                Ok(moved as u64)
+            })
+            .await?;
+        // Both groups' witness sets changed ownership.
+        self.invalidate_workspace_binding_witnesses(&old_for_cache);
+        self.invalidate_workspace_binding_witnesses(&new_for_cache);
+        Ok(moved)
     }
 
     /// Remove one member from a client. Address DID/anchor/API-key state is deliberately untouched.
@@ -2024,7 +2302,6 @@ impl Database {
         let address = address.trim().to_lowercase();
         let system_id = system_id.trim().to_string();
         let actor = actor.trim().to_string();
-        let cache_address = address.clone();
         let removed = self
             .call_tx(move |tx| {
                 let changed = tx.execute(
@@ -2044,7 +2321,7 @@ impl Database {
             })
             .await?;
         if removed {
-            self.anchor_cache_remove_address(aimail_client_id, cache_address.as_str());
+            self.invalidate_workspace_binding_witnesses(aimail_client_id);
         }
         Ok(removed)
     }
@@ -2084,9 +2361,7 @@ impl Database {
             })
             .await?;
         if let Some(asid) = removed_owner.as_ref() {
-            // The group's witness set shrank: patch that one group so its next pull stops demanding
-            // an anchor for an address that is gone — without a re-read.
-            self.anchor_cache_remove_address(asid, address);
+            self.invalidate_workspace_binding_witnesses(asid);
         }
         Ok(removed_owner.is_some())
     }
@@ -2111,64 +2386,6 @@ impl Database {
         })
         .await
     }
-    /// Record the anchor identifier for one address (opaque client-side hash).
-    ///
-    /// Overwriting is intentional: a legitimate re-anchor (contract §13.3 move) is an explicit,
-    /// authenticated action by the key holder, and this call is how the gateway learns the new value.
-    pub async fn set_address_anchor(&self, email: &str, anchor_id: &str) -> AppResult<()> {
-        let email = email.to_lowercase();
-        let anchor_id = anchor_id.to_string();
-        // Re-anchoring must take effect on the VERY next pull: this row is the witness the pull is
-        // compared against, so a stale cache would accept a moved address — the exact defect §7.1
-        // exists to prevent. The owner of the address is resolved in the SAME connection as the
-        // write, so the cache patch costs one primary-key lookup and touches only that group.
-        let email_for_cache = email.clone();
-        let anchor_for_cache = anchor_id.clone();
-        let owner: Option<String> = self
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO address_anchor (email_address, anchor_id, updated_at)
-                     VALUES (?1, ?2, datetime('now'))
-                     ON CONFLICT(email_address) DO UPDATE SET
-                        anchor_id = excluded.anchor_id,
-                        updated_at = excluded.updated_at",
-                    params![&email, &anchor_id],
-                )?;
-                // Not bound yet (activation order) ⇒ nothing cached for it; the bind patches.
-                let asid = conn
-                    .query_row(
-                        "SELECT aimail_client_id FROM aimail_client_addresses WHERE address = ?1",
-                        params![email],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                Ok(asid)
-            })
-            .await?;
-        if let Some(asid) = owner {
-            // Patch the single slot instead of dropping the entry: an activation must not cost the
-            // group a re-read (and it is exactly the moment a re-read is most likely, since the host
-            // re-arms right after activation).
-            self.anchor_cache_set_anchor(&asid, &email_for_cache, &anchor_for_cache);
-        }
-        Ok(())
-    }
-
-    /// The anchor identifier recorded for one address (`None` = never registered).
-    pub async fn get_address_anchor(&self, email: &str) -> AppResult<Option<String>> {
-        let email = email.to_lowercase();
-        self.call(move |conn| {
-            conn.query_row(
-                "SELECT anchor_id FROM address_anchor WHERE email_address = ?1",
-                params![email],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-        .await
-    }
-
     /// The anchor id already registered for one `(did, address)` pair (idempotent issuance).
     pub async fn get_did_binding(&self, did: &str, address: &str) -> AppResult<Option<String>> {
         let did = did.to_string();
@@ -2591,32 +2808,35 @@ impl Database {
         .await
     }
 
-    /// Cached view of [`Self::list_aimail_client_address_anchors`] — the hot path's accessor.
+    /// Cached view of [`Self::list_aimail_client_address_witnesses`] — the pull hot path.
     ///
-    /// A hit costs one `RwLock` read + an `Arc` clone (no pool, no query); a miss costs one indexed
-    /// statement on the blocking pool and stores the result.
-    pub async fn aimail_client_address_anchors_cached(
+    /// A hit costs one `RwLock` read + an `Arc` clone (no pool, no query); a miss costs one
+    /// indexed statement on the blocking pool and stores the result. Every writer that changes
+    /// membership or a binding invalidates the affected group.
+    pub async fn aimail_client_address_witnesses_cached(
         &self,
         aimail_client_id: &str,
-    ) -> AppResult<AnchorWitnesses> {
+    ) -> AppResult<WorkspaceBindingWitnesses> {
         let key = aimail_client_id.trim().to_string();
-        if let Ok(cache) = self.anchor_cache.read() {
+        if let Ok(cache) = self.workspace_binding_cache.read() {
             if let Some((_, hit)) = cache.get(&key) {
                 return Ok(hit.clone());
             }
         }
-        let rows = Arc::new(self.list_aimail_client_address_anchors(&key).await?);
-        self.anchor_cache_store(key, rows.clone());
+        let rows = Arc::new(self.list_aimail_client_address_witnesses(&key).await?);
+        self.workspace_binding_cache_store(key, rows.clone());
         Ok(rows)
     }
 
     /// Store one group's witnesses, evicting the OLDEST insertion when the map is at capacity.
-    fn anchor_cache_store(&self, key: String, rows: AnchorWitnesses) {
-        let seq = self.anchor_cache_seq.fetch_add(1, Ordering::Relaxed);
-        let Ok(mut cache) = self.anchor_cache.write() else {
+    fn workspace_binding_cache_store(&self, key: String, rows: WorkspaceBindingWitnesses) {
+        let seq = self
+            .workspace_binding_cache_seq
+            .fetch_add(1, Ordering::Relaxed);
+        let Ok(mut cache) = self.workspace_binding_cache.write() else {
             return;
         };
-        if cache.len() >= ANCHOR_CACHE_MAX && !cache.contains_key(&key) {
+        if cache.len() >= WORKSPACE_BINDING_CACHE_MAX && !cache.contains_key(&key) {
             let oldest = cache
                 .iter()
                 .min_by_key(|(_, (seq, _))| *seq)
@@ -2628,111 +2848,815 @@ impl Database {
         cache.insert(key, (seq, rows));
     }
 
-    /// Add an address to a cached group's witness set (`None` = bound, not yet anchored).
-    ///
-    /// A brand-new address in an EXISTING group does change what that group must prove (the strict
-    /// rule demands an anchor for every bound address), so the entry is patched rather than ignored —
-    /// patching keeps it correct without the 30 µs re-read an invalidation would cause.
-    fn anchor_cache_add_address(&self, aimail_client_id: &str, address: &str) {
-        let Ok(mut cache) = self.anchor_cache.write() else {
-            return;
-        };
-        let Some((_, entry)) = cache.get_mut(aimail_client_id.trim()) else {
-            return; // not cached ⇒ the next pull reads the truth
-        };
-        let rows = Arc::make_mut(entry);
-        let addr = address.trim().to_lowercase();
-        if rows.iter().any(|(a, _)| a == &addr) {
-            return; // re-bind of a known address does not change the witness set
-        }
-        rows.push((addr, None));
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-
-    /// Set one address's registered anchor inside a cached group (creates the slot if absent).
-    ///
-    /// When the entry does not know the address at all, the cache and the DB have drifted apart —
-    /// drop the entry (one re-read) rather than guess.
-    fn anchor_cache_set_anchor(&self, aimail_client_id: &str, address: &str, anchor: &str) {
-        let Ok(mut cache) = self.anchor_cache.write() else {
-            return;
-        };
-        let key = aimail_client_id.trim();
-        let Some((_, entry)) = cache.get_mut(key) else {
-            return;
-        };
-        let rows = Arc::make_mut(entry);
-        let addr = address.trim().to_lowercase();
-        match rows.iter_mut().find(|(a, _)| a == &addr) {
-            Some(slot) => slot.1 = Some(anchor.to_string()),
-            None => {
-                cache.remove(key);
-            }
+    /// Drop one group's cached witness set so the next pull re-reads the DB.
+    pub fn invalidate_workspace_binding_witnesses(&self, aimail_client_id: &str) {
+        if let Ok(mut cache) = self.workspace_binding_cache.write() {
+            cache.remove(aimail_client_id.trim());
         }
     }
 
-    /// Remove one address from a cached group (unbind). Entry without it ⇒ drop it (drift).
-    fn anchor_cache_remove_address(&self, aimail_client_id: &str, address: &str) {
-        let Ok(mut cache) = self.anchor_cache.write() else {
-            return;
-        };
-        let key = aimail_client_id.trim();
-        let Some((_, entry)) = cache.get_mut(key) else {
-            return;
-        };
-        let rows = Arc::make_mut(entry);
-        let addr = address.trim().to_lowercase();
-        let before = rows.len();
-        rows.retain(|(a, _)| a != &addr);
-        if rows.len() == before && before > 0 {
-            // The cached group claims an address set that does not include this one: re-read next time.
-            cache.remove(key);
-        }
-    }
-
-    /// Every address of an AimailClientId WITH its registered anchor (`None` = never registered).
-    ///
-    /// ONE statement on purpose: this feeds the per-pull anchor enforcement (§7.1), which runs on
-    /// every SSE connect, every long-poll and every ack — a second round-trip here would double the
-    /// hot path's DB cost. Both sides are indexed: the `aimail_client_addresses(aimail_client_id)`
-    /// index bounds the scan, and `address_anchor.email_address` is the primary key of the join.
-    pub async fn list_aimail_client_address_anchors(
+    /// Every address of an AimailClientId with its membership host_id and the current
+    /// `address_workspace_binding` row (if any). One statement: this runs on every pull.
+    pub async fn list_aimail_client_address_witnesses(
         &self,
         aimail_client_id: &str,
-    ) -> AppResult<Vec<(String, Option<String>)>> {
+    ) -> AppResult<Vec<WorkspaceBindingWitness>> {
         let id = aimail_client_id.trim().to_string();
         self.call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT a.address, m.anchor_id
+                "SELECT a.address, a.host_id, b.workspace_binding, b.state,
+                        b.holder_host_id, b.valid_until
                  FROM aimail_client_addresses a
-                 LEFT JOIN address_anchor m ON m.email_address = lower(a.address)
+                 LEFT JOIN address_workspace_binding b ON b.email_address = lower(a.address)
                  WHERE a.aimail_client_id = ?1 ORDER BY a.address",
             )?;
-            let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            let rows = stmt.query_map(params![id], |r| {
+                Ok(WorkspaceBindingWitness {
+                    address: r.get(0)?,
+                    host_id: r.get(1)?,
+                    workspace_binding: r.get(2)?,
+                    binding_state: r.get(3)?,
+                    holder_host_id: r.get(4)?,
+                    valid_until: r.get(5)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
         .await
     }
 
-    /// Anchor identifiers for every address of an AimailClientId (only the ones registered).
-    ///
-    /// Thin filter over [`Self::list_aimail_client_address_anchors`] so there is exactly one SQL
-    /// statement for this shape (no drift between the two views of the same rows).
-    pub async fn list_aimail_client_anchors(
+    /// The current `address_workspace_binding` row for one address.
+    pub async fn get_address_workspace_binding(
+        &self,
+        email: &str,
+    ) -> AppResult<Option<AddressWorkspaceBindingRecord>> {
+        let email = email.trim().to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                        mapping_version, state, valid_until, welcome_state, welcome_at,
+                        created_at, updated_at, unbound_at
+                 FROM address_workspace_binding WHERE email_address = ?1",
+                params![email],
+                address_workspace_binding_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Is this address's workspace binding active *and* unexpired right now?
+    pub async fn is_workspace_binding_active(
+        &self,
+        email: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> AppResult<bool> {
+        Ok(self
+            .get_address_workspace_binding(email)
+            .await?
+            .is_some_and(|row| row.is_active_at(now)))
+    }
+
+    /// Look up the membership row for one client/address/system and return its stable host_id.
+    pub async fn aimail_client_membership_host(
         &self,
         aimail_client_id: &str,
-    ) -> AppResult<Vec<(String, String)>> {
-        let rows = self
-            .list_aimail_client_address_anchors(aimail_client_id)
+        address: &str,
+        system_id: &str,
+    ) -> AppResult<Option<String>> {
+        let client = aimail_client_id.trim().to_string();
+        let address = address.trim().to_lowercase();
+        let system_id = system_id.trim().to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT host_id FROM aimail_client_addresses
+                 WHERE aimail_client_id = ?1 AND address = ?2 AND system_id = ?3",
+                params![client, address, system_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Atomically commit one activation: the AddressWorkspaceBinding transition plus the
+    /// membership HostID/HostDID row. This is the only write path for the mapping state machine.
+    ///
+    /// Conflict on an active row with a different holder or digest is returned as
+    /// `AppError::Conflict("workspace_binding_conflict")` *before* any state is written.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_address_workspace_binding(
+        &self,
+        aimail_client_id: &str,
+        email: &str,
+        system_id: &str,
+        host_id: &str,
+        workspace_binding: &str,
+        valid_until: Option<&str>,
+        welcome_eligible: bool,
+    ) -> AppResult<(
+        AddressWorkspaceBindingRecord,
+        WorkspaceBindingTransition,
+        Option<String>,
+    )> {
+        let client = aimail_client_id.trim().to_string();
+        let email = email.trim().to_lowercase();
+        let system_id = system_id.trim().to_string();
+        let host_id = host_id.trim().to_string();
+        let workspace_binding = workspace_binding.trim().to_lowercase();
+        let valid_until = valid_until.map(str::to_string);
+        let now = now_rfc3339();
+        let result = self
+            .call_tx(move |tx| {
+                let existing = tx
+                    .query_row(
+                        "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                                mapping_version, state, valid_until, welcome_state, welcome_at,
+                                created_at, updated_at, unbound_at
+                         FROM address_workspace_binding WHERE email_address = ?1",
+                        params![email],
+                        address_workspace_binding_row,
+                    )
+                    .optional()?;
+                let transition = match existing.as_ref() {
+                    Some(row) if row.state == "active" => {
+                        if row.holder_host_id != host_id
+                            || row.workspace_binding != workspace_binding
+                        {
+                            return Err(AppError::Conflict(
+                                "workspace_binding_conflict".to_string(),
+                            ));
+                        }
+                        tx.execute(
+                            "UPDATE address_workspace_binding
+                             SET system_id = ?2, valid_until = ?3, updated_at = ?4
+                             WHERE email_address = ?1 AND state = 'active'",
+                            params![email, system_id, valid_until, now],
+                        )?;
+                        WorkspaceBindingTransition::Renewed
+                    }
+                    Some(row) if row.state == "unbound" => {
+                        let same_mapping = row.holder_host_id == host_id
+                            && row.workspace_binding == workspace_binding;
+                        let version = if same_mapping {
+                            row.mapping_version
+                        } else {
+                            row.mapping_version + 1
+                        };
+                        tx.execute(
+                            "UPDATE address_workspace_binding
+                             SET system_id = ?2, holder_host_id = ?3, workspace_binding = ?4,
+                                 mapping_version = ?5, state = 'active', valid_until = ?6,
+                                 updated_at = ?7, unbound_at = NULL
+                             WHERE email_address = ?1 AND state = 'unbound'",
+                            params![
+                                email,
+                                system_id,
+                                host_id,
+                                workspace_binding,
+                                version,
+                                valid_until,
+                                now
+                            ],
+                        )?;
+                        if same_mapping {
+                            WorkspaceBindingTransition::Restored
+                        } else {
+                            WorkspaceBindingTransition::Remapped
+                        }
+                    }
+                    Some(row) => {
+                        return Err(AppError::Internal(format!(
+                            "address_workspace_binding has invalid state '{}'",
+                            row.state
+                        )));
+                    }
+                    None => {
+                        let welcome_state = if welcome_eligible { "pending" } else { "none" };
+                        tx.execute(
+                            "INSERT INTO address_workspace_binding
+                                (email_address, system_id, holder_host_id, workspace_binding,
+                                 mapping_version, state, valid_until, welcome_state, welcome_at,
+                                 created_at, updated_at, unbound_at)
+                             VALUES (?1, ?2, ?3, ?4, 1, 'active', ?5, ?6, NULL, ?7, ?7, NULL)",
+                            params![
+                                email,
+                                system_id,
+                                host_id,
+                                workspace_binding,
+                                valid_until,
+                                welcome_state,
+                                now
+                            ],
+                        )?;
+                        WorkspaceBindingTransition::Created
+                    }
+                };
+                let previous: Option<String> = tx
+                    .query_row(
+                        "SELECT aimail_client_id FROM aimail_client_addresses WHERE address = ?1",
+                        params![email],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "INSERT INTO aimail_client_addresses
+                        (address, aimail_client_id, system_id, host_id)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(address) DO UPDATE SET
+                       aimail_client_id = excluded.aimail_client_id,
+                       system_id = excluded.system_id,
+                       host_id = excluded.host_id",
+                    params![email, client, system_id, host_id],
+                )?;
+                if let Some(previous_owner) = previous.as_deref() {
+                    if previous_owner != client {
+                        tx.execute(
+                            "INSERT INTO aimail_client_transfers
+                             (address, old_client_id, new_client_id, system_id)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![email, previous_owner, client, system_id],
+                        )?;
+                    }
+                }
+                let record = tx.query_row(
+                    "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                            mapping_version, state, valid_until, welcome_state, welcome_at,
+                            created_at, updated_at, unbound_at
+                     FROM address_workspace_binding WHERE email_address = ?1",
+                    params![email],
+                    address_workspace_binding_row,
+                )?;
+                Ok((record, transition, previous))
+            })
             .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(address, anchor)| anchor.map(|a| (address, a)))
-            .collect())
+        if let Some(prev) = result.2.as_deref() {
+            if prev != aimail_client_id {
+                self.invalidate_workspace_binding_witnesses(prev);
+            }
+        }
+        self.invalidate_workspace_binding_witnesses(aimail_client_id);
+        Ok(result)
+    }
+
+    /// Owner release: active + matching holder/digest → unbound (pending welcome becomes
+    /// cancelled). An already-unbound or missing row is an idempotent success.
+    pub async fn release_address_workspace_binding(
+        &self,
+        aimail_client_id: &str,
+        email: &str,
+        host_id: &str,
+        workspace_binding: &str,
+    ) -> AppResult<WorkspaceBindingRelease> {
+        let email = email.trim().to_lowercase();
+        let host_id = host_id.trim().to_string();
+        let workspace_binding = workspace_binding.trim().to_lowercase();
+        let now = now_rfc3339();
+        let outcome = self
+            .call_tx(move |tx| {
+                let existing = tx
+                    .query_row(
+                        "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                                mapping_version, state, valid_until, welcome_state, welcome_at,
+                                created_at, updated_at, unbound_at
+                         FROM address_workspace_binding WHERE email_address = ?1",
+                        params![email],
+                        address_workspace_binding_row,
+                    )
+                    .optional()?;
+                let Some(row) = existing else {
+                    return Ok(WorkspaceBindingRelease::AlreadyUnbound {
+                        mapping_version: None,
+                    });
+                };
+                if row.state == "unbound" {
+                    return Ok(WorkspaceBindingRelease::AlreadyUnbound {
+                        mapping_version: Some(row.mapping_version),
+                    });
+                }
+                if row.state != "active" {
+                    return Err(AppError::Internal(format!(
+                        "address_workspace_binding has invalid state '{}'",
+                        row.state
+                    )));
+                }
+                if row.holder_host_id != host_id || row.workspace_binding != workspace_binding {
+                    return Err(AppError::Conflict("workspace_binding_conflict".to_string()));
+                }
+                tx.execute(
+                    "UPDATE address_workspace_binding
+                     SET state = 'unbound',
+                         unbound_at = ?2,
+                         updated_at = ?2,
+                         welcome_state = CASE
+                             WHEN welcome_state = 'pending' THEN 'cancelled'
+                             ELSE welcome_state
+                         END
+                     WHERE email_address = ?1 AND state = 'active'",
+                    params![email, now],
+                )?;
+                let welcome_state: String = tx.query_row(
+                    "SELECT welcome_state FROM address_workspace_binding WHERE email_address = ?1",
+                    params![email],
+                    |r| r.get(0),
+                )?;
+                Ok(WorkspaceBindingRelease::Released {
+                    mapping_version: row.mapping_version,
+                    welcome_state,
+                })
+            })
+            .await?;
+        self.invalidate_workspace_binding_witnesses(aimail_client_id);
+        Ok(outcome)
+    }
+
+    /// Bindings whose first-activation welcome is waiting for the worker (oldest first).
+    pub async fn list_pending_welcome_bindings(
+        &self,
+        limit: i64,
+    ) -> AppResult<Vec<AddressWorkspaceBindingRecord>> {
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                        mapping_version, state, valid_until, welcome_state, welcome_at,
+                        created_at, updated_at, unbound_at
+                 FROM address_workspace_binding
+                 WHERE state = 'active' AND welcome_state = 'pending'
+                 ORDER BY updated_at, email_address LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], address_workspace_binding_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Atomically claim one pending welcome (`pending → sending`, `welcome_at` fixed once).
+    pub async fn claim_pending_welcome(
+        &self,
+        email: &str,
+    ) -> AppResult<Option<AddressWorkspaceBindingRecord>> {
+        let email = email.trim().to_lowercase();
+        let now = now_rfc3339();
+        self.call_tx(move |tx| {
+            let changed = tx.execute(
+                "UPDATE address_workspace_binding
+                 SET welcome_state = 'sending',
+                     welcome_at = COALESCE(welcome_at, ?2),
+                     updated_at = ?2
+                 WHERE email_address = ?1 AND state = 'active' AND welcome_state = 'pending'",
+                params![email, now],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            tx.query_row(
+                "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                        mapping_version, state, valid_until, welcome_state, welcome_at,
+                        created_at, updated_at, unbound_at
+                 FROM address_workspace_binding WHERE email_address = ?1",
+                params![email],
+                address_workspace_binding_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Finish a claimed welcome: success → sent (unless the address became unbound, then
+    /// cancelled); failure → back to pending so the periodic scan retries.
+    pub async fn finish_welcome_delivery(&self, email: &str, delivered: bool) -> AppResult<()> {
+        let email = email.trim().to_lowercase();
+        let now = now_rfc3339();
+        self.call(move |conn| {
+            if delivered {
+                conn.execute(
+                    "UPDATE address_workspace_binding
+                     SET welcome_state = CASE WHEN state = 'active' THEN 'sent' ELSE 'cancelled' END,
+                         updated_at = ?2
+                     WHERE email_address = ?1 AND welcome_state = 'sending'",
+                    params![email, now],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE address_workspace_binding
+                     SET welcome_state = CASE WHEN state = 'active' THEN 'pending' ELSE 'cancelled' END,
+                         updated_at = ?2
+                     WHERE email_address = ?1 AND welcome_state = 'sending'",
+                    params![email, now],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Abandon a claimed welcome without sending (manager/persona conditions changed).
+    pub async fn abandon_welcome(&self, email: &str) -> AppResult<()> {
+        let email = email.trim().to_lowercase();
+        let now = now_rfc3339();
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE address_workspace_binding
+                 SET welcome_state = 'none', updated_at = ?2
+                 WHERE email_address = ?1 AND welcome_state = 'sending' AND state = 'active'",
+                params![email, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Create one pending manager transfer. Refuses when another pending transfer exists
+    /// (expired pending rows are resolved first) and when the current manager no longer
+    /// matches the request's old_manager.
+    pub async fn create_manager_transfer(
+        &self,
+        system_id: &str,
+        address: &str,
+        old_manager: &str,
+        new_manager: &str,
+        token_hash: &str,
+        expires_at: &str,
+    ) -> AppResult<ManagerTransferRecord> {
+        let system_id = system_id.trim().to_string();
+        let address = address.trim().to_lowercase();
+        let old_manager = old_manager.trim().to_lowercase();
+        let new_manager = new_manager.trim().to_lowercase();
+        let token_hash = token_hash.trim().to_string();
+        let expires_at = expires_at.trim().to_string();
+        let now = now_rfc3339();
+        let id = format!("mgr_{}", uuid::Uuid::new_v4());
+        let id_for_tx = id.clone();
+        self.call_tx(move |tx| {
+            let pending = tx
+                .query_row(
+                    "SELECT id, state, expires_at FROM manager_transfers
+                     WHERE address = ?1 AND state = 'pending' LIMIT 1",
+                    params![address],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                )
+                .optional()?;
+            if let Some((pending_id, _, pending_expires)) = pending {
+                if pending_expires <= now {
+                    tx.execute(
+                        "UPDATE manager_transfers SET state = 'expired', resolved_at = ?2 WHERE id = ?1",
+                        params![pending_id, now],
+                    )?;
+                } else {
+                    return Err(AppError::Conflict(
+                        "a manager change is already pending for this address".to_string(),
+                    ));
+                }
+            }
+            let meta: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT system_id, manager_address FROM domain_addr_meta WHERE email_address = ?1",
+                    params![address],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((meta_system_id, meta_manager)) = meta else {
+                return Err(AppError::NotFound(format!(
+                    "agent metadata not found for {address}"
+                )));
+            };
+            if meta_system_id != system_id || !meta_manager.eq_ignore_ascii_case(&old_manager) {
+                return Err(AppError::Conflict(
+                    "address manager changed before the request was recorded".to_string(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO manager_transfers
+                    (id, system_id, address, old_manager, new_manager, token_hash, state,
+                     expires_at, created_at, resolved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, NULL)",
+                params![
+                    id_for_tx,
+                    system_id,
+                    address,
+                    old_manager,
+                    new_manager,
+                    token_hash,
+                    expires_at,
+                    now
+                ],
+            )?;
+            tx.query_row(
+                "SELECT id, system_id, address, old_manager, new_manager, token_hash, state,
+                        expires_at, created_at, resolved_at
+                 FROM manager_transfers WHERE id = ?1",
+                params![id_for_tx],
+                manager_transfer_row,
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// The pending transfer for one managed address, if any.
+    pub async fn get_pending_manager_transfer(
+        &self,
+        address: &str,
+    ) -> AppResult<Option<ManagerTransferRecord>> {
+        let address = address.trim().to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT id, system_id, address, old_manager, new_manager, token_hash, state,
+                        expires_at, created_at, resolved_at
+                 FROM manager_transfers WHERE address = ?1 AND state = 'pending' LIMIT 1",
+                params![address],
+                manager_transfer_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// New-manager confirmation: the pending transfer is verified (sender = new manager,
+    /// token, expiry, unchanged old manager) and `domain_addr_meta.manager_address` plus the
+    /// manager whitelist are updated in the SAME transaction.
+    pub async fn confirm_manager_transfer(
+        &self,
+        address: &str,
+        sender: &str,
+        token_hash: &str,
+    ) -> AppResult<ManagerTransferOutcome> {
+        let address = address.trim().to_lowercase();
+        let sender = sender.trim().to_lowercase();
+        let token_hash = token_hash.trim().to_string();
+        let now = now_rfc3339();
+        let outcome = self
+            .call_tx(move |tx| {
+                let pending = tx
+                    .query_row(
+                        "SELECT id, system_id, address, old_manager, new_manager, token_hash,
+                                state, expires_at, created_at, resolved_at
+                         FROM manager_transfers WHERE address = ?1 AND state = 'pending' LIMIT 1",
+                        params![address],
+                        manager_transfer_row,
+                    )
+                    .optional()?;
+                let Some(pending) = pending else {
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason: "no pending manager change for this address".to_string(),
+                    });
+                };
+                if pending.expires_at <= now {
+                    tx.execute(
+                        "UPDATE manager_transfers SET state = 'expired', resolved_at = ?2 WHERE id = ?1",
+                        params![pending.id, now],
+                    )?;
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason: "manager change confirmation has expired".to_string(),
+                    });
+                }
+                if !pending.new_manager.eq_ignore_ascii_case(&sender) {
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason: format!(
+                            "sender {sender} is not the pending new manager of {address}"
+                        ),
+                    });
+                }
+                if pending.token_hash != token_hash {
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason: "manager change token does not match".to_string(),
+                    });
+                }
+                let meta: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT system_id, manager_address FROM domain_addr_meta WHERE email_address = ?1",
+                        params![address],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((meta_system_id, meta_manager)) = meta else {
+                    tx.execute(
+                        "UPDATE manager_transfers SET state = 'cancelled', resolved_at = ?2 WHERE id = ?1",
+                        params![pending.id, now],
+                    )?;
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason: "agent metadata is missing".to_string(),
+                    });
+                };
+                if meta_system_id != pending.system_id
+                    || !meta_manager.eq_ignore_ascii_case(&pending.old_manager)
+                {
+                    tx.execute(
+                        "UPDATE manager_transfers SET state = 'cancelled', resolved_at = ?2 WHERE id = ?1",
+                        params![pending.id, now],
+                    )?;
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason:
+                            "the address manager changed after this request was created".to_string(),
+                    });
+                }
+                tx.execute(
+                    "UPDATE domain_addr_meta
+                     SET manager_address = ?2, updated_at = ?3
+                     WHERE email_address = ?1",
+                    params![address, pending.new_manager, now],
+                )?;
+                if !pending.old_manager.is_empty() {
+                    tx.execute(
+                        "DELETE FROM whitelists
+                         WHERE system_id = ?1 AND domain_addr = ?2 AND value = ?3",
+                        params![pending.system_id, address, pending.old_manager],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO whitelists
+                        (system_id, domain_addr, direction, value, description, is_active,
+                         created_at, category, api_key_id)
+                     VALUES (?1, ?2, 'all', ?3, ?4, 1, ?5, 'system', NULL)
+                     ON CONFLICT(system_id, domain_addr, value) DO UPDATE SET
+                       direction = 'all',
+                       is_active = 1,
+                       description = excluded.description",
+                    params![
+                        pending.system_id,
+                        address,
+                        pending.new_manager,
+                        "Agent ↔ Manager (auto-synced)",
+                        now
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE manager_transfers SET state = 'confirmed', resolved_at = ?2 WHERE id = ?1",
+                    params![pending.id, now],
+                )?;
+                Ok(ManagerTransferOutcome::Confirmed {
+                    old_manager: pending.old_manager,
+                    new_manager: pending.new_manager,
+                    system_id: pending.system_id,
+                })
+            })
+            .await?;
+        if let ManagerTransferOutcome::Confirmed {
+            old_manager,
+            new_manager,
+            ..
+        } = &outcome
+        {
+            self.whitelist_cache.invalidate(old_manager);
+            self.whitelist_cache.invalidate(new_manager);
+        }
+        Ok(outcome)
+    }
+
+    /// Old-manager cancellation of a pending transfer (token required).
+    pub async fn cancel_manager_transfer(
+        &self,
+        address: &str,
+        sender: &str,
+        token_hash: &str,
+    ) -> AppResult<ManagerTransferOutcome> {
+        let address = address.trim().to_lowercase();
+        let sender = sender.trim().to_lowercase();
+        let token_hash = token_hash.trim().to_string();
+        let now = now_rfc3339();
+        self.call_tx(move |tx| {
+            let pending = tx
+                .query_row(
+                    "SELECT id, system_id, address, old_manager, new_manager, token_hash,
+                            state, expires_at, created_at, resolved_at
+                     FROM manager_transfers WHERE address = ?1 AND state = 'pending' LIMIT 1",
+                    params![address],
+                    manager_transfer_row,
+                )
+                .optional()?;
+            let Some(pending) = pending else {
+                return Ok(ManagerTransferOutcome::Failed {
+                    reason: "no pending manager change for this address".to_string(),
+                });
+            };
+            if pending.expires_at <= now {
+                tx.execute(
+                    "UPDATE manager_transfers SET state = 'expired', resolved_at = ?2 WHERE id = ?1",
+                    params![pending.id, now],
+                )?;
+                return Ok(ManagerTransferOutcome::Failed {
+                    reason: "manager change request has expired".to_string(),
+                });
+            }
+            let meta_manager: Option<String> = tx
+                .query_row(
+                    "SELECT manager_address FROM domain_addr_meta WHERE email_address = ?1",
+                    params![address],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !meta_manager
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(&sender))
+                || !pending.old_manager.eq_ignore_ascii_case(&sender)
+            {
+                return Ok(ManagerTransferOutcome::Failed {
+                    reason: format!("sender {sender} is not the current manager of {address}"),
+                });
+            }
+            if pending.token_hash != token_hash {
+                return Ok(ManagerTransferOutcome::Failed {
+                    reason: "manager change token does not match".to_string(),
+                });
+            }
+            tx.execute(
+                "UPDATE manager_transfers SET state = 'cancelled', resolved_at = ?2 WHERE id = ?1",
+                params![pending.id, now],
+            )?;
+            Ok(ManagerTransferOutcome::Cancelled {
+                old_manager: pending.old_manager,
+                new_manager: pending.new_manager,
+                system_id: pending.system_id,
+            })
+        })
+        .await
+    }
+
+    /// Platform-only manager recovery: update manager + whitelist, cancel a stale pending
+    /// transfer, and write a durable audit row — all in one transaction.
+    pub async fn recover_address_manager(
+        &self,
+        address: &str,
+        new_manager: &str,
+        actor: &str,
+        reason: &str,
+    ) -> AppResult<Option<ManagerRecoveryOutcome>> {
+        let address = address.trim().to_lowercase();
+        let new_manager = new_manager.trim().to_lowercase();
+        let actor = actor.trim().to_string();
+        let reason = reason.trim().to_string();
+        let now = now_rfc3339();
+        let new_manager_for_cache = new_manager.clone();
+        let outcome = self
+            .call_tx(move |tx| {
+                let meta: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT system_id, manager_address FROM domain_addr_meta WHERE email_address = ?1",
+                        params![address],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((system_id, old_manager)) = meta else {
+                    return Ok(None);
+                };
+                tx.execute(
+                    "UPDATE domain_addr_meta
+                     SET manager_address = ?2, updated_at = ?3
+                     WHERE email_address = ?1",
+                    params![address, new_manager, now],
+                )?;
+                if !old_manager.is_empty() {
+                    tx.execute(
+                        "DELETE FROM whitelists
+                         WHERE system_id = ?1 AND domain_addr = ?2 AND value = ?3",
+                        params![system_id, address, old_manager],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO whitelists
+                        (system_id, domain_addr, direction, value, description, is_active,
+                         created_at, category, api_key_id)
+                     VALUES (?1, ?2, 'all', ?3, ?4, 1, ?5, 'system', NULL)
+                     ON CONFLICT(system_id, domain_addr, value) DO UPDATE SET
+                       direction = 'all',
+                       is_active = 1,
+                       description = excluded.description",
+                    params![
+                        system_id,
+                        address,
+                        new_manager,
+                        "Agent ↔ Manager (platform recovery)",
+                        now
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE manager_transfers
+                     SET state = 'cancelled', resolved_at = ?2
+                     WHERE address = ?1 AND state = 'pending'",
+                    params![address, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO manager_recoveries
+                        (email_address, system_id, old_manager, new_manager, actor, reason, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![address, system_id, old_manager, new_manager, actor, reason, now],
+                )?;
+                Ok(Some(ManagerRecoveryOutcome {
+                    old_manager,
+                    new_manager,
+                    system_id,
+                }))
+            })
+            .await?;
+        if let Some(recovery) = outcome.as_ref() {
+            self.whitelist_cache.invalidate(&recovery.old_manager);
+            self.whitelist_cache.invalidate(&new_manager_for_cache);
+        }
+        Ok(outcome)
     }
 }
 
@@ -4827,10 +5751,10 @@ mod tests {
     #[tokio::test]
     async fn aimail_client_pending_is_isolated_and_ackable() {
         let db = temp_db();
-        db.bind_aimail_client_address("asid_a", "a@x.test", "sys_a")
+        db.bind_aimail_client_address("asid_a", "a@x.test", "sys_a", "host_a")
             .await
             .unwrap();
-        db.bind_aimail_client_address("asid_b", "b@x.test", "sys_b")
+        db.bind_aimail_client_address("asid_b", "b@x.test", "sys_b", "host_b")
             .await
             .unwrap();
         let a = db
@@ -4877,7 +5801,7 @@ mod tests {
     #[tokio::test]
     async fn aimail_client_ownership_is_removed_only_after_last_agent_key() {
         let db = temp_db();
-        db.bind_aimail_client_address("asid_x", "x@x.test", "sys_x")
+        db.bind_aimail_client_address("asid_x", "x@x.test", "sys_x", "host_x")
             .await
             .unwrap();
         let key = db
@@ -4923,10 +5847,10 @@ mod tests {
         // address must not leak pending rows across them.
         let a = temp_db();
         let b = temp_db();
-        a.bind_aimail_client_address("asid_same", "same@x.test", "sys_a")
+        a.bind_aimail_client_address("asid_same", "same@x.test", "sys_a", "host_same")
             .await
             .unwrap();
-        b.bind_aimail_client_address("asid_same", "same@x.test", "sys_b")
+        b.bind_aimail_client_address("asid_same", "same@x.test", "sys_b", "host_same")
             .await
             .unwrap();
         let id_a = a
@@ -5032,7 +5956,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod anchor_tests {
+mod workspace_binding_tests {
     use super::*;
 
     /// Unique scratch path under the OS temp dir (no dev-dependency needed).
@@ -5040,110 +5964,679 @@ mod anchor_tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("aimail-gw-anchor-{}-{}", std::process::id(), n));
+        let dir = std::env::temp_dir().join(format!("aimail-gw-wb-{}-{}", std::process::id(), n));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let db = Database::open(dir.join("test.db"), 1, None).expect("open db");
-        let _ = dir; // kept for the process lifetime; the OS temp dir is cleaned by the CI runner
+        let _ = dir; // kept for the process lifetime
         db
     }
 
+    const HOST_A: &str = "host_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HOST_B: &str = "host_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn in_days(days: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
     #[tokio::test]
-    async fn anchor_round_trip_per_address() {
+    async fn fresh_db_has_workspace_binding_tables_and_no_address_anchor() {
         let db = temp_db();
-        assert_eq!(db.get_address_anchor("A@Example.com").await.unwrap(), None);
-        let hash = "a".repeat(64);
-        db.set_address_anchor("A@Example.com", &hash).await.unwrap();
-        // case-insensitive address, exact hash
+        db.call(|conn| {
+            let names: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+            assert!(!names.contains(&"address_anchor".to_string()));
+            assert!(names.contains(&"address_workspace_binding".to_string()));
+            assert!(names.contains(&"manager_transfers".to_string()));
+            assert!(names.contains(&"manager_recoveries".to_string()));
+            let host_column: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('aimail_client_addresses') WHERE name='host_id'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(host_column, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_binding_state_machine_creates_renews_conflicts_releases_and_remaps() {
+        let db = temp_db();
+        let email = "a@example.com";
+        let (record, transition, previous) = db
+            .commit_address_workspace_binding(
+                "zclient", email, "sys1", HOST_A, DIGEST_A, None, true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(transition, WorkspaceBindingTransition::Created);
+        assert_eq!(record.mapping_version, 1);
+        assert_eq!(record.state, "active");
+        assert_eq!(record.welcome_state, "pending");
+        assert_eq!(previous, None);
         assert_eq!(
-            db.get_address_anchor("a@example.com").await.unwrap(),
-            Some(hash.clone())
+            db.aimail_client_membership_host("zclient", email, "sys1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(HOST_A)
         );
-    }
+        let witness = db
+            .aimail_client_address_witnesses_cached("zclient")
+            .await
+            .unwrap();
+        assert_eq!(witness.len(), 1);
+        assert!(witness[0].is_active_at(chrono::Utc::now()));
 
-    #[tokio::test]
-    async fn activation_patches_a_warm_group_instead_of_dropping_it() {
-        // Owner question 2026-11-25: a NEW address must not cold-start the group it joins. The entry
-        // stays cached and is patched; what changes is only its content (the new address appears as
-        // "bound, unanchored" until `set_address_anchor` runs, which the strict rule must see).
-        let db = temp_db();
-        db.bind_aimail_client_address("as-a", "a@example.com", "shared_addr_1")
+        // Same holder + digest: active renewal, mapping_version and welcome unchanged.
+        let (record, transition, previous) = db
+            .commit_address_workspace_binding(
+                "zclient", email, "sys1", HOST_A, DIGEST_A, None, true,
+            )
             .await
             .unwrap();
-        db.set_address_anchor("a@example.com", &"1".repeat(64))
-            .await
-            .unwrap();
-        let before = db
-            .aimail_client_address_anchors_cached("as-a")
-            .await
-            .unwrap();
-        assert_eq!(before.len(), 1);
+        assert_eq!(transition, WorkspaceBindingTransition::Renewed);
+        assert_eq!(record.mapping_version, 1);
+        assert_eq!(record.welcome_state, "pending");
+        assert_eq!(previous.as_deref(), Some("zclient"));
 
-        // Second address on the SAME group (activation order: bind, then anchor).
-        db.bind_aimail_client_address("as-a", "b@example.com", "shared_addr_1")
+        // Active with a different digest: conflict, no state change.
+        let err = db
+            .commit_address_workspace_binding(
+                "zclient", email, "sys1", HOST_A, DIGEST_B, None, false,
+            )
             .await
-            .unwrap();
-        let mid = db
-            .aimail_client_address_anchors_cached("as-a")
+            .unwrap_err();
+        assert!(matches!(err, AppError::Conflict(ref m) if m == "workspace_binding_conflict"));
+        let unchanged = db
+            .get_address_workspace_binding(email)
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(mid.len(), 2, "the warm entry gained the new address");
-        assert_eq!(mid[1].1, None, "bound but not yet anchored");
-        assert_eq!(mid[0].1.as_deref(), Some("1".repeat(64).as_str()));
+        assert_eq!(unchanged.workspace_binding, DIGEST_A);
+        assert_eq!(unchanged.state, "active");
 
-        db.set_address_anchor("b@example.com", &"2".repeat(64))
+        // Active with a different HostID: conflict too.
+        let err = db
+            .commit_address_workspace_binding(
+                "zother", email, "sys1", HOST_B, DIGEST_A, None, false,
+            )
             .await
-            .unwrap();
-        let after = db
-            .aimail_client_address_anchors_cached("as-a")
-            .await
-            .unwrap();
-        assert_eq!(after.len(), 2);
-        assert_eq!(after[1].1.as_deref(), Some("2".repeat(64).as_str()));
-        // The cache and the DB agree (what the pull will actually be checked against).
-        let truth = db.list_aimail_client_address_anchors("as-a").await.unwrap();
-        assert_eq!(&*after, &truth);
-    }
+            .unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)));
 
-    #[tokio::test]
-    async fn anchor_cache_is_bounded_and_evicts_the_oldest_entry() {
-        // A gateway that rotates through agents must not grow without bound: the cache is capped and
-        // the oldest insertion goes first (the hot path never takes the write lock, so eviction is
-        // approximate — a miss costs one indexed statement, ~30 µs).
-        let db = temp_db();
-        {
-            let mut cache = db.anchor_cache.write().unwrap();
-            for i in 0..ANCHOR_CACHE_MAX {
-                cache.insert(format!("as-{i}"), (i as u64, Arc::new(Vec::new())));
+        // Owner release (matching holder + digest) -> unbound + pending welcome cancelled.
+        let released = db
+            .release_address_workspace_binding("zclient", email, HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        match released {
+            WorkspaceBindingRelease::Released {
+                mapping_version,
+                welcome_state,
+            } => {
+                assert_eq!(mapping_version, 1);
+                assert_eq!(welcome_state, "cancelled");
             }
+            other => panic!("expected released, got {other:?}"),
         }
-        // One more group is served ⇒ capacity is exceeded ⇒ the oldest insertion is evicted.
-        let _ = db
-            .aimail_client_address_anchors_cached("as-new")
+        let witness = db
+            .aimail_client_address_witnesses_cached("zclient")
             .await
             .unwrap();
-        let cache = db.anchor_cache.read().unwrap();
+        assert!(!witness[0].is_active_at(chrono::Utc::now()));
+
+        // Idempotent release while already unbound.
+        match db
+            .release_address_workspace_binding("zclient", email, HOST_A, DIGEST_A)
+            .await
+            .unwrap()
+        {
+            WorkspaceBindingRelease::AlreadyUnbound { mapping_version } => {
+                assert_eq!(mapping_version, Some(1))
+            }
+            other => panic!("expected already_unbound, got {other:?}"),
+        }
+
+        // Unbound + same digest: restore with the same mapping_version; welcome stays cancelled.
+        let (record, transition, _) = db
+            .commit_address_workspace_binding(
+                "zclient", email, "sys1", HOST_A, DIGEST_A, None, true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(transition, WorkspaceBindingTransition::Restored);
+        assert_eq!(record.mapping_version, 1);
+        assert_eq!(record.welcome_state, "cancelled");
+
+        // Release then remap to a different digest/HostID -> mapping_version increments.
+        db.release_address_workspace_binding("zclient", email, HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        let (record, transition, _) = db
+            .commit_address_workspace_binding(
+                "zclient", email, "sys1", HOST_B, DIGEST_B, None, true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(transition, WorkspaceBindingTransition::Remapped);
+        assert_eq!(record.mapping_version, 2);
+        assert_eq!(record.holder_host_id, HOST_B);
+        assert_eq!(record.welcome_state, "cancelled");
+
+        // Release of an email with no binding row is an idempotent no-row success.
+        match db
+            .release_address_workspace_binding("zclient", "none@example.com", HOST_A, DIGEST_A)
+            .await
+            .unwrap()
+        {
+            WorkspaceBindingRelease::AlreadyUnbound { mapping_version } => {
+                assert_eq!(mapping_version, None)
+            }
+            other => panic!("expected already_unbound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn welcome_state_is_first_activation_only_and_worker_transitions_are_idempotent() {
+        let db = temp_db();
+        // eligibility false → none
+        let (rec, _, _) = db
+            .commit_address_workspace_binding(
+                "z1",
+                "none@example.com",
+                "sys1",
+                HOST_A,
+                DIGEST_A,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.welcome_state, "none");
+
+        // eligibility true → pending, one claim at a time, stable welcome_at across retry.
+        let (rec, _, _) = db
+            .commit_address_workspace_binding(
+                "z1",
+                "pending@example.com",
+                "sys1",
+                HOST_A,
+                DIGEST_A,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.welcome_state, "pending");
+        let pending = db.list_pending_welcome_bindings(10).await.unwrap();
         assert_eq!(
-            cache.len(),
-            ANCHOR_CACHE_MAX,
-            "the cache stays within its bound"
+            pending
+                .iter()
+                .map(|r| r.email_address.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pending@example.com"]
         );
+        let claimed = db
+            .claim_pending_welcome("pending@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.welcome_state, "sending");
+        let first_at = claimed.welcome_at.clone();
+        assert!(first_at.is_some());
+        assert!(db
+            .claim_pending_welcome("pending@example.com")
+            .await
+            .unwrap()
+            .is_none());
+        db.finish_welcome_delivery("pending@example.com", false)
+            .await
+            .unwrap();
+        let claimed_again = db
+            .claim_pending_welcome("pending@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            claimed_again.welcome_at, first_at,
+            "welcome_at must be fixed on first claim"
+        );
+        db.finish_welcome_delivery("pending@example.com", true)
+            .await
+            .unwrap();
+        let sent = db
+            .get_address_workspace_binding("pending@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.welcome_state, "sent");
+
+        // A same-mapping renewal must not re-arm welcome.
+        let (renewed, transition, _) = db
+            .commit_address_workspace_binding(
+                "z1",
+                "pending@example.com",
+                "sys1",
+                HOST_A,
+                DIGEST_A,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(transition, WorkspaceBindingTransition::Renewed);
+        assert_eq!(renewed.welcome_state, "sent");
+
+        // Releasing an address with a pending welcome cancels it.
+        db.commit_address_workspace_binding(
+            "z1",
+            "cancel@example.com",
+            "sys1",
+            HOST_A,
+            DIGEST_A,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        db.release_address_workspace_binding("z1", "cancel@example.com", HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        let cancelled = db
+            .get_address_workspace_binding("cancel@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.welcome_state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn workspace_binding_expiry_and_host_mismatch_are_inactive() {
+        let db = temp_db();
+        let past = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.commit_address_workspace_binding(
+            "z1",
+            "expired@example.com",
+            "sys1",
+            HOST_A,
+            DIGEST_A,
+            Some(&past),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!db
+            .is_workspace_binding_active("expired@example.com", chrono::Utc::now())
+            .await
+            .unwrap());
+        let witness = db
+            .aimail_client_address_witnesses_cached("z1")
+            .await
+            .unwrap();
+        assert!(!witness[0].is_active_at(chrono::Utc::now()));
+
+        let future = in_days(1);
+        db.commit_address_workspace_binding(
+            "z1",
+            "expired@example.com",
+            "sys1",
+            HOST_A,
+            DIGEST_A,
+            Some(&future),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .is_workspace_binding_active("expired@example.com", chrono::Utc::now())
+            .await
+            .unwrap());
+
+        // The witness requires membership.host_id == holder_host_id.
+        let mut tampered = db
+            .aimail_client_address_witnesses_cached("z1")
+            .await
+            .unwrap()[0]
+            .clone();
+        tampered.host_id = HOST_B.to_string();
+        assert!(!tampered.is_active_at(chrono::Utc::now()));
+    }
+
+    #[tokio::test]
+    async fn witness_cache_is_invalidated_by_release_and_rebind_and_rebind_preserves_host() {
+        let db = temp_db();
+        db.commit_address_workspace_binding(
+            "zold",
+            "a@example.com",
+            "sys1",
+            HOST_A,
+            DIGEST_A,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let cached = db
+            .aimail_client_address_witnesses_cached("zold")
+            .await
+            .unwrap();
+        assert!(cached[0].is_active_at(chrono::Utc::now()));
+        db.release_address_workspace_binding("zold", "a@example.com", HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        let after_release = db
+            .aimail_client_address_witnesses_cached("zold")
+            .await
+            .unwrap();
+        assert_eq!(
+            after_release[0].binding_state.as_deref(),
+            Some("unbound"),
+            "release must invalidate the hot-path cache"
+        );
+
+        db.commit_address_workspace_binding(
+            "zold",
+            "a@example.com",
+            "sys1",
+            HOST_A,
+            DIGEST_A,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let rows = db.list_aimail_client_addresses("zold").await.unwrap();
+        let membership = crate::core::client::membership_hash(&rows);
+
+        // Rebind with a different stable HostID is refused.
+        let err = db
+            .rebind_aimail_client_addresses(
+                "zold",
+                "znew",
+                &["sys1".to_string()],
+                &membership,
+                "client:zold",
+                HOST_B,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Conflict(ref m) if m.contains("host_id")));
+
+        let moved = db
+            .rebind_aimail_client_addresses(
+                "zold",
+                "znew",
+                &["sys1".to_string()],
+                &membership,
+                "client:zold",
+                HOST_A,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+        let new_witness = db
+            .aimail_client_address_witnesses_cached("znew")
+            .await
+            .unwrap();
+        assert_eq!(new_witness.len(), 1);
+        assert_eq!(new_witness[0].host_id, HOST_A);
+        assert!(new_witness[0].is_active_at(chrono::Utc::now()));
+        assert!(db
+            .aimail_client_address_witnesses_cached("zold")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn manager_transfer_needs_confirmation_and_updates_manager_and_whitelist_atomically() {
+        let db = temp_db();
+        let email = "agent@example.com";
+        db.upsert_domain_addr_meta(email, "sys1", Some("old@example.com"), None, None)
+            .await
+            .unwrap();
+        db.insert_whitelist(
+            "sys1",
+            email,
+            "all",
+            "old@example.com",
+            "system",
+            None,
+            Some("Agent <-> Manager"),
+        )
+        .await
+        .unwrap();
+        let token_hash = crate::core::api::auth::sha256_hex("mgr-token");
+        let expires = in_days(1);
+        let pending = db
+            .create_manager_transfer(
+                "sys1",
+                email,
+                "old@example.com",
+                "new@example.com",
+                &token_hash,
+                &expires,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.state, "pending");
+        assert_eq!(
+            db.get_domain_addr_meta(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .manager_address,
+            "old@example.com",
+            "the old manager remains in effect until confirmation"
+        );
+        // Duplicate pending is refused.
+        assert!(matches!(
+            db.create_manager_transfer(
+                "sys1",
+                email,
+                "old@example.com",
+                "other@example.com",
+                &token_hash,
+                &expires,
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // Wrong sender or token: failed, manager unchanged, pending remains.
+        for (sender, token) in [
+            ("wrong@example.com", token_hash.as_str()),
+            ("new@example.com", "bm90LXRoZS10b2tlbg"),
+        ] {
+            let outcome = db
+                .confirm_manager_transfer(email, sender, token)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, ManagerTransferOutcome::Failed { .. }));
+            assert_eq!(
+                db.get_domain_addr_meta(email)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .manager_address,
+                "old@example.com"
+            );
+        }
+
+        let outcome = db
+            .confirm_manager_transfer(email, "new@example.com", &token_hash)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ManagerTransferOutcome::Confirmed {
+                ref old_manager,
+                ref new_manager,
+                ..
+            } if old_manager == "old@example.com" && new_manager == "new@example.com"
+        ));
+        assert_eq!(
+            db.get_domain_addr_meta(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .manager_address,
+            "new@example.com"
+        );
+        assert!(db
+            .get_whitelist("sys1", email, "old@example.com")
+            .await
+            .unwrap()
+            .is_none());
+        let new_whitelist = db
+            .get_whitelist("sys1", email, "new@example.com")
+            .await
+            .unwrap()
+            .expect("new manager whitelist entry");
+        assert_eq!(new_whitelist.direction, "all");
+        assert!(db
+            .get_pending_manager_transfer(email)
+            .await
+            .unwrap()
+            .is_none());
+        let confirmed: String = db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT state FROM manager_transfers WHERE address = ?1",
+                    params![email],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(confirmed, "confirmed");
+
+        // Platform recovery is audited and cancels any pending transfer.
+        let recovered = db
+            .recover_address_manager(email, "recover@example.com", "platform:1", "break glass")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.old_manager, "new@example.com");
+        assert_eq!(
+            db.get_domain_addr_meta(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .manager_address,
+            "recover@example.com"
+        );
+        let audit_rows: i64 = db
+            .call(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM manager_recoveries", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(audit_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn manager_transfer_cancel_and_expiry() {
+        let db = temp_db();
+        let email = "agent@example.com";
+        db.upsert_domain_addr_meta(email, "sys1", Some("old@example.com"), None, None)
+            .await
+            .unwrap();
+        let token_hash = crate::core::api::auth::sha256_hex("mgr-token");
+        let expires = in_days(1);
+        db.create_manager_transfer(
+            "sys1",
+            email,
+            "old@example.com",
+            "new@example.com",
+            &token_hash,
+            &expires,
+        )
+        .await
+        .unwrap();
+
+        // Non-manager cannot cancel.
+        assert!(matches!(
+            db.cancel_manager_transfer(email, "new@example.com", &token_hash)
+                .await
+                .unwrap(),
+            ManagerTransferOutcome::Failed { .. }
+        ));
+        assert!(matches!(
+            db.cancel_manager_transfer(email, "old@example.com", "wronghash")
+                .await
+                .unwrap(),
+            ManagerTransferOutcome::Failed { .. }
+        ));
+        assert!(matches!(
+            db.cancel_manager_transfer(email, "old@example.com", &token_hash)
+                .await
+                .unwrap(),
+            ManagerTransferOutcome::Cancelled { .. }
+        ));
+        assert_eq!(
+            db.get_domain_addr_meta(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .manager_address,
+            "old@example.com"
+        );
+        assert!(matches!(
+            db.confirm_manager_transfer(email, "new@example.com", &token_hash)
+                .await
+                .unwrap(),
+            ManagerTransferOutcome::Failed { .. }
+        ));
+
+        // Expired pending transfer: confirm marks it expired and fails.
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.create_manager_transfer(
+            "sys1",
+            email,
+            "old@example.com",
+            "new@example.com",
+            &token_hash,
+            &past,
+        )
+        .await
+        .unwrap();
+        let outcome = db
+            .confirm_manager_transfer(email, "new@example.com", &token_hash)
+            .await
+            .unwrap();
         assert!(
-            cache.contains_key("as-new"),
-            "the freshly served group is cached"
+            matches!(outcome, ManagerTransferOutcome::Failed { ref reason } if reason.contains("expired"))
         );
-        assert!(
-            !cache.contains_key("as-0"),
-            "the oldest insertion was evicted"
-        );
+        let state: String = db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT state FROM manager_transfers WHERE address = ?1 ORDER BY created_at DESC LIMIT 1",
+                    params![email],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(state, "expired");
     }
 
     #[tokio::test]
     async fn budgeted_pending_query_stops_at_the_byte_budget() {
-        // A stream materialises what it is about to hand out; this is the knob that keeps "20 rows"
-        // from meaning "20 x up to smtp.max_message_size" for thousands of streams at once.
         let db = temp_db();
-        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1", HOST_A)
             .await
             .unwrap();
         let payload = format!("{{\"body\":\"{}\"}}", "x".repeat(10_000));
@@ -5158,141 +6651,30 @@ mod anchor_tests {
             .await
             .unwrap();
         }
-
-        // 0 = count-only (historical): the row limit decides.
         let all = db
             .list_pending_for_aimail_client_budgeted("asid_x", 20, 0)
             .await
             .unwrap();
         assert_eq!(all.len(), 20);
-
-        // 31 KiB ⇒ three ~10 KiB payloads (30 066 B); the fourth would exceed it and stays pending.
         let budgeted = db
             .list_pending_for_aimail_client_budgeted("asid_x", 20, 31 * 1024)
             .await
             .unwrap();
-        assert_eq!(
-            budgeted.len(),
-            3,
-            "the budget must cap the snapshot by BYTES"
-        );
-        assert!(budgeted.iter().all(|r| r.status == "pending"));
-
-        // Nothing is lost: the remaining rows are still pending and still returned by a bigger read.
+        assert_eq!(budgeted.len(), 3);
         let next = db
             .list_pending_for_aimail_client_budgeted("asid_x", 20, 1)
             .await
             .unwrap();
-        assert_eq!(
-            next.len(),
-            1,
-            "an over-budget mail still moves one row at a time"
-        );
-    }
-
-    #[tokio::test]
-    async fn cached_witnesses_are_invalidated_by_re_anchoring() {
-        // The cache is what makes the hot path cheap; a stale entry would accept a MOVED address,
-        // so the write path must drop it every time (no TTL to hide behind).
-        let db = temp_db();
-        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@example.com", &"1".repeat(64))
-            .await
-            .unwrap();
-        let first = db
-            .aimail_client_address_anchors_cached("asid_x")
-            .await
-            .unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].1.as_deref(), Some("1".repeat(64).as_str()));
-
-        db.set_address_anchor("a@example.com", &"2".repeat(64))
-            .await
-            .unwrap();
-        let second = db
-            .aimail_client_address_anchors_cached("asid_x")
-            .await
-            .unwrap();
-        assert_eq!(
-            second[0].1.as_deref(),
-            Some("2".repeat(64).as_str()),
-            "a re-anchored address must not be served from a stale cache"
-        );
-    }
-
-    #[tokio::test]
-    async fn invalidation_is_scoped_to_the_affected_aimail_client() {
-        // Owner question 2026-11-25: an activation must not cold-start EVERY other group. One address
-        // belongs to exactly one AimailClientId, so the blast radius is that group — pinned here by
-        // comparing the cached Arc identity (same Arc ⇒ no re-read happened).
-        let db = temp_db();
-        db.bind_aimail_client_address("as-a", "a@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@example.com", &"1".repeat(64))
-            .await
-            .unwrap();
-        db.bind_aimail_client_address("as-b", "b@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("b@example.com", &"2".repeat(64))
-            .await
-            .unwrap();
-
-        let a1 = db
-            .aimail_client_address_anchors_cached("as-a")
-            .await
-            .unwrap();
-        let b1 = db
-            .aimail_client_address_anchors_cached("as-b")
-            .await
-            .unwrap();
-
-        // A re-anchors (activation-shaped write).
-        db.set_address_anchor("a@example.com", &"9".repeat(64))
-            .await
-            .unwrap();
-        let a2 = db
-            .aimail_client_address_anchors_cached("as-a")
-            .await
-            .unwrap();
-        let b2 = db
-            .aimail_client_address_anchors_cached("as-b")
-            .await
-            .unwrap();
-        assert!(!Arc::ptr_eq(&a1, &a2), "the affected group must re-read");
-        assert!(Arc::ptr_eq(&b1, &b2), "an unrelated group must stay warm");
-
-        // A gains an address; B still keeps its entry.
-        db.bind_aimail_client_address("as-a", "a2@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        let b3 = db
-            .aimail_client_address_anchors_cached("as-b")
-            .await
-            .unwrap();
-        assert!(
-            Arc::ptr_eq(&b1, &b3),
-            "an unrelated group must survive a bind elsewhere"
-        );
-        assert_eq!(
-            db.aimail_client_address_anchors_cached("as-a")
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(next.len(), 1);
     }
 
     #[tokio::test]
     async fn address_transfer_records_old_and_new_client() {
         let db = temp_db();
-        db.bind_aimail_client_address("z6MkOldClient", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("z6MkOldClient", "a@example.com", "shared_addr_1", HOST_A)
             .await
             .unwrap();
-        db.bind_aimail_client_address("z6MkNewClient", "a@example.com", "shared_addr_1")
+        db.bind_aimail_client_address("z6MkNewClient", "a@example.com", "shared_addr_1", HOST_B)
             .await
             .unwrap();
 
@@ -5309,84 +6691,6 @@ mod anchor_tests {
         assert_eq!(old_client, "z6MkOldClient");
         assert_eq!(new_client, "z6MkNewClient");
         assert_eq!(system_id, "shared_addr_1");
-    }
-
-    #[tokio::test]
-    async fn cached_witnesses_are_invalidated_by_binding_and_unbinding() {
-        let db = temp_db();
-        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@example.com", &"a".repeat(64))
-            .await
-            .unwrap();
-        assert_eq!(
-            db.aimail_client_address_anchors_cached("asid_x")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // A newly bound address joins the group unanchored ⇒ the group's set must grow.
-        db.bind_aimail_client_address("asid_x", "b@example.com", "shared_addr_1")
-            .await
-            .unwrap();
-        let grown = db
-            .aimail_client_address_anchors_cached("asid_x")
-            .await
-            .unwrap();
-        assert_eq!(grown.len(), 2);
-        assert_eq!(grown[1].1, None, "new address has no anchor yet");
-
-        // Unbinding (no active agent key) shrinks it again.
-        db.remove_aimail_client_address_if_unowned("shared_addr_1", "b@example.com")
-            .await
-            .unwrap();
-        assert_eq!(
-            db.aimail_client_address_anchors_cached("asid_x")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn re_anchor_overwrites_instead_of_duplicating() {
-        let db = temp_db();
-        db.set_address_anchor("a@example.com", &"1".repeat(64))
-            .await
-            .unwrap();
-        db.set_address_anchor("a@example.com", &"2".repeat(64))
-            .await
-            .unwrap();
-        assert_eq!(
-            db.get_address_anchor("a@example.com").await.unwrap(),
-            Some("2".repeat(64))
-        );
-    }
-
-    #[tokio::test]
-    async fn list_for_aimail_client_only_returns_registered_addresses() {
-        let db = temp_db();
-        db.bind_aimail_client_address("asid_x", "a@example.com", "sys-1")
-            .await
-            .unwrap();
-        db.bind_aimail_client_address("asid_x", "b@example.com", "sys-1")
-            .await
-            .unwrap();
-        db.set_address_anchor("a@example.com", &"a".repeat(64))
-            .await
-            .unwrap();
-        let got = db.list_aimail_client_anchors("asid_x").await.unwrap();
-        assert_eq!(
-            got.len(),
-            1,
-            "only the address that registered an anchor: {got:?}"
-        );
-        assert_eq!(got[0].0, "a@example.com");
-        assert_eq!(got[0].1, "a".repeat(64));
     }
 
     #[tokio::test]

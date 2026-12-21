@@ -1,57 +1,93 @@
 //! AIMail Client membership proofs.
 //!
-//! The client key is an Ed25519 `did:key`; the Gateway only verifies. The join preimage is shared
-//! with the SDK wire implementation (same first line and field order).
+//! The client key is an Ed25519 `did:key` (the HostDID); the Gateway only verifies. The join,
+//! rebind and address-release preimages are shared with the SDK wire implementation (same first
+//! line and field order).
 
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
-/// First line of the client membership join proof.
-pub const CLIENT_JOIN_FIRST_LINE: &str = "AIMail-ClientJoin-v1";
+/// First line of the client membership join proof (v2).
+pub const CLIENT_JOIN_FIRST_LINE: &str = "AIMail-ClientJoin-v2";
 
-/// Build the `AIMail-ClientJoin-v1` preimage. Every field is already a single line.
+/// First line of the client HostDID rebind proof (v2).
+pub const CLIENT_REBIND_FIRST_LINE: &str = "AIMail-ClientRebind-v2";
+
+/// First line of the owner address-release proof.
+pub const ADDRESS_RELEASE_FIRST_LINE: &str = "AIMail-AddressRelease-v1";
+
+/// Reject any line-breaking value before it enters a signed preimage.
+fn single_line(field: &str, value: &str) -> Result<(), String> {
+    if value.contains('\n') || value.contains('\r') {
+        return Err(format!("{field} must be a single line"));
+    }
+    Ok(())
+}
+
+/// A stable HostID is `host_` + 64 lowercase hex characters.
+#[must_use]
+pub fn valid_host_id(value: &str) -> bool {
+    value.len() == 69
+        && value.starts_with("host_")
+        && value.as_bytes()[5..]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A workspace binding is the 64-character lowercase hex `AddressWorkspaceBinding-v1` digest.
+#[must_use]
+pub fn valid_workspace_binding(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .as_bytes()
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Build the `AIMail-ClientJoin-v2` preimage. Every field is already a single line.
 #[allow(clippy::too_many_arguments)]
 pub fn client_join_preimage(
     system_id: &str,
     client_id: &str,
+    host_id: &str,
     email: &str,
     did_api: &str,
     code_hash: &str,
-    anchor_id: &str,
+    workspace_binding: &str,
     nonce: &str,
     timestamp: i64,
 ) -> Result<Vec<u8>, String> {
     for (field, value) in [
         ("system_id", system_id),
         ("client_id", client_id),
+        ("host_id", host_id),
         ("email", email),
         ("did_api", did_api),
         ("code_hash", code_hash),
-        ("anchor_id", anchor_id),
+        ("workspace_binding", workspace_binding),
         ("nonce", nonce),
     ] {
-        if value.contains('\n') || value.contains('\r') {
-            return Err(format!("{field} must be a single line"));
-        }
+        single_line(field, value)?;
     }
     let client_id = client_id.strip_prefix("did:key:").unwrap_or(client_id);
     Ok(format!(
-        "{CLIENT_JOIN_FIRST_LINE}\n{system_id}\n{client_id}\n{}\n{did_api}\n{code_hash}\n{anchor_id}\n{nonce}\n{timestamp}\n",
+        "{CLIENT_JOIN_FIRST_LINE}\n{system_id}\n{client_id}\n{host_id}\n{}\n{did_api}\n{code_hash}\n{workspace_binding}\n{nonce}\n{timestamp}\n",
         email.trim().to_lowercase()
     )
     .into_bytes())
 }
 
-/// Verify a base64url client join signature over the canonical preimage.
+/// Verify a base64url client join signature over the canonical v2 preimage.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_client_join_proof(
     system_id: &str,
     client_id: &str,
+    host_id: &str,
     email: &str,
     did_api: &str,
     code_hash: &str,
-    anchor_id: &str,
+    workspace_binding: &str,
     nonce: &str,
     timestamp: i64,
     proof_b64: &str,
@@ -69,7 +105,15 @@ pub fn verify_client_join_proof(
         return false;
     };
     let Ok(preimage) = client_join_preimage(
-        system_id, &bare, email, did_api, code_hash, anchor_id, nonce, timestamp,
+        system_id,
+        &bare,
+        host_id,
+        email,
+        did_api,
+        code_hash,
+        workspace_binding,
+        nonce,
+        timestamp,
     ) else {
         return false;
     };
@@ -123,9 +167,12 @@ pub fn membership_hash(rows: &[(String, String)]) -> String {
     sha256_hex(format!("{}\n", lines.join("\n")).as_bytes())
 }
 
-/// Canonical anchor hash: sorted `address;anchor_id` lines (trailing newline when non-empty).
+/// Canonical workspace-binding claim hash: sorted `address;workspace_binding` lines.
+///
+/// The wire transport still carries these claims in `X-Aimail-Anchor` (kept as an anonymous
+/// digest carrier), but the value is now the AddressWorkspaceBinding-v1 digest.
 #[must_use]
-pub fn anchor_hash(claims: &std::collections::HashMap<String, String>) -> String {
+pub fn workspace_binding_hash(claims: &std::collections::HashMap<String, String>) -> String {
     let mut pairs: Vec<(String, String)> = claims
         .iter()
         .map(|(address, hash)| (address.trim().to_lowercase(), hash.trim().to_lowercase()))
@@ -152,11 +199,11 @@ pub fn client_signature_preimage(
     body: &[u8],
     client_id: &str,
     membership_hash: &str,
-    anchor_hash: &str,
+    workspace_binding_hash: &str,
 ) -> Vec<u8> {
     let client_id = client_id.strip_prefix("did:key:").unwrap_or(client_id);
     format!(
-        "AIMail-ClientSig-v1\n{}\n{path}\n{timestamp_ms}\n{nonce}\n{}\n{client_id}\n{membership_hash}\n{anchor_hash}\n",
+        "AIMail-ClientSig-v1\n{}\n{path}\n{timestamp_ms}\n{nonce}\n{}\n{client_id}\n{membership_hash}\n{workspace_binding_hash}\n",
         method.to_ascii_uppercase(),
         sha256_hex(body),
     )
@@ -179,11 +226,14 @@ pub fn verify_client_signature(client_id: &str, input: &[u8], signature_b64: &st
     chain_sdk::verify_ed25519(&chain_sdk::Ed25519PublicKey(public), input, &signature)
 }
 
-/// Canonical `AIMail-ClientRebind-v1` preimage.
+/// Canonical `AIMail-ClientRebind-v2` preimage. The stable HostID is part of the signed
+/// material: rotating the HostDID must never be able to change which Host owns the membership.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn client_rebind_preimage(
     system_ids: &[String],
     membership_hash: &str,
+    host_id: &str,
     old_client_id: &str,
     new_client_id: &str,
     nonce: &str,
@@ -203,7 +253,7 @@ pub fn client_rebind_preimage(
         .strip_prefix("did:key:")
         .unwrap_or(new_client_id);
     format!(
-        "AIMail-ClientRebind-v1\n{}\n{membership_hash}\n{old_client_id}\n{new_client_id}\n{nonce}\n{timestamp_ms}\n",
+        "{CLIENT_REBIND_FIRST_LINE}\n{}\n{membership_hash}\n{host_id}\n{old_client_id}\n{new_client_id}\n{nonce}\n{timestamp_ms}\n",
         systems.join(",")
     )
     .into_bytes()
@@ -215,6 +265,62 @@ pub fn verify_client_rebind_proof(client_id: &str, input: &[u8], signature_b64: 
     verify_client_signature(client_id, input, signature_b64)
 }
 
+/// Canonical `AIMail-AddressRelease-v1` preimage.
+#[allow(clippy::too_many_arguments)]
+pub fn address_release_preimage(
+    system_id: &str,
+    client_id: &str,
+    host_id: &str,
+    email: &str,
+    workspace_binding: &str,
+    nonce: &str,
+    timestamp: i64,
+) -> Result<Vec<u8>, String> {
+    for (field, value) in [
+        ("system_id", system_id),
+        ("client_id", client_id),
+        ("host_id", host_id),
+        ("email", email),
+        ("workspace_binding", workspace_binding),
+        ("nonce", nonce),
+    ] {
+        single_line(field, value)?;
+    }
+    let client_id = client_id.strip_prefix("did:key:").unwrap_or(client_id);
+    Ok(format!(
+        "{ADDRESS_RELEASE_FIRST_LINE}\n{system_id}\n{client_id}\n{host_id}\n{}\n{workspace_binding}\n{nonce}\n{timestamp}\n",
+        email.trim().to_lowercase()
+    )
+    .into_bytes())
+}
+
+/// Verify a HostDID signature over the owner release preimage.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_address_release_proof(
+    system_id: &str,
+    client_id: &str,
+    host_id: &str,
+    email: &str,
+    workspace_binding: &str,
+    nonce: &str,
+    timestamp: i64,
+    proof_b64: &str,
+) -> bool {
+    let Ok(preimage) = address_release_preimage(
+        system_id,
+        client_id,
+        host_id,
+        email,
+        workspace_binding,
+        nonce,
+        timestamp,
+    ) else {
+        return false;
+    };
+    verify_client_signature(client_id, &preimage, proof_b64)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -223,6 +329,8 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     const SEED: [u8; 32] = [7u8; 32];
+    const HOST_ID: &str = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const BINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn did() -> String {
         let signing = ed25519_dalek::SigningKey::from_bytes(&SEED);
@@ -232,8 +340,13 @@ mod tests {
         format!("did:key:z{}", bs58::encode(data).into_string())
     }
 
+    fn sign(preimage: &[u8]) -> String {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&SEED);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signing.sign(preimage).to_bytes())
+    }
+
     #[test]
-    fn pull_membership_and_anchor_hashes_are_pinned() {
+    fn pull_membership_and_workspace_binding_hashes_are_pinned() {
         let rows = vec![
             ("b@test.local".to_string(), "sys2".to_string()),
             ("a@test.local".to_string(), "sys1".to_string()),
@@ -245,53 +358,167 @@ mod tests {
         let mut claims = std::collections::HashMap::new();
         claims.insert("a@test.local".to_string(), "a".repeat(64));
         assert_eq!(
-            anchor_hash(&claims),
+            workspace_binding_hash(&claims),
             "48901f70fb516863c450b34b848bd3d9261258d34b7056846371c95f9ff0d142"
         );
     }
 
     #[test]
-    fn a_join_proof_binds_every_membership_field() {
+    fn a_join_proof_binds_host_id_and_workspace_binding() {
         let client_id = did();
         let preimage = client_join_preimage(
             "system-1",
             &client_id,
+            HOST_ID,
             "Alice@Test.Local",
             "did:key:api",
             "codehash",
-            "anchor",
+            BINDING,
             "nonce",
             100,
         )
         .unwrap();
         assert_eq!(
             String::from_utf8(preimage.clone()).unwrap(),
-            format!("AIMail-ClientJoin-v1\nsystem-1\n{}\nalice@test.local\ndid:key:api\ncodehash\nanchor\nnonce\n100\n", client_id.strip_prefix("did:key:").unwrap_or(&client_id))
+            format!(
+                "AIMail-ClientJoin-v2\nsystem-1\n{}\n{HOST_ID}\nalice@test.local\ndid:key:api\ncodehash\n{BINDING}\nnonce\n100\n",
+                client_id.strip_prefix("did:key:").unwrap_or(&client_id)
+            )
         );
-        let signing = ed25519_dalek::SigningKey::from_bytes(&SEED);
-        let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(signing.sign(&preimage).to_bytes());
+        let proof = sign(&preimage);
         assert!(verify_client_join_proof(
             "system-1",
             &client_id,
+            HOST_ID,
             "alice@test.local",
             "did:key:api",
             "codehash",
-            "anchor",
+            BINDING,
+            "nonce",
+            100,
+            &proof,
+        ));
+        // Changing any signed field breaks the proof.
+        assert!(!verify_client_join_proof(
+            "system-2",
+            &client_id,
+            HOST_ID,
+            "alice@test.local",
+            "did:key:api",
+            "codehash",
+            BINDING,
             "nonce",
             100,
             &proof,
         ));
         assert!(!verify_client_join_proof(
-            "system-2",
+            "system-1",
             &client_id,
+            HOST_ID,
             "alice@test.local",
             "did:key:api",
             "codehash",
-            "anchor",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "nonce",
             100,
             &proof,
         ));
+        assert!(!verify_client_join_proof(
+            "system-1",
+            &client_id,
+            "host_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "alice@test.local",
+            "did:key:api",
+            "codehash",
+            BINDING,
+            "nonce",
+            100,
+            &proof,
+        ));
+    }
+
+    #[test]
+    fn rebind_preimage_is_v2_and_binds_host_id() {
+        let systems = vec!["sys1".to_string(), "sys2".to_string()];
+        let preimage = client_rebind_preimage(
+            &systems,
+            "membership",
+            HOST_ID,
+            "did:key:old",
+            "did:key:new",
+            "nonce",
+            42,
+        );
+        assert_eq!(
+            String::from_utf8(preimage).unwrap(),
+            format!(
+                "AIMail-ClientRebind-v2\nsys1,sys2\nmembership\n{HOST_ID}\nold\nnew\nnonce\n42\n"
+            )
+        );
+    }
+
+    #[test]
+    fn address_release_proof_binds_every_field() {
+        let client_id = did();
+        let preimage = address_release_preimage(
+            "system-1",
+            &client_id,
+            HOST_ID,
+            "Alice@Test.Local",
+            BINDING,
+            "release-nonce",
+            123,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(preimage.clone()).unwrap(),
+            format!(
+                "AIMail-AddressRelease-v1\nsystem-1\n{}\n{HOST_ID}\nalice@test.local\n{BINDING}\nrelease-nonce\n123\n",
+                client_id.strip_prefix("did:key:").unwrap_or(&client_id)
+            )
+        );
+        let proof = sign(&preimage);
+        assert!(verify_address_release_proof(
+            "system-1",
+            &client_id,
+            HOST_ID,
+            "alice@test.local",
+            BINDING,
+            "release-nonce",
+            123,
+            &proof,
+        ));
+        assert!(!verify_address_release_proof(
+            "system-1",
+            &client_id,
+            HOST_ID,
+            "alice@test.local",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "release-nonce",
+            123,
+            &proof,
+        ));
+        assert!(!verify_address_release_proof(
+            "system-1",
+            &client_id,
+            HOST_ID,
+            "alice@test.local",
+            BINDING,
+            "release-nonce-2",
+            123,
+            &proof,
+        ));
+    }
+
+    #[test]
+    fn host_id_and_workspace_binding_formats_are_strict() {
+        assert!(valid_host_id(HOST_ID));
+        assert!(valid_workspace_binding(BINDING));
+        assert!(!valid_host_id("host_ABC"));
+        assert!(!valid_host_id(
+            "HOST_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!valid_workspace_binding("A".repeat(64).as_str()));
+        assert!(!valid_workspace_binding("a".repeat(63).as_str()));
     }
 }

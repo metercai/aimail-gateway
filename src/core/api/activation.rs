@@ -1,16 +1,12 @@
 //! Activation code handlers (core).
 
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::State,
     http::StatusCode,
     response::{Html, Json},
     routing::{get, post},
     Router,
 };
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 /// System activation codes expire after 7 days; address codes are a 24-hour
 /// application window (same as advanced shared-domain defaults).
@@ -280,352 +276,6 @@ pub async fn activate_address_code(
     Ok((raw_key, key_id))
 }
 
-// ── Rate limiter for public activation endpoint ──────────────────
-
-static ACTIVATION_ATTEMPTS: std::sync::LazyLock<Mutex<HashMap<IpAddr, (u32, Instant)>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-const ACTIVATION_MAX_FAILURES: u32 = 10;
-const ACTIVATION_BLOCK_SECS: u64 = 300;
-
-fn check_activation_limit(ip: IpAddr) -> bool {
-    let mut map = ACTIVATION_ATTEMPTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    // Prune entries whose block window has fully elapsed. Without this, an IP
-    // that accumulates failures and later cools off would keep its stale
-    // (count, since) entry forever (unbounded map growth).
-    map.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(ACTIVATION_BLOCK_SECS));
-    if let Some((count, since)) = map.get(&ip) {
-        if *count >= ACTIVATION_MAX_FAILURES
-            && since.elapsed() < Duration::from_secs(ACTIVATION_BLOCK_SECS)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn record_activation_failure(ip: IpAddr) {
-    let mut map = ACTIVATION_ATTEMPTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(ip).or_insert((0, Instant::now()));
-    entry.0 += 1;
-}
-
-fn clear_activation_limit(ip: IpAddr) {
-    ACTIVATION_ATTEMPTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&ip);
-}
-
-// ── Handlers ──────────────────────────────────────────────────────
-
-pub async fn activate_address_handler(
-    State(state): State<HttpState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
-    let ip = addr.ip();
-
-    // Rate limit check
-    if !check_activation_limit(ip) {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ErrorResponse {
-                error: "Too many activation attempts. Please try again later.".to_string(),
-                detail: None,
-            }),
-        ));
-    }
-
-    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
-    let email = body
-        .get("email_address")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let aimail_client_id = headers
-        .get("x-aimail-client-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| {
-            !v.is_empty()
-                && v.len() <= 512
-                && v.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.'
-                })
-        })
-        .map(str::to_string);
-    let Some(aimail_client_id) = aimail_client_id else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "X-Aimail-Client-Id is required".to_string(),
-                detail: None,
-            }),
-        ));
-    };
-    let Some(aimail_client_id) = crate::core::client::canonical_client_id(&aimail_client_id) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "X-Aimail-Client-Id must be a client did:key".to_string(),
-                detail: None,
-            }),
-        ));
-    };
-    // Read the code's system before activation consumes it. This is returned
-    // as `system_id` (GatewaySystemId) even when the client did not send an
-    // AimailClientId, so every activation path carries the ownership key.
-    let aimail_client_sid = {
-        let h = crate::core::api::auth::sha256_hex(code);
-        state
-            .factories
-            .email
-            .env_factory
-            .db
-            .lookup_activation_code(&h)
-            .await
-            .ok()
-            .flatten()
-            .map(|(sid, _)| sid)
-    };
-    let legacy_did_api = body
-        .get("did_api")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let legacy_anchor_id = body
-        .get("anchor_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    let legacy_client_proof_signature = body
-        .get("client_proof_signature")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let legacy_client_proof_ts = body
-        .get("client_proof_ts")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let legacy_client_proof_nonce = body
-        .get("client_proof_nonce")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let Some(legacy_system_id) = aimail_client_sid.as_deref() else {
-        record_activation_failure(ip);
-        return Err((
-            StatusCode::GONE,
-            Json(ErrorResponse {
-                error: "invalid or expired activation code".to_string(),
-                detail: None,
-            }),
-        ));
-    };
-    if legacy_client_proof_signature.is_empty()
-        || legacy_client_proof_nonce.is_empty()
-        || legacy_client_proof_ts == 0
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "client membership proof is required".to_string(),
-                detail: None,
-            }),
-        ));
-    }
-    let legacy_now_secs = chrono::Utc::now().timestamp();
-    if (legacy_now_secs - legacy_client_proof_ts).abs() > 300 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "client membership proof timestamp is outside the window".to_string(),
-                detail: None,
-            }),
-        ));
-    }
-    let legacy_code_hash = crate::core::api::auth::sha256_hex(code);
-    if !crate::core::client::verify_client_join_proof(
-        legacy_system_id,
-        &aimail_client_id,
-        email,
-        &legacy_did_api,
-        &legacy_code_hash,
-        &legacy_anchor_id,
-        &legacy_client_proof_nonce,
-        legacy_client_proof_ts,
-        &legacy_client_proof_signature,
-    ) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "client membership proof does not verify".to_string(),
-                detail: None,
-            }),
-        ));
-    }
-    let legacy_now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-    let legacy_consumed = state
-        .factories
-        .email
-        .env_factory
-        .db
-        .consume_did_nonce(
-            &aimail_client_id,
-            &legacy_client_proof_nonce,
-            legacy_now_ms,
-            600_000,
-        )
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: "database error".to_string(),
-                    detail: Some(e.to_string()),
-                }),
-            )
-        })?;
-    if !legacy_consumed {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "replay_detected".to_string(),
-                detail: Some("client membership nonce already used".to_string()),
-            }),
-        ));
-    }
-    let email_domain = email.rsplit('@').next().unwrap_or("");
-    if !email_domain.is_empty() {
-        // Domain-anchor lookup mirrors register_address: non-shared keys
-        // resolve on the bare domain; shared-domain systems resolve on
-        // their system anchor (system_name@email_domain) — same table,
-        // same lookup, only the key differs.
-        let code_hash = crate::core::api::auth::sha256_hex(code);
-        let sys_id = state
-            .factories
-            .email
-            .env_factory
-            .db
-            .lookup_activation_code(&code_hash)
-            .await
-            .ok()
-            .flatten()
-            .map(|(sid, _)| sid)
-            .unwrap_or_default();
-        let lookup_key = if sys_id.starts_with("shared-") {
-            let sys_name = email
-                .split('@')
-                .next()
-                .unwrap_or("")
-                .rsplit('.')
-                .next()
-                .unwrap_or("");
-            format!("{}@{}", sys_name, email_domain)
-        } else {
-            email_domain.to_string()
-        };
-        let has_domain = state
-            .factories
-            .email
-            .env_factory
-            .lookup_domain_addr(&lookup_key)
-            .await
-            .map(|r| r.is_some())
-            .unwrap_or(false);
-        if !has_domain {
-            record_activation_failure(ip);
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "Domain not registered".to_string(),
-                    detail: Some(format!(
-                        "Domain '{}' has not been added. Register it first via POST /api/v1/admin/systems/{{sid}}/domains",
-                        email_domain
-                    )),
-                }),
-            ));
-        }
-    }
-
-    let (raw_key, api_key_id) = activate_address_code(
-        &state.factories.email.env_factory.db,
-        code,
-        email,
-        &state.factories.email.env_factory,
-    )
-    .await
-    .map_err(|e| {
-        record_activation_failure(ip);
-        let code = e.status(); // D4: variant → status (single exit)
-        (
-            code,
-            Json(ErrorResponse {
-                error: "Activation failed".to_string(),
-                detail: Some(e.to_string()),
-            }),
-        )
-    })?;
-
-    clear_activation_limit(ip);
-
-    if let Some(system_id) = aimail_client_sid.as_deref() {
-        state
-            .factories
-            .email
-            .env_factory
-            .db
-            .bind_aimail_client_address(&aimail_client_id, email, system_id)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    operation = "aimail_client_bind_failed",
-                    aimail_client_id = %aimail_client_id,
-                    %e,
-                    "activation succeeded but AimailClientId ownership bind failed"
-                )
-            })
-            .map(|_| {
-                // Counterpart of the warn above: until now "did the address actually join the
-                // AimailClientId?" could only be inferred from the api_keys table.
-                tracing::info!(
-                    operation = "aimail_client_bound",
-                    aimail_client_id = %aimail_client_id,
-                    email = %email,
-                    system_id = %system_id,
-                    "address bound to an AimailClientId"
-                )
-            })
-            .ok();
-    }
-
-    let address_expires_at = state
-        .factories
-        .email
-        .env_factory
-        .resolve_domain_addr_meta(email)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|r| r.expires_at);
-    let body = Json(serde_json::json!({
-        "status": "activated", "raw_key": raw_key, "api_key_id": api_key_id, "email_address": email,
-        "system_id": aimail_client_sid.as_deref().unwrap_or(""),
-        "aimail_client_id": aimail_client_id,
-        "expires_at": address_expires_at,
-    }));
-    Ok((StatusCode::OK, body))
-}
-
 // ── Base standalone activation API (not mounted by advanced) ─────────
 //
 // These handlers are composed only by the base binary (`src/server.rs`).
@@ -702,9 +352,11 @@ pub async fn preflight_activation_code_handler(
     }))
 }
 
-/// POST /api/v1/activate-address-code {code, email_address}
-/// Same credential as /activate-address, but returns the system binding and
-/// kind so a client can route/renew without a second lookup.
+/// POST /api/v1/activate-address-code — AIMail-ClientJoin-v2 address activation.
+///
+/// The only address activation entry point. The request proves the HostDID
+/// controls the code, address, stable HostID and workspace binding; the
+/// AddressWorkspaceBinding state machine is enforced atomically at commit time.
 pub async fn activate_address_code_compat_handler(
     State(state): State<HttpState>,
     headers: axum::http::HeaderMap,
@@ -721,29 +373,38 @@ pub async fn activate_address_code_compat_handler(
         .unwrap_or("")
         .trim()
         .to_lowercase();
-    // Anchor identifier (2026-11-25): the client hashes its OWN binding anchor together with the
-    // address (dsh: workspace path, pi: cwd, openclaw: agent workspace) and registers that opaque
-    // token here. Every pull must present it again, so re-pointing a mailbox by editing local
-    // config stops working — the gateway keeps the anchor the activation was made against.
-    let anchor_id = body
-        .get("anchor_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if !anchor_id.is_empty()
-        && (anchor_id.len() != 64 || !anchor_id.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(activation_error(
-            StatusCode::BAD_REQUEST,
-            "anchor_id must be a 64-char hex sha256",
-            None,
-        ));
-    }
     if code.is_empty() || !email.contains('@') {
         return Err(activation_error(
             StatusCode::BAD_REQUEST,
             "code and email_address are required",
+            None,
+        ));
+    }
+    // v2: every activation names the stable HostID and the AddressWorkspaceBinding-v1
+    // digest. The old anchor_id field / ClientJoin-v1 preimage are gone.
+    let host_id = body
+        .get("host_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !crate::core::client::valid_host_id(&host_id) {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "host_id must be host_ followed by 64 lowercase hex characters",
+            None,
+        ));
+    }
+    let workspace_binding = body
+        .get("workspace_binding")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !crate::core::client::valid_workspace_binding(&workspace_binding) {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "workspace_binding must be a 64-char lowercase hex digest",
             None,
         ));
     }
@@ -988,11 +649,20 @@ pub async fn activate_address_code_compat_handler(
         .ok_or_else(|| {
             activation_error(StatusCode::GONE, "invalid or expired activation code", None)
         })?;
-    let (_code_type, sid, _domain, _bound, claimed, expires_at, frozen) = meta;
+    let (_code_type, sid, _domain, bound, claimed, expires_at, frozen) = meta;
     if claimed || frozen || is_expired(expires_at.as_deref()) {
         return Err(activation_error(
             StatusCode::GONE,
             "activation code is not redeemable",
+            None,
+        ));
+    }
+    // Step 1: code ownership is part of the proof/binding contract — reject a code
+    // bound to another address before any mapping precheck or consumption.
+    if !bound.is_empty() && !email.eq_ignore_ascii_case(&bound) {
+        return Err(activation_error(
+            StatusCode::FORBIDDEN,
+            "activation code is bound to a different address",
             None,
         ));
     }
@@ -1027,10 +697,11 @@ pub async fn activate_address_code_compat_handler(
             if !crate::core::client::verify_client_join_proof(
                 &sid,
                 client_id,
+                &host_id,
                 &email,
                 &did_api,
                 &code_hash,
-                &anchor_id,
+                &workspace_binding,
                 &client_proof_nonce,
                 client_proof_ts,
                 &client_proof_signature,
@@ -1065,17 +736,41 @@ pub async fn activate_address_code_compat_handler(
             }
         }
     }
-    // A live agent key for the same address means this redemption rotates it.
-    let already_active = state
+    // Step 2: mapping precheck. An active mapping may only be renewed by the same
+    // holder/digest; a conflicting activation is refused BEFORE the code is consumed.
+    // The final commit re-checks the same conditions atomically.
+    if let Some(existing) = state
         .factories
         .email
         .env_factory
         .db
-        .get_api_key_by_email(&email)
+        .get_address_workspace_binding(&email)
         .await
-        .ok()
-        .flatten()
-        .is_some();
+        .map_err(|e| {
+            activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(e.to_string()),
+            )
+        })?
+    {
+        if existing.state == "active"
+            && (existing.holder_host_id != host_id
+                || existing.workspace_binding != workspace_binding)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "workspace_binding_conflict".to_string(),
+                    detail: Some(
+                        "an active workspace binding exists for a different HostID or workspace; \
+                         the owner must release it before re-activation"
+                            .to_string(),
+                    ),
+                }),
+            ));
+        }
+    }
     let (raw_key, _key_id) = activate_address_code(
         &state.factories.email.env_factory.db,
         code,
@@ -1084,58 +779,7 @@ pub async fn activate_address_code_compat_handler(
     )
     .await
     .map_err(|e| activation_error(e.status(), "activation failed", Some(e.to_string())))?;
-    let aimail_client_id = headers
-        .get("x-aimail-client-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| {
-            !v.is_empty()
-                && v.len() <= 512
-                && v.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.'
-                })
-        })
-        .map(str::to_string);
-    if let Some(aimail_client_id) = aimail_client_id.as_deref() {
-        state
-            .factories
-            .email
-            .env_factory
-            .db
-            .bind_aimail_client_address(aimail_client_id, &email, &sid)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    operation = "aimail_client_bind_failed",
-                    aimail_client_id = %aimail_client_id,
-                    %e,
-                    "activation succeeded but AimailClientId ownership bind failed"
-                )
-            })
-            .map(|_| {
-                tracing::info!(
-                    operation = "aimail_client_bound",
-                    aimail_client_id = %aimail_client_id,
-                    email = %email,
-                    system_id = %sid,
-                    "address bound to an AimailClientId"
-                )
-            })
-            .ok();
-    }
-    let address_meta = state
-        .factories
-        .email
-        .env_factory
-        .resolve_domain_addr_meta(&email)
-        .await
-        .ok()
-        .flatten();
-    let manager_address = address_meta
-        .as_ref()
-        .map(|r| r.manager_address.clone())
-        .unwrap_or_default();
-    let address_expires_at = address_meta.as_ref().and_then(|r| r.expires_at.clone());
+    let aimail_client_id = client_claim.clone();
     // ── M3.6 DomainControl write gate (fresh-install) ─────────────────────────
     let mut domain_control_anchor_id = String::new();
     let mut domain_control_txt_value = String::new();
@@ -1386,21 +1030,72 @@ pub async fn activate_address_code_compat_handler(
         did_issuer = Some(issuer);
     }
 
-    if !anchor_id.is_empty() {
-        state
-            .factories
-            .email
-            .env_factory
-            .db
-            .set_address_anchor(&email, &anchor_id)
-            .await
-            .map_err(|e| {
-                activation_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "database error",
-                    Some(e.to_string()),
-                )
-            })?;
+    let address_meta = state
+        .factories
+        .email
+        .env_factory
+        .resolve_domain_addr_meta(&email)
+        .await
+        .ok()
+        .flatten();
+    let manager_address = address_meta
+        .as_ref()
+        .map(|r| r.manager_address.clone())
+        .unwrap_or_default();
+    let address_expires_at = address_meta.as_ref().and_then(|r| r.expires_at.clone());
+    let welcome_eligible = !manager_address.trim().is_empty()
+        && address_meta.as_ref().is_some_and(|r| {
+            r.agent_persona.trim().is_empty() || r.agent_signature.trim().is_empty()
+        });
+
+    // Step 5: only after the chain/VC work succeeded, atomically write the
+    // AddressWorkspaceBinding transition and the membership row (stable host_id +
+    // current HostDID). A late concurrent conflict must fail without leaving an
+    // active binding or welcome.
+    let (binding_record, transition, _previous_client) = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .commit_address_workspace_binding(
+            &client_claim,
+            &email,
+            &sid,
+            &host_id,
+            &workspace_binding,
+            address_expires_at.as_deref(),
+            welcome_eligible,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::core::errors::AppError::Conflict(_) => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "workspace_binding_conflict".to_string(),
+                    detail: Some(
+                        "an active workspace binding exists for a different HostID or workspace"
+                            .to_string(),
+                    ),
+                }),
+            ),
+            other => activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(other.to_string()),
+            ),
+        })?;
+    tracing::info!(
+        operation = "address_workspace_binding_committed",
+        email = %email,
+        host_id = %host_id,
+        mapping_version = binding_record.mapping_version,
+        transition = transition.as_str(),
+        "AddressWorkspaceBinding committed"
+    );
+    if binding_record.welcome_state == "pending" {
+        // Do not block the activation response on welcome delivery: the worker
+        // picks this up immediately (periodic scan is the crash fallback).
+        crate::core::api::welcome::notify_welcome_worker();
     }
     Ok((
         StatusCode::OK,
@@ -1410,7 +1105,7 @@ pub async fn activate_address_code_compat_handler(
             "raw_key": raw_key,
             "system_id": sid,
             "email_address": email,
-            "kind": if already_active { "rotation" } else { "new" },
+            "kind": transition.as_str(),
             // `expires_at` is the address lease (per-address validity) —
             // the old advanced activation response and the SDK's binding
             // provenance both read it. The code TTL is separate.
@@ -1418,10 +1113,11 @@ pub async fn activate_address_code_compat_handler(
             "code_expires_at": expires_at,
             "aimail_client_id": aimail_client_id,
             "manager_address": manager_address,
-            // Echo what the gateway now holds, so a client can confirm the registration instead of
-            // assuming it (and so a re-anchor is observable in the response).
-            "anchor_id": anchor_id,
-            // M2: the DID side has its own names, deliberately not `anchor_id`.
+            "host_id": host_id,
+            "workspace_binding": workspace_binding,
+            "mapping_version": binding_record.mapping_version,
+            "binding_state": binding_record.state,
+            // M2: the DID side has its own names (`did_anchor_id` is the chain-owner anchor).
             "did_anchor_id": did_anchor_id,
             "email_binding_vc": email_binding_vc,
             "did_api_anchor_id": did_api_anchor_id,
@@ -1430,6 +1126,241 @@ pub async fn activate_address_code_compat_handler(
             "domain_control_txt_value": domain_control_txt_value,
             "did_state": if did.is_empty() { "absent" } else { "bound" },
             "issuer_did": did_issuer,
+        })),
+    ))
+}
+
+/// POST /api/v1/address/workspace-binding/release — authoritative owner release.
+///
+/// Authorized by the current HostDID signature (`AIMail-AddressRelease-v1`) plus the
+/// existing `(address, HostDID, system, host_id)` membership. An active binding is
+/// set to `unbound`; a pending welcome is cancelled. Already-unbound / missing rows
+/// are an idempotent success. EmailBinding/VC and address keys are not touched.
+pub async fn release_workspace_binding_handler(
+    State(state): State<HttpState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
+    let email = body
+        .get("email_address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let host_id = body
+        .get("host_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let workspace_binding = body
+        .get("workspace_binding")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let nonce = body
+        .get("client_release_nonce")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let release_ts = body
+        .get("client_release_ts")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let signature = body
+        .get("client_release_signature")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !email.contains('@')
+        || !crate::core::client::valid_host_id(&host_id)
+        || !crate::core::client::valid_workspace_binding(&workspace_binding)
+    {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "valid email_address, host_id and workspace_binding are required",
+            None,
+        ));
+    }
+    let client_claim = headers
+        .get("x-aimail-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 512
+                && v.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.'
+                })
+        })
+        .map(str::to_string);
+    let Some(client_claim) = client_claim else {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "X-Aimail-Client-Id is required",
+            None,
+        ));
+    };
+    let Some(client_id) = crate::core::client::canonical_client_id(&client_claim) else {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "X-Aimail-Client-Id must be a client did:key",
+            None,
+        ));
+    };
+    if signature.is_empty() || nonce.is_empty() || release_ts == 0 {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "client_release_signature, client_release_nonce and client_release_ts are required",
+            None,
+        ));
+    }
+    if nonce.len() > 128 {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "client release nonce is too long",
+            None,
+        ));
+    }
+    if (chrono::Utc::now().timestamp() - release_ts).abs() > 300 {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "client release proof timestamp is outside the window",
+            None,
+        ));
+    }
+    let env = &state.factories.email.env_factory;
+    let Some(address_record) = env.lookup_domain_addr(&email).await.map_err(|e| {
+        activation_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database error",
+            Some(e.to_string()),
+        )
+    })?
+    else {
+        return Err(activation_error(
+            StatusCode::NOT_FOUND,
+            "address_not_found",
+            Some(format!("'{email}' is not registered on this gateway")),
+        ));
+    };
+    let system_id = address_record.system_id.clone();
+    if !crate::core::client::verify_address_release_proof(
+        &system_id,
+        &client_id,
+        &host_id,
+        &email,
+        &workspace_binding,
+        &nonce,
+        release_ts,
+        &signature,
+    ) {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "client release proof does not verify",
+            None,
+        ));
+    }
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let consumed = env
+        .db
+        .consume_did_nonce(
+            &format!("{client_id}:address-release"),
+            &nonce,
+            now_ms,
+            600_000,
+        )
+        .await
+        .map_err(|e| {
+            activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(e.to_string()),
+            )
+        })?;
+    if !consumed {
+        return Err(activation_error(
+            StatusCode::CONFLICT,
+            "replay_detected",
+            Some("client release nonce already used".to_string()),
+        ));
+    }
+    let membership_host = env
+        .db
+        .aimail_client_membership_host(&client_id, &email, &system_id)
+        .await
+        .map_err(|e| {
+            activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(e.to_string()),
+            )
+        })?;
+    let Some(membership_host) = membership_host else {
+        return Err(activation_error(
+            StatusCode::FORBIDDEN,
+            "membership_not_found",
+            Some("no client membership for this address and system".to_string()),
+        ));
+    };
+    if membership_host != host_id {
+        return Err(activation_error(
+            StatusCode::FORBIDDEN,
+            "host_id_mismatch",
+            Some("the membership host_id does not match the request".to_string()),
+        ));
+    }
+    let outcome = env
+        .db
+        .release_address_workspace_binding(&client_id, &email, &host_id, &workspace_binding)
+        .await
+        .map_err(|e| match e {
+            crate::core::errors::AppError::Conflict(_) => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "workspace_binding_conflict".to_string(),
+                    detail: Some(
+                        "the active workspace binding belongs to a different HostID or digest"
+                            .to_string(),
+                    ),
+                }),
+            ),
+            other => activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database error",
+                Some(other.to_string()),
+            ),
+        })?;
+    let (status, mapping_version, welcome_state) = match outcome {
+        crate::core::storage::WorkspaceBindingRelease::Released {
+            mapping_version,
+            welcome_state,
+        } => ("released", Some(mapping_version), Some(welcome_state)),
+        crate::core::storage::WorkspaceBindingRelease::AlreadyUnbound { mapping_version } => {
+            ("already_unbound", mapping_version, None)
+        }
+    };
+    tracing::info!(
+        operation = "address_workspace_binding_released",
+        email = %email,
+        host_id = %host_id,
+        status = %status,
+        mapping_version = ?mapping_version,
+        "AddressWorkspaceBinding release processed"
+    );
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": status,
+            "email_address": email,
+            "host_id": host_id,
+            "workspace_binding": workspace_binding,
+            "binding_state": "unbound",
+            "mapping_version": mapping_version,
+            "welcome_state": welcome_state,
         })),
     ))
 }
@@ -2093,34 +2024,6 @@ mod tests {
             .is_none());
     }
 
-    // ── D7: a panic while holding the lock must not brick the limiter ─────
-    #[test]
-    fn d7_poisoned_activation_lock_still_serves_requests() {
-        use std::panic;
-        let ip = "203.0.113.7".parse::<IpAddr>().unwrap();
-        // Poison the lock: lock it and panic while holding it.
-        let _ = panic::catch_unwind(|| {
-            let _g = ACTIVATION_ATTEMPTS.lock().unwrap();
-            panic!("inject");
-        });
-        assert!(ACTIVATION_ATTEMPTS.is_poisoned(), "setup: lock is poisoned");
-
-        // The next normal check must still work (into_inner, not a panic
-        // into 500s), and the limiter must behave as before.
-        assert!(
-            check_activation_limit(ip),
-            "poisoned lock must not block normal traffic"
-        );
-        for _ in 0..ACTIVATION_MAX_FAILURES {
-            record_activation_failure(ip);
-        }
-        assert!(
-            !check_activation_limit(ip),
-            "failure cap still enforced after poison"
-        );
-        clear_activation_limit(ip);
-        assert!(check_activation_limit(ip), "clear works after poison");
-    }
     #[tokio::test]
     async fn c04_shared_safety_officer_gate_covers_new_missing_and_mismatch() {
         let (db, factory) = temp_env_factory();
@@ -2201,6 +2104,528 @@ mod tests {
         let remaining = expires - chrono::Utc::now();
         assert!(remaining > chrono::Duration::days(2));
         assert!(remaining < chrono::Duration::days(4));
+    }
+
+    // ── v2 activation / owner release handler tests ────────────────────────
+
+    async fn activation_http_state(
+        tag: &str,
+    ) -> (
+        std::sync::Arc<crate::core::storage::Database>,
+        crate::core::api::types::HttpState,
+        tokio::sync::mpsc::Receiver<String>,
+    ) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("aimailgw-act-http-{tag}-{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(
+            crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap(),
+        );
+        let mut config = crate::core::config::Config::default();
+        config.storage.path = dir.clone();
+        let (trigger_tx, trigger_rx) = tokio::sync::mpsc::channel(8);
+        let state = crate::core::api::types::HttpState {
+            factories: crate::core::email::factory::MailFactories::new(
+                db.clone(),
+                &dir,
+                std::sync::Arc::new(BaseSystemStore),
+            ),
+            metrics: std::sync::Arc::new(crate::core::api::monitor::Metrics::new()),
+            config,
+            trigger_tx,
+            extensions: std::sync::Arc::new(crate::core::strategy::ExtensionProviders::base()),
+            dns_resolver: None,
+            domain_control_resolver: None,
+            send_deduper: crate::core::api::dedup::SendDeduper::new(
+                std::time::Duration::from_secs(60),
+                64,
+            ),
+            delivery_slot: crate::core::api::types::SingleSlotLock::new(),
+            sse_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                tokio::sync::Semaphore::MAX_PERMITS,
+            )),
+            anchor_client: None,
+            health_extra: None,
+        };
+        (db, state, trigger_rx)
+    }
+
+    fn join_client(seed: [u8; 32]) -> (String, String, ed25519_dalek::SigningKey) {
+        use ed25519_dalek::SigningKey;
+        let signing = SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let mut data = vec![0xed, 0x01];
+        data.extend_from_slice(&public);
+        let bare = format!("z{}", bs58::encode(data).into_string());
+        (format!("did:key:{bare}"), bare, signing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn join_proof(
+        signing: &ed25519_dalek::SigningKey,
+        client_id: &str,
+        host_id: &str,
+        email: &str,
+        code: &str,
+        workspace_binding: &str,
+        nonce: &str,
+        ts: i64,
+    ) -> String {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let preimage = crate::core::client::client_join_preimage(
+            "sys-test",
+            client_id,
+            host_id,
+            email,
+            "",
+            &crate::core::api::auth::sha256_hex(code),
+            workspace_binding,
+            nonce,
+            ts,
+        )
+        .unwrap();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signing.sign(&preimage).to_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn activate_v2(
+        state: &crate::core::api::types::HttpState,
+        code: &str,
+        email: &str,
+        host_id: &str,
+        workspace_binding: &str,
+        client_header: &str,
+        signing: &ed25519_dalek::SigningKey,
+        nonce: &str,
+    ) -> Result<(StatusCode, serde_json::Value), (StatusCode, Json<ErrorResponse>)> {
+        let ts = chrono::Utc::now().timestamp();
+        let signature = join_proof(
+            signing,
+            client_header,
+            host_id,
+            email,
+            code,
+            workspace_binding,
+            nonce,
+            ts,
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-aimail-client-id", client_header.parse().unwrap());
+        let body = serde_json::json!({
+            "code": code,
+            "email_address": email,
+            "host_id": host_id,
+            "workspace_binding": workspace_binding,
+            "client_proof_nonce": nonce,
+            "client_proof_ts": ts,
+            "client_proof_signature": signature,
+        });
+        super::activate_address_code_compat_handler(
+            axum::extract::State(state.clone()),
+            headers,
+            Json(body),
+        )
+        .await
+        .map(|(status, Json(value))| (status, value))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn release_v2(
+        state: &crate::core::api::types::HttpState,
+        email: &str,
+        host_id: &str,
+        workspace_binding: &str,
+        client_header: &str,
+        signing: &ed25519_dalek::SigningKey,
+        nonce: &str,
+    ) -> Result<(StatusCode, serde_json::Value), (StatusCode, Json<ErrorResponse>)> {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let ts = chrono::Utc::now().timestamp();
+        let preimage = crate::core::client::address_release_preimage(
+            "sys-test",
+            client_header,
+            host_id,
+            email,
+            workspace_binding,
+            nonce,
+            ts,
+        )
+        .unwrap();
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(signing.sign(&preimage).to_bytes());
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-aimail-client-id", client_header.parse().unwrap());
+        let body = serde_json::json!({
+            "email_address": email,
+            "host_id": host_id,
+            "workspace_binding": workspace_binding,
+            "client_release_nonce": nonce,
+            "client_release_ts": ts,
+            "client_release_signature": signature,
+        });
+        super::release_workspace_binding_handler(
+            axum::extract::State(state.clone()),
+            headers,
+            Json(body),
+        )
+        .await
+        .map(|(status, Json(value))| (status, value))
+    }
+
+    #[tokio::test]
+    async fn activation_v2_state_machine_conflict_and_mapping_versions() {
+        let (db, state, _rx) = activation_http_state("v2-sm").await;
+        let email = "alice@test.com";
+        let host_id = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        db.upsert_domain_addr_meta(email, "sys-test", Some("manager@example.com"), None, None)
+            .await
+            .unwrap();
+        let (client_did, client_bare, signing) = join_client([0x41; 32]);
+
+        // 1. First activation creates the mapping (welcome pending because manager exists).
+        insert_code(&db, "addr-v2-0001", email).await;
+        let (status, resp) = activate_v2(
+            &state,
+            "addr-v2-0001",
+            email,
+            host_id,
+            &digest_a,
+            &client_did,
+            &signing,
+            "nonce-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["kind"], "new");
+        assert_eq!(resp["host_id"], host_id);
+        assert_eq!(resp["workspace_binding"], digest_a);
+        assert_eq!(resp["mapping_version"], 1);
+        assert_eq!(resp["binding_state"], "active");
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "active");
+        assert_eq!(row.mapping_version, 1);
+        assert_eq!(row.holder_host_id, host_id);
+        assert_eq!(row.welcome_state, "pending");
+        assert_eq!(
+            db.aimail_client_membership_host(&client_bare, email, "sys-test")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(host_id)
+        );
+
+        // 2. Same holder + digest: active renewal, mapping_version unchanged.
+        insert_code(&db, "addr-v2-0002", email).await;
+        let (status, resp) = activate_v2(
+            &state,
+            "addr-v2-0002",
+            email,
+            host_id,
+            &digest_a,
+            &client_did,
+            &signing,
+            "nonce-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["kind"], "renewal");
+        assert_eq!(resp["mapping_version"], 1);
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.welcome_state, "pending",
+            "renewal must not re-arm welcome"
+        );
+
+        // 3. Active with a different digest: 409 and the code is not consumed.
+        insert_code(&db, "addr-v2-0003", email).await;
+        let (err_status, err_body) = activate_v2(
+            &state,
+            "addr-v2-0003",
+            email,
+            host_id,
+            &digest_b,
+            &client_did,
+            &signing,
+            "nonce-3",
+        )
+        .await
+        .expect_err("active conflict must be refused");
+        assert_eq!(err_status, StatusCode::CONFLICT);
+        assert_eq!(err_body.0.error, "workspace_binding_conflict");
+        let code_meta = db
+            .lookup_activation_code_meta(&crate::core::api::auth::sha256_hex("addr-v2-0003"))
+            .await
+            .unwrap()
+            .expect("conflicting code still exists");
+        assert!(
+            !code_meta.4,
+            "conflict must not consume the activation code"
+        );
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.workspace_binding, digest_a);
+        assert_eq!(row.state, "active");
+
+        // 4. Owner release -> unbound + pending welcome cancelled.
+        let released = db
+            .release_address_workspace_binding(&client_bare, email, host_id, &digest_a)
+            .await
+            .unwrap();
+        match released {
+            crate::core::storage::WorkspaceBindingRelease::Released {
+                mapping_version,
+                welcome_state,
+            } => {
+                assert_eq!(mapping_version, 1);
+                assert_eq!(welcome_state, "cancelled");
+            }
+            other => panic!("expected released, got {other:?}"),
+        }
+
+        // 5. Unbound + same digest: restore, same mapping_version, welcome stays cancelled.
+        insert_code(&db, "addr-v2-0004", email).await;
+        let (status, resp) = activate_v2(
+            &state,
+            "addr-v2-0004",
+            email,
+            host_id,
+            &digest_a,
+            &client_did,
+            &signing,
+            "nonce-4",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["kind"], "restored");
+        assert_eq!(resp["mapping_version"], 1);
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.welcome_state, "cancelled");
+
+        // 6. Release + different digest: remap with mapping_version+1.
+        db.release_address_workspace_binding(&client_bare, email, host_id, &digest_a)
+            .await
+            .unwrap();
+        insert_code(&db, "addr-v2-0005", email).await;
+        let (status, resp) = activate_v2(
+            &state,
+            "addr-v2-0005",
+            email,
+            host_id,
+            &digest_b,
+            &client_did,
+            &signing,
+            "nonce-5",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["kind"], "remapped");
+        assert_eq!(resp["mapping_version"], 2);
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.mapping_version, 2);
+        assert_eq!(row.workspace_binding, digest_b);
+        assert_eq!(row.welcome_state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn activation_v2_requires_host_id_and_workspace_binding() {
+        let (db, state, _rx) = activation_http_state("v2-old").await;
+        let email = "old@test.com";
+        insert_code(&db, "addr-v2-old", email).await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-aimail-client-id",
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+                .parse()
+                .unwrap(),
+        );
+        let body = serde_json::json!({
+            "code": "addr-v2-old",
+            "email_address": email,
+            "anchor_id": "a".repeat(64),
+        });
+        let err = super::activate_address_code_compat_handler(
+            axum::extract::State(state),
+            headers,
+            Json(body),
+        )
+        .await
+        .expect_err("old anchor-shaped activation must be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        let meta = db
+            .lookup_activation_code_meta(&crate::core::api::auth::sha256_hex("addr-v2-old"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!meta.4, "invalid v2 request must not consume the code");
+    }
+
+    #[tokio::test]
+    async fn release_v2_checks_membership_and_binding_and_is_idempotent() {
+        let (db, state, _rx) = activation_http_state("release").await;
+        let email = "rel@test.com";
+        let host_id = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other_host = "host_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let digest = "c".repeat(64);
+        let (client_did, client_bare, signing) = join_client([0x51; 32]);
+        db.insert_system_domain("d-rel", "sys-test", email, None, None)
+            .await
+            .unwrap();
+        db.commit_address_workspace_binding(
+            &client_bare,
+            email,
+            "sys-test",
+            host_id,
+            &digest,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let (status, resp) = release_v2(
+            &state,
+            email,
+            host_id,
+            &digest,
+            &client_did,
+            &signing,
+            "release-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["status"], "released");
+        assert_eq!(resp["binding_state"], "unbound");
+        assert_eq!(resp["mapping_version"], 1);
+        assert_eq!(resp["welcome_state"], "cancelled");
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "unbound");
+        assert!(row.unbound_at.is_some());
+        // Membership is kept as history; release never deletes address keys or anchors.
+        assert!(db
+            .aimail_client_membership_host(&client_bare, email, "sys-test")
+            .await
+            .unwrap()
+            .is_some());
+
+        let (status, resp) = release_v2(
+            &state,
+            email,
+            host_id,
+            &digest,
+            &client_did,
+            &signing,
+            "release-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["status"], "already_unbound");
+        assert_eq!(resp["mapping_version"], 1);
+
+        // Re-activate then try to release with a different digest: 409, no modification.
+        db.commit_address_workspace_binding(
+            &client_bare,
+            email,
+            "sys-test",
+            host_id,
+            &digest,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (status, resp) = release_v2(
+            &state,
+            email,
+            host_id,
+            &"d".repeat(64),
+            &client_did,
+            &signing,
+            "release-3",
+        )
+        .await
+        .expect_err("mismatched digest must be a conflict");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(resp.0.error, "workspace_binding_conflict");
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "active");
+
+        // Wrong HostID in the request: 403 membership/host mismatch.
+        let (status, resp) = release_v2(
+            &state,
+            email,
+            other_host,
+            &digest,
+            &client_did,
+            &signing,
+            "release-4",
+        )
+        .await
+        .expect_err("wrong HostID must be forbidden");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(resp.0.error, "host_id_mismatch");
+
+        // Membership exists but there is no binding: idempotent already_unbound.
+        let no_bind = "nobind@test.com";
+        db.insert_system_domain("d-nobind", "sys-test", no_bind, None, None)
+            .await
+            .unwrap();
+        db.bind_aimail_client_address(&client_bare, no_bind, "sys-test", host_id)
+            .await
+            .unwrap();
+        let (status, resp) = release_v2(
+            &state,
+            no_bind,
+            host_id,
+            &digest,
+            &client_did,
+            &signing,
+            "release-5",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["status"], "already_unbound");
+        assert!(resp["mapping_version"].is_null());
     }
 }
 

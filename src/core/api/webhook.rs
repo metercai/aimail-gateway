@@ -9,8 +9,35 @@ use crate::core::email::utils::sign_payload;
 /// compared case-insensitively on the wire; the stored value is normalized
 /// to lowercase at write time, but SMTP envelope senders arrive in
 /// arbitrary case). Empty manager = no manager configured = never authorized.
+/// Pending manager-transfer lifetime (hours).
+const MANAGER_TRANSFER_TTL_HOURS: i64 = 24;
+
 fn is_manager(sender: &str, manager_address: &str) -> bool {
     !manager_address.is_empty() && sender.eq_ignore_ascii_case(manager_address)
+}
+
+/// Host-delivery gate: a registered AIMail address may receive mail (pull pending rows or
+/// push webhook posts) only while its AddressWorkspaceBinding is active and unexpired.
+///
+/// Targets that are not exact address rows (domain-level endpoints / external addresses)
+/// are not binding subjects and keep their existing delivery behavior.
+async fn address_may_receive_host_delivery(
+    env_factory: &crate::core::factory::EnvFactory,
+    address: &str,
+) -> bool {
+    let lower = address.trim().to_lowercase();
+    if lower.is_empty() || !lower.contains('@') {
+        return true;
+    }
+    match env_factory.lookup_domain_addr(&lower).await {
+        Ok(Some(record)) if record.domain.eq_ignore_ascii_case(&lower) => env_factory
+            .db
+            .is_workspace_binding_active(&lower, chrono::Utc::now())
+            .await
+            .unwrap_or(false),
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 /// Send a single webhook POST request.
@@ -256,6 +283,14 @@ pub async fn process_email_webhook(
         // Delivery targets only (rcpt) — to/cc is now the full post-filter
         // list and may include external (MX) addresses that have no webhook.
         for addr in recipients.delivery() {
+            if !address_may_receive_host_delivery(env_factory, addr).await {
+                warn!(
+                    email_id = %record.id,
+                    recipient = %addr,
+                    "Skipping Host delivery: address has no active workspace binding"
+                );
+                continue;
+            }
             // Resolve address with domain-level fallback (Type 3)
             let d = env_factory
                 .resolve_domain_from_address(addr)
@@ -383,6 +418,29 @@ pub async fn process_email_webhook(
 
     for (domain, endpoint_obj) in &endpoints_map {
         if pull_domains.contains(domain.as_str()) {
+            continue;
+        }
+        // Host-delivery gate for push targets too: an address whose workspace was
+        // released (or expired) must no longer receive mail via the webhook chain.
+        let mut host_delivery_allowed = true;
+        if domain.contains('@') {
+            host_delivery_allowed = address_may_receive_host_delivery(env_factory, domain).await;
+        } else {
+            for target in recipients.delivery() {
+                if target.rsplit('@').next() == Some(domain.as_str())
+                    && !address_may_receive_host_delivery(env_factory, target).await
+                {
+                    host_delivery_allowed = false;
+                    break;
+                }
+            }
+        }
+        if !host_delivery_allowed {
+            warn!(
+                email_id = %record.id,
+                endpoint = %domain,
+                "Skipping Host push delivery: address has no active workspace binding"
+            );
             continue;
         }
         any_endpoint = true;
@@ -613,6 +671,14 @@ enum ManagerCommand {
         new_manager: String,
         agent: String,
     },
+    /// New manager confirms a pending transfer with the one-time token.
+    ConfirmManager {
+        token: String,
+    },
+    /// Old (current) manager cancels a pending transfer with the one-time token.
+    CancelManager {
+        token: String,
+    },
 }
 
 /// Is this line a marker that ends a persona-approval payload section?
@@ -715,6 +781,8 @@ enum CommandKind {
     AddContact,
     RemoveContact,
     ChangeManager,
+    ConfirmManager,
+    CancelManager,
 }
 
 /// Canonical (English) command name used in confirmation-mail subjects.
@@ -724,6 +792,8 @@ fn kind_name(kind: CommandKind) -> &'static str {
         CommandKind::AddContact => "add contact",
         CommandKind::RemoveContact => "remove contact",
         CommandKind::ChangeManager => "change manager",
+        CommandKind::ConfirmManager => "confirm manager",
+        CommandKind::CancelManager => "cancel manager",
     }
 }
 
@@ -741,13 +811,17 @@ fn kind_name(kind: CommandKind) -> &'static str {
 fn detect_command(subject: &str) -> Option<CommandKind> {
     let s = subject.trim_start().to_lowercase();
     let rest = s.strip_prefix("[cmd]")?.trim_start();
-    const TRIGGERS: [(&str, CommandKind); 6] = [
+    const TRIGGERS: [(&str, CommandKind); 10] = [
         ("approve persona", CommandKind::ApprovePersona),
         ("批准角色", CommandKind::ApprovePersona),
         ("add contact", CommandKind::AddContact),
         ("remove contact", CommandKind::RemoveContact),
         ("change manager", CommandKind::ChangeManager),
         ("更换安全员", CommandKind::ChangeManager),
+        ("confirm manager", CommandKind::ConfirmManager),
+        ("确认安全员", CommandKind::ConfirmManager),
+        ("cancel manager", CommandKind::CancelManager),
+        ("取消安全员", CommandKind::CancelManager),
     ];
     for (name, kind) in TRIGGERS {
         if matches_name(rest, name) {
@@ -764,6 +838,31 @@ fn matches_name(rest: &str, name: &str) -> bool {
         return false;
     };
     after.is_empty() || after.starts_with(|c: char| c.is_whitespace()) || after.starts_with(':')
+}
+
+/// Generate the one-time manager-transfer token (plaintext only in the new-manager mail;
+/// only its SHA-256 hash is persisted).
+fn generate_manager_transfer_token() -> String {
+    use rand::Rng as _;
+    let bytes: [u8; 32] = rand::thread_rng().gen();
+    format!("mgr-{}", hex::encode(bytes))
+}
+
+/// Extract the single one-time token from a confirm/cancel mail body.
+fn extract_manager_transfer_token(body: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)\bmgr-[0-9a-f]{64}\b").ok()?;
+    let mut found: Vec<String> = Vec::new();
+    for m in re.find_iter(body) {
+        let token = m.as_str().to_ascii_lowercase();
+        if !found.iter().any(|existing| existing == &token) {
+            found.push(token);
+        }
+    }
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
 }
 
 /// Stage 2 — validate the body/headers against a detected command's payload
@@ -825,6 +924,16 @@ fn match_payload(
             }
             Ok(ManagerCommand::TransferManager { new_manager, agent })
         }
+        CommandKind::ConfirmManager => extract_manager_transfer_token(body)
+            .map(|token| ManagerCommand::ConfirmManager { token })
+            .ok_or_else(|| {
+                "body must contain exactly one one-time token (mgr-<64 hex>)".to_string()
+            }),
+        CommandKind::CancelManager => extract_manager_transfer_token(body)
+            .map(|token| ManagerCommand::CancelManager { token })
+            .ok_or_else(|| {
+                "body must contain exactly one one-time token (mgr-<64 hex>)".to_string()
+            }),
     }
 }
 
@@ -908,6 +1017,10 @@ async fn handle_manager_commands(
     match kind {
         CommandKind::ChangeManager => {
             handle_change_manager(record, env_factory, ack, failed_ack, name).await
+        }
+        CommandKind::ConfirmManager | CommandKind::CancelManager => {
+            handle_manager_transfer_confirmation(kind, record, env_factory, ack, failed_ack, name)
+                .await
         }
         other => handle_regular_command(other, record, env_factory, ack, failed_ack, name).await,
     }
@@ -997,9 +1110,9 @@ async fn handle_regular_command(
 }
 
 /// The `change manager` kind: the managed agent is the Cc address and the new
-/// manager is the To address, both validated by the payload. On success the
-/// old manager gets the applied ack (a) and the new manager gets the
-/// "you are now the manager" notice (c); the agent itself is not notified (b).
+/// manager is the To address, both validated by the payload. The command only
+/// creates a pending transfer; the manager and whitelist change only after the
+/// new manager sends `[CMD] confirm manager` with the one-time token.
 async fn handle_change_manager(
     record: &crate::core::email::storage::EmailRecord,
     env_factory: &crate::core::factory::EnvFactory,
@@ -1032,7 +1145,7 @@ async fn handle_change_manager(
                 Ok(Some(m)) => m,
                 _ => return false, // deliver normally
             };
-            // ── Stage 3: auth + execute ──────────────────────────
+            // ── Stage 3: auth ────────────────────────────────────
             if !is_manager(&record.sender, &meta.manager_address) {
                 if let Some(fa) = &failed_ack {
                     send_failed_command_ack(
@@ -1045,53 +1158,221 @@ async fn handle_change_manager(
                 }
                 return false; // unauthorized: delivered as usual (preserved)
             }
-            // The meta upsert overwrites every column, so pass the existing
-            // persona/signature back verbatim — only manager_address changes.
-            let sig = meta.agent_signature.clone();
-            let per = meta.agent_persona.clone();
-            if let Err(e) = env_factory
-                .upsert_domain_addr_meta(
-                    &agent,
+            // Two-phase change: record a pending transfer only; the manager and
+            // whitelist stay untouched until the NEW manager confirms with the token.
+            let token = generate_manager_transfer_token();
+            let token_hash = crate::core::api::auth::sha256_hex(&token);
+            let expires_at = (chrono::Utc::now()
+                + chrono::Duration::hours(MANAGER_TRANSFER_TTL_HOURS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            match env_factory
+                .db
+                .create_manager_transfer(
                     &meta.system_id,
-                    Some(&new_manager),
-                    Some(&sig),
-                    Some(&per),
+                    &agent,
+                    &meta.manager_address,
+                    &new_manager,
+                    &token_hash,
+                    &expires_at,
                 )
                 .await
             {
-                send_command_ack(
-                    ack,
-                    &agent,
-                    &record.sender,
-                    &meta.system_id,
-                    name,
-                    "",
-                    Some(&e.to_string()),
-                )
-                .await;
-                return false; // exec error: delivered as usual (preserved)
+                Ok(pending) => {
+                    info!(
+                        operation = "manager_transfer_pending",
+                        agent = %agent,
+                        old_manager = %meta.manager_address,
+                        new_manager = %new_manager,
+                        transfer_id = %pending.id,
+                        expires_at = %expires_at,
+                        "Manager change is pending new-manager confirmation"
+                    );
+                    let applied = format!(
+                        "manager change is PENDING — {new_manager} must confirm with the subject \
+                         `[CMD] confirm manager` and the one-time token before {expires_at}; the \
+                         current manager remains {}.",
+                        meta.manager_address
+                    );
+                    send_command_ack(
+                        ack,
+                        &agent,
+                        &record.sender,
+                        &meta.system_id,
+                        name,
+                        &applied,
+                        None,
+                    )
+                    .await;
+                    notify_manager_confirmation_request(
+                        ack,
+                        &new_manager,
+                        &agent,
+                        &meta.system_id,
+                        &meta.manager_address,
+                        &token,
+                        &expires_at,
+                    )
+                    .await;
+                    true
+                }
+                Err(crate::core::errors::AppError::Conflict(reason)) => {
+                    // Authorized command, but another change is already pending: consume the
+                    // command and report the failure instead of delivering it to the agent.
+                    send_command_ack(
+                        ack,
+                        &agent,
+                        &record.sender,
+                        &meta.system_id,
+                        name,
+                        "",
+                        Some(&reason),
+                    )
+                    .await;
+                    true
+                }
+                Err(e) => {
+                    send_command_ack(
+                        ack,
+                        &agent,
+                        &record.sender,
+                        &meta.system_id,
+                        name,
+                        "",
+                        Some(&e.to_string()),
+                    )
+                    .await;
+                    false
+                }
             }
-            info!(operation="manager_transferred", agent=%agent, new_manager=%new_manager, "Manager command: manager transferred");
-            // (a) applied ack to the old manager (the sender).
-            let applied = format!(
-                "manager of {agent} changed: {} → {new_manager}",
-                record.sender
-            );
-            send_command_ack(
-                ack,
-                &agent,
-                &record.sender,
-                &meta.system_id,
-                name,
-                &applied,
-                None,
-            )
-            .await;
-            // (c) notice to the new manager.
-            notify_new_manager(ack, &new_manager, &agent, &meta.system_id).await;
-            true
         }
         _ => false, // unreachable: ChangeManager payload always yields TransferManager
+    }
+}
+
+/// `[CMD] confirm manager` / `[CMD] cancel manager`: independent command kinds that do not
+/// require the sender to already be the current manager (confirm requires the pending NEW
+/// manager; cancel requires the current/OLD manager — the storage transaction enforces both).
+///
+/// A recognized confirmation/cancel command addressed to a registered agent is always
+/// consumed (never falls through as an ordinary business mail to the agent); failures are
+/// reported to the sender with a failed ack.
+async fn handle_manager_transfer_confirmation(
+    kind: CommandKind,
+    record: &crate::core::email::storage::EmailRecord,
+    env_factory: &crate::core::factory::EnvFactory,
+    ack: Option<crate::core::api::outbound::AckCtx<'_>>,
+    failed_ack: Option<crate::core::api::outbound::FailedCommandAck<'_>>,
+    name: &str,
+) -> bool {
+    let recipients = record.recipients_parsed();
+    let Some(agent) = recipients.delivery().next() else {
+        return false;
+    };
+    if env_factory
+        .resolve_domain_addr_meta(agent)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return false;
+    }
+    let cmd = match match_payload(kind, record) {
+        Ok(cmd) => cmd,
+        Err(reason) => {
+            if let Some(fa) = &failed_ack {
+                send_failed_command_ack(fa, agent, name, &reason).await;
+            }
+            return true;
+        }
+    };
+    let token = match cmd {
+        ManagerCommand::ConfirmManager { token } | ManagerCommand::CancelManager { token } => token,
+        _ => return false,
+    };
+    let token_hash = crate::core::api::auth::sha256_hex(&token);
+    let outcome = if kind == CommandKind::ConfirmManager {
+        env_factory
+            .db
+            .confirm_manager_transfer(agent, &record.sender, &token_hash)
+            .await
+    } else {
+        env_factory
+            .db
+            .cancel_manager_transfer(agent, &record.sender, &token_hash)
+            .await
+    };
+    match outcome {
+        Ok(crate::core::storage::ManagerTransferOutcome::Confirmed {
+            old_manager,
+            new_manager,
+            system_id,
+        }) => {
+            info!(
+                operation = "manager_transfer_confirmed",
+                agent = %agent,
+                old_manager = %old_manager,
+                new_manager = %new_manager,
+                "Manager change confirmed by the new manager"
+            );
+            // New manager gets the same "you are now the manager" result notice the
+            // old immediate path sent; the old manager gets the change notification.
+            notify_new_manager(ack, &new_manager, agent, &system_id).await;
+            notify_manager_result(
+                ack,
+                &old_manager,
+                agent,
+                &system_id,
+                &format!("[AIMail] Manager change confirmed for {agent}"),
+                &format!(
+                    "The manager (safety officer) of {agent} is now {new_manager}. \
+                     You are no longer the manager of this address."
+                ),
+            )
+            .await;
+            true
+        }
+        Ok(crate::core::storage::ManagerTransferOutcome::Cancelled {
+            old_manager,
+            new_manager,
+            system_id,
+        }) => {
+            info!(
+                operation = "manager_transfer_cancelled",
+                agent = %agent,
+                old_manager = %old_manager,
+                new_manager = %new_manager,
+                "Pending manager change cancelled by the current manager"
+            );
+            let applied =
+                format!("manager change cancelled; manager of {agent} remains {old_manager}");
+            send_command_ack(ack, agent, &record.sender, &system_id, name, &applied, None).await;
+            notify_manager_result(
+                ack,
+                &new_manager,
+                agent,
+                &system_id,
+                &format!("[AIMail] Manager change cancelled for {agent}"),
+                &format!(
+                    "The pending manager change for {agent} was cancelled by {old_manager}; \
+                     {old_manager} remains the manager."
+                ),
+            )
+            .await;
+            true
+        }
+        Ok(crate::core::storage::ManagerTransferOutcome::Failed { reason }) => {
+            if let Some(fa) = &failed_ack {
+                send_failed_command_ack(fa, agent, name, &reason).await;
+            }
+            true
+        }
+        Err(e) => {
+            if let Some(fa) = &failed_ack {
+                send_failed_command_ack(fa, agent, name, &e.to_string()).await;
+            }
+            true
+        }
     }
 }
 
@@ -1173,10 +1454,115 @@ async fn agent_is_registered(env_factory: &crate::core::factory::EnvFactory, add
     )
 }
 
+/// Percent-encode one URI query component (used for the mailto confirmation template).
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Generic manager/notification mail: an internal recipient (same gateway domain) uses
+/// `create_inbound` so it goes through the webhook/pull chain; an external recipient uses
+/// `create_outbound` (MX). Enqueue failures only warn.
+async fn notify_manager_mail(
+    ack: Option<crate::core::api::outbound::AckCtx<'_>>,
+    to: &str,
+    system_id: &str,
+    subject: &str,
+    body: &str,
+) {
+    let Some(ack) = ack else { return };
+    let from = ack.cfg.system_sender();
+    let email_id = format!("sys_manager_{}", uuid::Uuid::new_v4());
+    let domain = from.split('@').nth(1).unwrap_or("").to_lowercase();
+    // An AIMail address registered (and active) on this gateway takes the internal
+    // inbound chain regardless of which configured domain it belongs to; everything
+    // else is an external MX recipient.
+    let is_internal = ack
+        .email_factory
+        .env_factory
+        .lookup_domain_addr(&to.to_lowercase())
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|rec| rec.is_active);
+    let headers = serde_json::json!({
+        "message_id": format!("<{}@{}>", uuid::Uuid::new_v4(), domain),
+    })
+    .to_string();
+    let res = if is_internal {
+        // Push-mode internal recipients need the webhook endpoint attached,
+        // otherwise process_email_webhook sees an empty endpoints_map and
+        // completes + deletes the mail silently. Pull-mode recipients resolve
+        // to no endpoint ("{}") and stay covered by the recipients pre-scan.
+        let eps = ack
+            .email_factory
+            .env_factory
+            .build_endpoints_for_recipients(&[to.to_string()])
+            .await;
+        let eps = (eps != "{}").then_some(eps);
+        ack.email_factory
+            .create_inbound(
+                &email_id,
+                system_id,
+                &from,
+                to,
+                subject,
+                body,
+                eps.as_deref(),
+                None,
+                Some(headers.as_str()),
+                3,
+            )
+            .await
+    } else {
+        let recipients = serde_json::json!({ "to": [to] }).to_string();
+        ack.email_factory
+            .create_outbound(
+                &email_id,
+                system_id,
+                &from,
+                &recipients,
+                subject,
+                body,
+                None,
+                None,
+                Some(headers.as_str()),
+                3,
+            )
+            .await
+    };
+    match res {
+        Ok(_) => {
+            if let Some(tx) = ack.trigger_tx {
+                if let Err(e) = tx.try_send(email_id.clone()) {
+                    warn!(
+                        operation = "manager_notify_trigger_dropped",
+                        error = %e,
+                        to = %to,
+                        "manager notification queued but the trigger was dropped; the sweep will pick it up"
+                    );
+                }
+            }
+        }
+        Err(e) => warn!(
+            operation = "manager_notify_failed",
+            error = %e,
+            to = %to,
+            "failed to queue the manager notification mail"
+        ),
+    }
+}
+
 /// (c) "You are now the manager" notice — sent to the **new** manager after a
-/// successful transfer. Mirrors `notify_agent_persona_applied`: an internal
-/// recipient (same gateway domain) uses `create_inbound` so it goes through the
-/// webhook/pull chain; an external recipient uses `create_outbound` (MX).
+/// successful transfer (kept for the confirm flow and direct callers).
 async fn notify_new_manager(
     ack: Option<crate::core::api::outbound::AckCtx<'_>>,
     new_manager: &str,
@@ -1194,75 +1580,59 @@ async fn notify_new_manager(
          --\n\
          Automated confirmation from {from}; do not reply.\n"
     );
-    let email_id = format!("sys_manager_{}", uuid::Uuid::new_v4());
-    let domain = from.split('@').nth(1).unwrap_or("").to_lowercase();
-    let is_internal = new_manager.to_lowercase().ends_with(&format!("@{domain}"));
-    let headers = serde_json::json!({
-        "message_id": format!("<{}@{}>", uuid::Uuid::new_v4(), domain),
-    })
-    .to_string();
-    let res = if is_internal {
-        // Push-mode internal recipients need the webhook endpoint attached,
-        // otherwise process_email_webhook sees an empty endpoints_map and
-        // completes + deletes the mail silently. Pull-mode recipients resolve
-        // to no endpoint ("{}") and stay covered by the recipients pre-scan.
-        let eps = ack
-            .email_factory
-            .env_factory
-            .build_endpoints_for_recipients(&[new_manager.to_string()])
-            .await;
-        let eps = (eps != "{}").then_some(eps);
-        ack.email_factory
-            .create_inbound(
-                &email_id,
-                system_id,
-                &from,
-                new_manager,
-                &subject,
-                &body,
-                eps.as_deref(),
-                None,
-                Some(headers.as_str()),
-                3,
-            )
-            .await
-    } else {
-        let recipients = serde_json::json!({ "to": [new_manager] }).to_string();
-        ack.email_factory
-            .create_outbound(
-                &email_id,
-                system_id,
-                &from,
-                &recipients,
-                &subject,
-                &body,
-                None,
-                None,
-                Some(headers.as_str()),
-                3,
-            )
-            .await
-    };
-    match res {
-        Ok(_) => {
-            if let Some(tx) = ack.trigger_tx {
-                if let Err(e) = tx.try_send(email_id.clone()) {
-                    warn!(
-                        operation = "manager_notify_trigger_dropped",
-                        error = %e,
-                        to = %new_manager,
-                        "new-manager notification queued but the trigger was dropped; the sweep will pick it up"
-                    );
-                }
-            }
-        }
-        Err(e) => warn!(
-            operation = "manager_notify_failed",
-            error = %e,
-            to = %new_manager,
-            "failed to queue the new-manager notification mail"
-        ),
-    }
+    notify_manager_mail(Some(ack), new_manager, system_id, &subject, &body).await;
+}
+
+/// Confirmation instruction mail sent to the NEW manager when a transfer is pending.
+/// The one-time token appears only in this mail.
+async fn notify_manager_confirmation_request(
+    ack: Option<crate::core::api::outbound::AckCtx<'_>>,
+    new_manager: &str,
+    agent: &str,
+    system_id: &str,
+    old_manager: &str,
+    token: &str,
+    expires_at: &str,
+) {
+    let Some(ack) = ack else { return };
+    let from = ack.cfg.system_sender();
+    let subject = format!("[AIMail] Confirm manager change for {agent}");
+    let subject_component = percent_encode_component("[CMD] confirm manager");
+    let body_component = percent_encode_component(&format!("token: {token}"));
+    let mailto = format!("mailto:{agent}?subject={subject_component}&body={body_component}");
+    let body = format!(
+        "You have been named as the new manager (safety officer) of {agent} by {old_manager}.\n\n\
+         To confirm, send a mail TO {agent} with the subject set exactly to:\n\
+         \n\
+           [CMD] confirm manager\n\
+         \n\
+         and include this one-time token in the body:\n\
+         \n\
+           token: {token}\n\
+         \n\
+         This request expires at {expires_at}. Until you confirm, {old_manager} remains the \
+         manager of this address. If you did not expect this request, ignore this mail.\n\n\
+         One-click template: {mailto}\n\n\
+         --\n\
+         Automated confirmation from {from}; do not reply.\n"
+    );
+    notify_manager_mail(Some(ack), new_manager, system_id, &subject, &body).await;
+}
+
+/// Result notice to the other manager in a two-phase change (confirmed old manager or
+/// cancelled new manager).
+async fn notify_manager_result(
+    ack: Option<crate::core::api::outbound::AckCtx<'_>>,
+    to: &str,
+    _agent: &str,
+    system_id: &str,
+    subject: &str,
+    body: &str,
+) {
+    let Some(ack) = ack else { return };
+    let from = ack.cfg.system_sender();
+    let body = format!("{body}\n\n--\nAutomated confirmation from {from}; do not reply.\n");
+    notify_manager_mail(Some(ack), to, system_id, subject, &body).await;
 }
 
 /// Failure confirmation mail for any command that was NOT applied (incomplete
@@ -2015,6 +2385,43 @@ mod tests {
         .unwrap();
     }
 
+    async fn seed_manager_whitelist(env: &EnvFactory) {
+        env.create_whitelist_entry(
+            "agent@test.com",
+            "all",
+            "mgr@ext.com",
+            Some("Agent <-> Manager"),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn manager_command_record(sender: &str, agent: &str, subject: &str, body: &str) -> EmailRecord {
+        let mut rec = transfer_record(&[agent], &[], body);
+        rec.subject = subject.to_string();
+        rec.sender = sender.to_string();
+        rec.system_id = "sys1".to_string();
+        rec
+    }
+
+    async fn create_pending_transfer(env: &EnvFactory, token: &str) -> String {
+        let token_hash = crate::core::api::auth::sha256_hex(token);
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        env.db
+            .create_manager_transfer(
+                "sys1",
+                "agent@test.com",
+                "mgr@ext.com",
+                "newmgr@ext.com",
+                &token_hash,
+                &expires,
+            )
+            .await
+            .unwrap();
+        token_hash
+    }
+
     // P2-1: persona-only approval must NOT wipe the existing signature.
     #[test]
     fn persona_applied_body_carries_the_applied_values() {
@@ -2215,11 +2622,11 @@ mod tests {
     // ── transfer manager (change manager) integration ──
 
     #[tokio::test]
-    async fn transfer_manager_happy_path_applies_and_notifies() {
+    async fn change_manager_creates_pending_and_emails_new_manager_token() {
         let (env, ef) = approval_env();
         seed_agent(&env).await;
+        seed_manager_whitelist(&env).await;
         let cfg = ack_cfg();
-        // current manager (seeded as mgr@ext.com) sends: To: new manager, Cc: the managed agent
         let mut rec = transfer_record(
             &["newmgr@ext.com"],
             &["agent@test.com"],
@@ -2235,9 +2642,91 @@ mod tests {
         });
         assert!(
             super::handle_manager_commands(&rec, &env, &ef, ack, None).await,
-            "transfer must be consumed"
+            "change-manager command must be consumed"
         );
-        // manager_address changed; persona/signature preserved verbatim
+        // The manager is unchanged until the new manager confirms.
+        let meta = env
+            .resolve_domain_addr_meta("agent@test.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "mgr@ext.com");
+        assert_eq!(meta.agent_persona, "old persona");
+        assert_eq!(meta.agent_signature, "old sig");
+        let pending = env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .expect("pending transfer");
+        assert_eq!(pending.old_manager, "mgr@ext.com");
+        assert_eq!(pending.new_manager, "newmgr@ext.com");
+        assert_eq!(pending.state, "pending");
+        assert!(env
+            .db
+            .get_whitelist("sys1", "agent@test.com", "mgr@ext.com")
+            .await
+            .unwrap()
+            .is_some());
+
+        let emails = env.db.list_emails(50).await.unwrap();
+        let old_ack = emails
+            .iter()
+            .find(|m| m.subject == "[AIMail] Command applied: change manager")
+            .expect("old manager gets the pending ack");
+        assert!(old_ack.recipients.contains("mgr@ext.com"));
+        assert!(old_ack.body.contains("PENDING"));
+        assert!(old_ack.body.contains("newmgr@ext.com"));
+        let confirm_mail = emails
+            .iter()
+            .find(|m| m.subject == "[AIMail] Confirm manager change for agent@test.com")
+            .expect("new manager gets the confirmation instruction mail");
+        assert!(confirm_mail.recipients.contains("newmgr@ext.com"));
+        assert!(confirm_mail.body.contains("[CMD] confirm manager"));
+        assert!(confirm_mail.body.contains("mailto:agent@test.com"));
+        let token = super::extract_manager_transfer_token(&confirm_mail.body)
+            .expect("confirmation mail must carry the one-time token");
+        assert_eq!(
+            crate::core::api::auth::sha256_hex(&token),
+            pending.token_hash,
+            "the database stores only the token hash"
+        );
+        assert!(
+            !old_ack.body.contains(&token),
+            "the token is only in the new-manager mail"
+        );
+        assert!(
+            !emails
+                .iter()
+                .any(|m| m.subject.starts_with("[AIMail] You are now the manager")),
+            "the new manager is not effective before confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_manager_applies_manager_and_whitelist_atomically_and_notifies_both() {
+        let (env, ef) = approval_env();
+        seed_agent(&env).await;
+        seed_manager_whitelist(&env).await;
+        let token = format!("mgr-{}", "a".repeat(64));
+        create_pending_transfer(&env, &token).await;
+        let cfg = ack_cfg();
+        let rec = manager_command_record(
+            "newmgr@ext.com",
+            "agent@test.com",
+            "[CMD] confirm manager",
+            &format!("token: {token}"),
+        );
+        let ack = Some(crate::core::api::outbound::AckCtx {
+            cfg: &cfg,
+            email_factory: &ef,
+            metrics: None,
+            trigger_tx: None,
+        });
+        assert!(
+            super::handle_manager_commands(&rec, &env, &ef, ack, None).await,
+            "confirm must be consumed"
+        );
         let meta = env
             .resolve_domain_addr_meta("agent@test.com")
             .await
@@ -2246,21 +2735,202 @@ mod tests {
         assert_eq!(meta.manager_address, "newmgr@ext.com");
         assert_eq!(meta.agent_persona, "old persona");
         assert_eq!(meta.agent_signature, "old sig");
-        let acks = env.db.list_emails(50).await.unwrap();
-        // (a) applied ack to the old manager (the sender)
-        let applied = acks
+        assert!(env
+            .db
+            .get_whitelist("sys1", "agent@test.com", "mgr@ext.com")
+            .await
+            .unwrap()
+            .is_none());
+        let whitelist = env
+            .db
+            .get_whitelist("sys1", "agent@test.com", "newmgr@ext.com")
+            .await
+            .unwrap()
+            .expect("new manager whitelist entry");
+        assert_eq!(whitelist.direction, "all");
+        assert!(env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .is_none());
+
+        let emails = env.db.list_emails(50).await.unwrap();
+        let new_notice = emails
             .iter()
-            .find(|m| m.subject.starts_with("[AIMail] Command applied"))
-            .expect("old manager must receive the applied ack");
-        assert!(applied.recipients.contains("mgr@ext.com"));
-        assert!(applied.body.contains("newmgr@ext.com"));
-        // (c) the new manager receives the "you are now the manager" notice
-        let notice = acks
+            .find(|m| m.subject == "[AIMail] You are now the manager of agent@test.com")
+            .expect("new manager gets the result notice");
+        assert!(new_notice.recipients.contains("newmgr@ext.com"));
+        let old_notice = emails
             .iter()
-            .find(|m| m.subject.starts_with("[AIMail] You are now the manager"))
-            .expect("new manager must receive the notice");
-        assert!(notice.recipients.contains("newmgr@ext.com"));
-        assert!(notice.body.contains("agent@test.com"));
+            .find(|m| m.subject == "[AIMail] Manager change confirmed for agent@test.com")
+            .expect("old manager gets the result notice");
+        assert!(old_notice.recipients.contains("mgr@ext.com"));
+        assert!(old_notice.body.contains("newmgr@ext.com"));
+    }
+
+    #[tokio::test]
+    async fn confirm_manager_with_wrong_sender_or_token_is_consumed_with_failed_ack() {
+        let (env, ef) = approval_env();
+        seed_agent(&env).await;
+        let token = format!("mgr-{}", "a".repeat(64));
+        create_pending_transfer(&env, &token).await;
+        let cfg = ack_cfg();
+
+        for (sender, body, expect) in [
+            (
+                "mgr@ext.com",
+                format!("token: {token}"),
+                "not the pending new manager",
+            ),
+            (
+                "newmgr@ext.com",
+                format!("token: mgr-{}", "b".repeat(64)),
+                "token does not match",
+            ),
+        ] {
+            let rec =
+                manager_command_record(sender, "agent@test.com", "[CMD] confirm manager", &body);
+            let fa = Some(crate::core::api::outbound::FailedCommandAck {
+                cfg: &cfg,
+                email_factory: &ef,
+                metrics: None,
+                trigger_tx: None,
+                sender: &rec.sender,
+                system_id: &rec.system_id,
+            });
+            assert!(
+                super::handle_manager_commands(&rec, &env, &ef, None, fa).await,
+                "an invalid confirm must still be consumed (never delivered to the agent)"
+            );
+            let meta = env
+                .resolve_domain_addr_meta("agent@test.com")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.manager_address, "mgr@ext.com");
+            let emails = env.db.list_emails(50).await.unwrap();
+            assert!(
+                emails
+                    .iter()
+                    .any(|m| m.subject.starts_with("[AIMail] Command failed")
+                        && m.body.contains(expect)),
+                "failed ack must name {expect}"
+            );
+        }
+        assert!(env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn cancel_manager_only_by_old_manager_and_with_token() {
+        let (env, ef) = approval_env();
+        seed_agent(&env).await;
+        let token = format!("mgr-{}", "a".repeat(64));
+        create_pending_transfer(&env, &token).await;
+        let cfg = ack_cfg();
+        let new_manager_cancel = manager_command_record(
+            "newmgr@ext.com",
+            "agent@test.com",
+            "[CMD] cancel manager",
+            &format!("token: {token}"),
+        );
+        let fa = Some(crate::core::api::outbound::FailedCommandAck {
+            cfg: &cfg,
+            email_factory: &ef,
+            metrics: None,
+            trigger_tx: None,
+            sender: &new_manager_cancel.sender,
+            system_id: &new_manager_cancel.system_id,
+        });
+        assert!(
+            super::handle_manager_commands(&new_manager_cancel, &env, &ef, None, fa).await,
+            "unauthorized cancel is consumed with a failed ack"
+        );
+        assert!(env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .is_some());
+
+        let old_manager_cancel = manager_command_record(
+            "mgr@ext.com",
+            "agent@test.com",
+            "[CMD] cancel manager",
+            &format!("token: {token}"),
+        );
+        let ack = Some(crate::core::api::outbound::AckCtx {
+            cfg: &cfg,
+            email_factory: &ef,
+            metrics: None,
+            trigger_tx: None,
+        });
+        assert!(
+            super::handle_manager_commands(&old_manager_cancel, &env, &ef, ack, None).await,
+            "old manager cancels the pending change"
+        );
+        assert!(env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .is_none());
+        let meta = env
+            .resolve_domain_addr_meta("agent@test.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "mgr@ext.com");
+        let emails = env.db.list_emails(50).await.unwrap();
+        assert!(emails.iter().any(|m| m.subject
+            == "[AIMail] Manager change cancelled for agent@test.com"
+            && m.recipients.contains("newmgr@ext.com")));
+    }
+
+    #[tokio::test]
+    async fn duplicate_pending_change_is_refused_and_old_manager_can_still_change_later() {
+        let (env, ef) = approval_env();
+        seed_agent(&env).await;
+        let cfg = ack_cfg();
+        let mut first = transfer_record(
+            &["newmgr@ext.com"],
+            &["agent@test.com"],
+            "change manager to newmgr@ext.com for agent@test.com",
+        );
+        first.sender = "mgr@ext.com".to_string();
+        first.system_id = "sys1".to_string();
+        assert!(super::handle_manager_commands(&first, &env, &ef, None, None).await);
+        let mut second = transfer_record(
+            &["othermgr@ext.com"],
+            &["agent@test.com"],
+            "change manager to othermgr@ext.com for agent@test.com",
+        );
+        second.sender = "mgr@ext.com".to_string();
+        second.system_id = "sys1".to_string();
+        let ack = Some(crate::core::api::outbound::AckCtx {
+            cfg: &cfg,
+            email_factory: &ef,
+            metrics: None,
+            trigger_tx: None,
+        });
+        assert!(super::handle_manager_commands(&second, &env, &ef, ack, None).await);
+        let pending = env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .expect("original pending must remain");
+        assert_eq!(pending.new_manager, "newmgr@ext.com");
+        let emails = env.db.list_emails(50).await.unwrap();
+        assert!(emails
+            .iter()
+            .any(|m| m.subject == "[AIMail] Command failed: change manager"
+                && m.body.contains("already pending")));
     }
 
     #[tokio::test]
@@ -2504,6 +3174,18 @@ mod tests {
         env.create_domain("d1", "sys1", "agent@test.com", None, None, None)
             .await
             .unwrap();
+        env.db
+            .commit_address_workspace_binding(
+                "client-sse",
+                "agent@test.com",
+                "sys1",
+                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                &"a".repeat(64),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
         let rec = ef
             .create_inbound(
                 "welcome-sse-1",
@@ -2723,5 +3405,40 @@ mod tests {
         assert!(!is_manager("someone@example.com", "manager@example.com"));
         // No manager configured → never authorized.
         assert!(!is_manager("manager@example.com", ""));
+    }
+    #[tokio::test]
+    async fn host_delivery_gate_follows_active_workspace_binding() {
+        let (env, _ef) = approval_env();
+        let email = "agent@test.com";
+        env.create_domain("d1", "sys1", email, None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            !super::address_may_receive_host_delivery(&env, email).await,
+            "a registered address without an active binding cannot receive host delivery"
+        );
+        env.db
+            .commit_address_workspace_binding(
+                "client-gate",
+                email,
+                "sys1",
+                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                &"a".repeat(64),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(super::address_may_receive_host_delivery(&env, email).await);
+        env.db
+            .release_address_workspace_binding(
+                "client-gate",
+                email,
+                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                &"a".repeat(64),
+            )
+            .await
+            .unwrap();
+        assert!(!super::address_may_receive_host_delivery(&env, email).await);
     }
 }

@@ -671,6 +671,30 @@ pub fn spawn_cleanup_worker(
     })
 }
 
+/// Welcome worker: delivers first-activation welcome mail asynchronously.
+///
+/// The activation handler commits the binding and calls `notify_welcome_worker()`; this worker
+/// wakes immediately and also scans periodically as the crash/restart fallback. Delivery is
+/// idempotent at the record level (deterministic IDs + `welcome_state` transitions).
+pub fn spawn_welcome_worker(http_state: &HttpState, cancel: CancellationToken) -> JoinHandle<()> {
+    let state = http_state.clone();
+    tokio::spawn(async move {
+        let notify = crate::core::api::welcome::welcome_notify();
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    crate::core::api::welcome::process_pending_welcomes(&state).await;
+                }
+                _ = notify.notified() => {
+                    crate::core::api::welcome::process_pending_welcomes(&state).await;
+                }
+            }
+        }
+    })
+}
+
 /// D5: batch-flush `last_used_at` notes to the database.
 ///
 /// The auth hot path only records in-memory (one `note` per authenticated
