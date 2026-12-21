@@ -733,18 +733,94 @@ async fn register_address(
         ));
     }
 
-    // ── Effective manager resolution (single authority, server-side) ──
-    // Precedence: explicit request value > per-system default (persisted at
-    // activation) > config-file default (AdminConfig.manager_default, empty by
-    // default).
-    // Empty result = register without a manager row — never a value='' row.
-    // The client-side hard gate (CLI register) still refuses zero-source
-    // registrations; this only fills the documented defaults.
-    let effective_manager = resolve_effective_manager(
-        req.manager_address.as_deref(),
-        system.as_ref().map(|s| s.manager_address.as_str()),
-        state.config.admin.manager_default.as_deref(),
-    );
+    // ── Existing address vs initial provisioning (D-09, plan §5.3) ──
+    // Manager changes after provisioning go only through the two-phase
+    // safety-officer transfer or the platform recovery entry. Registration may
+    // set the initial manager for a NEW address, but must never rewrite an
+    // existing address's manager/meta/whitelist.
+    let existing_address = state
+        .factories
+        .email
+        .env_factory
+        .lookup_domain_addr(&req.email)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    if let Some(existing) = existing_address.as_ref() {
+        if existing.system_id != tid {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "already_exists".to_string(),
+                    detail: Some(format!(
+                        "Domain '{}' already exists (owned by another system)",
+                        req.email
+                    )),
+                }),
+            ));
+        }
+    }
+    let is_existing_address = existing_address.is_some();
+    let requested_manager = req
+        .manager_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let effective_manager = if is_existing_address {
+        let existing_meta = state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_domain_addr_meta(&req.email)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "Database error".to_string(),
+                        detail: Some(e.to_string()),
+                    }),
+                )
+            })?;
+        let current_manager = existing_meta
+            .as_ref()
+            .map(|meta| meta.manager_address.as_str())
+            .unwrap_or("");
+        if let Some(requested) = requested_manager {
+            if !requested.eq_ignore_ascii_case(current_manager) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "manager_address_not_writable".to_string(),
+                        detail: Some(
+                            "an existing address's manager can only be changed through the \
+                             two-phase manager transfer flow or the platform recovery endpoint"
+                                .to_string(),
+                        ),
+                    }),
+                ));
+            }
+        }
+        // Ignore per-system/config defaults on re-registration and do not write
+        // domain_addr_meta from this endpoint.
+        None
+    } else {
+        // Initial provisioning keeps the documented precedence:
+        // explicit > per-system default > config-file default.
+        resolve_effective_manager(
+            req.manager_address.as_deref(),
+            system.as_ref().map(|s| s.manager_address.as_str()),
+            state.config.admin.manager_default.as_deref(),
+        )
+    };
 
     // Verify the domain anchor exists under this system.
     // Lookup key: non-shared → bare domain (e.g. "company.com");
@@ -926,40 +1002,10 @@ async fn register_address(
             }
         }
         Err(e) if matches!(&e, AppError::Conflict(_)) => {
-            // Address already registered — idempotent sync of manager meta
-            // and bidirectional whitelist (register retries are safe).
-            //
-            // Uses the SAME `effective_manager` the new path wrote (explicit >
-            // system default > config default), not `req.manager_address`
-            // alone. The Conflict arm only fires on a cross-system collision
-            // (same-system re-register takes the factory upsert Ok path and
-            // never reaches here), so a client that omitted manager_address
-            // expecting the server default still gets the resolved value
-            // instead of the sync silently skipping — the single-resolution
-            // promise holds on this path too.
-            if let Some(manager) = effective_manager.as_deref() {
-                let _ = state
-                    .factories
-                    .email
-                    .env_factory
-                    .db
-                    .upsert_domain_addr_meta(&req.email, &tid, Some(manager), None, None)
-                    .await;
-                if let Err(e2) = state
-                    .factories
-                    .email
-                    .env_factory
-                    .create_whitelist_entry(
-                        &req.email,
-                        "all",
-                        manager,
-                        Some("Agent <-> Manager (auto-created)"),
-                    )
-                    .await
-                {
-                    warn!(operation = "auto_whitelist_failed", email = %req.email, error = %e2);
-                }
-            }
+            // A cross-system collision (or a racing same-system registration) never
+            // touches the existing address's manager/meta/whitelist. The earlier
+            // existence check normally returns this 409 before any side effect; this
+            // arm keeps the race path side-effect-free too.
             Err((
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
@@ -6526,71 +6572,271 @@ mod tests {
         );
     }
 
-    /// R6 (2026-10-29 QA): the idempotent `already_exists` (409) arm must use
-    /// the SAME effective manager the new path resolves, not
-    /// `req.manager_address` alone. A client that omits `manager_address`
-    /// (expecting the server default) must still get the resolved value synced
-    /// into meta/whitelist instead of the sync silently skipping.
-    ///
-    /// The 409 arm is reached when the address row already belongs to a
-    /// DIFFERENT system while the domain anchor is owned by the requesting
-    /// system (the same-system retry instead takes the factory upsert Ok path
-    /// and never reaches this arm — see the factory's `create_domain`).
-    /// The effective manager here comes from the config-file default, since the
-    /// base `SystemStore` exposes no per-system default.
+    /// New-address provisioning still resolves the initial manager with the
+    /// documented precedence (explicit > system default > config default) and
+    /// creates the manager whitelist entry; no source leaves it managerless.
     #[tokio::test]
-    async fn register_409_arm_syncs_effective_manager_not_request_only() {
-        let (db, mut state, _rx, _dir) = probe_fixture("reg409").await;
-        // The only manager source available in this fixture: the config default.
-        state.config.admin.manager_default = Some("cfgmgr@default.example".to_string());
+    async fn new_address_registration_sets_initial_manager_and_whitelist() {
+        let (db, mut state, _rx, _dir) = probe_fixture("register-new").await;
+        db.insert_system_domain("anchor", "sys1", "company.com", None, None)
+            .await
+            .unwrap();
+        seed_key(&db, "sys1", "", &["system"], "regnew01").await;
+        state.config.admin.manager_default = Some("cfg@x.com".to_string());
+        let path = "/api/v1/admin/systems/sys1/addresses";
 
+        // Explicit manager wins over the config default.
+        let (status, resp) = signed_post(
+            probe_router(&state),
+            "regnew01",
+            "sys1",
+            path,
+            &serde_json::json!({
+                "id": "a1",
+                "email": "explicit@company.com",
+                "manager_address": "explicit-mgr@x.com"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body was {resp}");
+        let meta = db
+            .get_domain_addr_meta("explicit@company.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "explicit-mgr@x.com");
+        let wl = db
+            .get_whitelist("sys1", "explicit@company.com", "explicit-mgr@x.com")
+            .await
+            .unwrap()
+            .expect("new address manager whitelist");
+        assert_eq!(wl.direction, "all");
+
+        // Omitted manager falls back to the config default for a NEW address.
+        let (status, resp) = signed_post(
+            probe_router(&state),
+            "regnew01",
+            "sys1",
+            path,
+            &serde_json::json!({"id": "a2", "email": "defaulted@company.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body was {resp}");
+        let meta = db
+            .get_domain_addr_meta("defaulted@company.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "cfg@x.com");
+        assert!(db
+            .get_whitelist("sys1", "defaulted@company.com", "cfg@x.com")
+            .await
+            .unwrap()
+            .is_some());
+
+        // With no manager source at all, a NEW address stays managerless.
+        state.config.admin.manager_default = None;
+        let (status, resp) = signed_post(
+            probe_router(&state),
+            "regnew01",
+            "sys1",
+            path,
+            &serde_json::json!({"id": "a3", "email": "managerless@company.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body was {resp}");
+        let meta = db
+            .get_domain_addr_meta("managerless@company.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "");
+        assert!(db
+            .list_whitelists("sys1")
+            .await
+            .unwrap()
+            .iter()
+            .all(|w| w.domain_addr != "managerless@company.com"));
+    }
+
+    /// D-09: re-registering an existing address in the same system cannot change
+    /// the manager or whitelist and must not wipe signature/persona (defaults are
+    /// ignored; an explicit differing manager is 400 manager_address_not_writable).
+    #[tokio::test]
+    async fn register_same_system_reregistration_cannot_change_manager_or_wipe_meta_or_whitelist() {
+        let (db, mut state, _rx, _dir) = probe_fixture("reregister-same").await;
+        let email = "agent@company.com";
+        db.insert_system_domain("anchor", "sys1", "company.com", None, None)
+            .await
+            .unwrap();
+        db.insert_system_domain("daddr", "sys1", email, None, None)
+            .await
+            .unwrap();
+        db.upsert_domain_addr_meta(
+            email,
+            "sys1",
+            Some("old@x.com"),
+            Some("sig-old"),
+            Some("persona-old"),
+        )
+        .await
+        .unwrap();
+        db.insert_whitelist(
+            "sys1",
+            email,
+            "all",
+            "old@x.com",
+            "system",
+            None,
+            Some("existing"),
+        )
+        .await
+        .unwrap();
+        seed_key(&db, "sys1", "", &["system"], "rerekey01").await;
+        state.config.admin.manager_default = Some("cfgdefault@x.com".to_string());
+        let path = "/api/v1/admin/systems/sys1/addresses";
+
+        // Explicit changed manager is rejected without mutation.
+        let (status, resp) = signed_post(
+            probe_router(&state),
+            "rerekey01",
+            "sys1",
+            path,
+            &serde_json::json!({"id": "d2", "email": email, "manager_address": "new@x.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body was {resp}");
+        assert_eq!(resp["error"], "manager_address_not_writable");
+        let meta = db.get_domain_addr_meta(email).await.unwrap().unwrap();
+        assert_eq!(meta.manager_address, "old@x.com");
+        assert_eq!(meta.agent_signature, "sig-old");
+        assert_eq!(meta.agent_persona, "persona-old");
+        assert!(db
+            .get_whitelist("sys1", email, "new@x.com")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Omitted / blank manager: defaults are ignored, existing meta+whitelist preserved.
+        for body in [
+            serde_json::json!({"id": "d3", "email": email}),
+            serde_json::json!({"id": "d3b", "email": email, "manager_address": ""}),
+        ] {
+            let (status, resp) =
+                signed_post(probe_router(&state), "rerekey01", "sys1", path, &body).await;
+            assert_eq!(status, StatusCode::CREATED, "body was {resp}");
+            let meta = db.get_domain_addr_meta(email).await.unwrap().unwrap();
+            assert_eq!(meta.manager_address, "old@x.com");
+            assert_eq!(meta.agent_signature, "sig-old");
+            assert_eq!(meta.agent_persona, "persona-old");
+            assert!(db
+                .get_whitelist("sys1", email, "old@x.com")
+                .await
+                .unwrap()
+                .is_some());
+            assert!(db
+                .get_whitelist("sys1", email, "cfgdefault@x.com")
+                .await
+                .unwrap()
+                .is_none());
+        }
+        // A request that echoes the current manager is accepted and still writes nothing.
+        let (status, resp) = signed_post(
+            probe_router(&state),
+            "rerekey01",
+            "sys1",
+            path,
+            &serde_json::json!({"id": "d4", "email": email, "manager_address": "OLD@x.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body was {resp}");
+        let meta = db.get_domain_addr_meta(email).await.unwrap().unwrap();
+        assert_eq!(meta.manager_address, "old@x.com");
+        assert_eq!(meta.agent_signature, "sig-old");
+        assert_eq!(meta.agent_persona, "persona-old");
+    }
+
+    /// D-09: a cross-system collision is 409 already_exists with zero manager/meta/
+    /// whitelist mutation (the old 409 arm used to sync the effective manager).
+    #[tokio::test]
+    async fn register_409_cross_system_collision_does_not_mutate_manager_meta_or_whitelist() {
+        let (db, mut state, _rx, _dir) = probe_fixture("reg409").await;
+        state.config.admin.manager_default = Some("cfgmgr@default.example".to_string());
         // Anchor (bare domain) owned by the REQUESTING system sysB …
         db.insert_system_domain("danchor", "sysB", "shared.example", None, None)
             .await
             .unwrap();
-        // … but the address row already belongs to a DIFFERENT system sysA.
+        // … but the address row (and its manager/meta/whitelist) belongs to sysA.
         db.insert_system_domain("daddr", "sysA", "agent@shared.example", None, None)
             .await
             .unwrap();
-        seed_key(&db, "sysB", "", &["system"], "r6key01x").await;
-
-        // sysB registers the colliding address, OMITTING manager_address.
-        let (status, resp) = signed_post(
-            probe_router(&state),
-            "r6key01x",
-            "sysB",
-            "/api/v1/admin/systems/sysB/addresses",
-            &serde_json::json!({"id": "r1", "email": "agent@shared.example"}),
+        db.upsert_domain_addr_meta(
+            "agent@shared.example",
+            "sysA",
+            Some("mgra@x.com"),
+            Some("sigA"),
+            Some("personaA"),
         )
-        .await;
+        .await
+        .unwrap();
+        db.insert_whitelist(
+            "sysA",
+            "agent@shared.example",
+            "all",
+            "mgra@x.com",
+            "system",
+            None,
+            Some("existing"),
+        )
+        .await
+        .unwrap();
+        seed_key(&db, "sysB", "", &["system"], "r6key01x").await;
+        let path = "/api/v1/admin/systems/sysB/addresses";
 
-        assert_eq!(status, StatusCode::CONFLICT, "body was {resp}");
-
-        // The 409 arm synced the EFFECTIVE manager (config default) — not the
-        // absent request value. Before the fix this was None and the meta was
-        // left untouched.
-        let meta = db
-            .get_domain_addr_meta("agent@shared.example")
-            .await
-            .unwrap()
-            .expect("409 arm must have synced the meta row");
-        assert_eq!(
-            meta.manager_address, "cfgmgr@default.example",
-            "409 arm must use the effective manager, got {:?}",
-            meta.manager_address
-        );
-
-        // … and the bidirectional whitelist carries the same manager. The
-        // resolver attributes it to the address's owning system (sysA).
-        let wl = db.list_whitelists("sysA").await.unwrap();
-        assert!(
-            wl.iter()
-                .any(|w| w.domain_addr == "agent@shared.example"
-                    && w.value == "cfgmgr@default.example"),
-            "409 arm must have synced the manager whitelist, got {:?}",
-            wl
-        );
+        for body in [
+            serde_json::json!({"id": "r1", "email": "agent@shared.example"}),
+            serde_json::json!({
+                "id": "r2",
+                "email": "agent@shared.example",
+                "manager_address": "attacker@evil.example"
+            }),
+        ] {
+            let (status, resp) =
+                signed_post(probe_router(&state), "r6key01x", "sysB", path, &body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "body was {resp}");
+            assert_eq!(resp["error"], "already_exists");
+            let meta = db
+                .get_domain_addr_meta("agent@shared.example")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.system_id, "sysA");
+            assert_eq!(meta.manager_address, "mgra@x.com");
+            assert_eq!(meta.agent_signature, "sigA");
+            assert_eq!(meta.agent_persona, "personaA");
+            assert!(db
+                .get_whitelist("sysA", "agent@shared.example", "mgra@x.com")
+                .await
+                .unwrap()
+                .is_some());
+            assert!(db
+                .get_whitelist("sysA", "agent@shared.example", "cfgmgr@default.example")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .get_whitelist("sysB", "agent@shared.example", "cfgmgr@default.example")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .get_whitelist("sysB", "agent@shared.example", "attacker@evil.example")
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
+
     #[tokio::test]
     async fn welcome_worker_delivers_first_activation_once_with_deterministic_records() {
         let (db, state, _rx, _dir) = probe_fixture("welcome-worker").await;

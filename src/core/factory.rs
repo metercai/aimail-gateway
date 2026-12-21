@@ -311,12 +311,12 @@ impl EnvFactory {
     /// For email-address domains (containing '@'), also upsert into domain_addr_meta
     /// as the authoritative per-agent webhook store.
     ///
-    /// Re-registration semantics (2026-10-13, owner ruling: reuse an existing registration):
-    /// re-registering the same domain **within the same system** is an idempotent
-    /// upsert — it refreshes webhook_url / webhook_secret / manager (this is how
-    /// the inbound-up feedback loop pushes the confirmed inbound URL back to the
-    /// gateway). Re-registering a domain owned by a **different** system is
-    /// still a conflict (anti-squat).
+    /// Re-registration semantics (2026-10-13, owner ruling: reuse an existing registration;
+    /// updated by D-09): re-registering the same domain **within the same system** is an
+    /// idempotent upsert that refreshes webhook_url / webhook_secret only. It never
+    /// writes `domain_addr_meta` — manager, persona and signature are changed only by the
+    /// two-phase manager flow or the platform recovery entry. Re-registering a domain
+    /// owned by a **different** system is still a conflict (anti-squat).
     pub async fn create_domain(
         &self,
         id: &str,
@@ -345,12 +345,9 @@ impl EnvFactory {
                         domain
                     ))
                 })?;
-            if domain.contains('@') {
-                let _ = self
-                    .db
-                    .upsert_domain_addr_meta(domain, system_id, manager_address, None, None)
-                    .await;
-            }
+            // Existing address/domain metadata is deliberately preserved here: D-09
+            // forbids ordinary admin endpoints from changing manager (and an idempotent
+            // re-registration must not wipe persona/signature either).
             return Ok(updated);
         }
         let record = self
@@ -991,8 +988,19 @@ mod tests {
             )
             .await
             .unwrap();
+        factory
+            .upsert_domain_addr_meta(
+                "agent@test.com",
+                "sys1",
+                Some("mgr@test.com"),
+                Some("sig"),
+                Some("persona"),
+            )
+            .await
+            .unwrap();
 
-        // Re-register: same address, new confirmed inbound URL.
+        // Re-register: same address, new confirmed inbound URL. The manager/meta
+        // payload on this call must be ignored (D-09: no direct manager changes).
         let again = factory
             .create_domain(
                 "2",
@@ -1000,7 +1008,7 @@ mod tests {
                 "agent@test.com",
                 Some("http://203.0.113.7:9099/aimail/inbound"),
                 Some("secret-new"),
-                Some("mgr@test.com"),
+                Some("othermgr@test.com"),
             )
             .await
             .expect("same-system re-registration must be an upsert");
@@ -1015,6 +1023,16 @@ mod tests {
             "upsert must refresh webhook_secret"
         );
         assert!(again.is_active, "upsert must keep the domain active");
+
+        // Existing management metadata is preserved verbatim.
+        let meta = factory
+            .resolve_domain_addr_meta("agent@test.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "mgr@test.com");
+        assert_eq!(meta.agent_signature, "sig");
+        assert_eq!(meta.agent_persona, "persona");
 
         // Only one row may exist for the domain.
         let rows = factory.list_domains("agent@test.com").await.unwrap();

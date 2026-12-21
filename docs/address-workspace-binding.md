@@ -177,6 +177,14 @@ rotation.
 - The daily `PUT /api/v1/admin/agent-meta/:email` no longer changes
   `manager_address`; echoing the current value is allowed and changing it returns
   `400 manager_address_not_writable`.
+- Address registration (`POST /api/v1/admin/systems/:sid/addresses`) writes a
+  manager (and its whitelist entry) only when provisioning a NEW address, with
+  the existing precedence explicit > system default > config default. For an
+  existing same-system address an explicit non-empty manager that differs from
+  the current one (including an empty current manager) is rejected with `400
+  manager_address_not_writable`; omitted/blank values ignore defaults and
+  preserve the current manager, signature/persona and whitelist. A cross-system
+  collision returns `409 already_exists` without mutating manager/meta/whitelist.
 - Platform recovery: `POST /api/v1/platform/agent-meta/:email/manager-recover`
   with `{"manager_address": "...", "reason": "..."}`, platform scope required.
   It updates manager + whitelist transactionally, cancels a stale pending
