@@ -308,8 +308,8 @@ impl EnvFactory {
     // ── Domains ──
 
     /// Register (or re-register) a domain under a system.
-    /// For email-address domains (containing '@'), also upsert into domain_addr_meta
-    /// as the authoritative per-agent webhook store.
+    /// For email-address domains (containing '@'), creates domain_addr_meta only if
+    /// absent (initial manager provisioning); an existing row is never overwritten.
     ///
     /// Re-registration semantics (2026-10-13, owner ruling: reuse an existing registration;
     /// updated by D-09): re-registering the same domain **within the same system** is an
@@ -355,9 +355,12 @@ impl EnvFactory {
             .insert_system_domain(id, system_id, domain, webhook_url, webhook_secret)
             .await?;
         if domain.contains('@') {
+            // Create initial manager metadata only when no row exists. A deleted
+            // system_domains row with metadata/binding/membership still present must
+            // not let a re-registration overwrite the manager or profile fields.
             let _ = self
                 .db
-                .upsert_domain_addr_meta(domain, system_id, manager_address, None, None)
+                .insert_domain_addr_meta_if_absent(domain, system_id, manager_address)
                 .await;
         }
         Ok(record)
@@ -476,6 +479,20 @@ impl EnvFactory {
                 agent_signature,
                 agent_persona,
             )
+            .await
+    }
+
+    /// Manager-free profile update (signature/persona only). Use this for profile
+    /// edits/persona approval so a stale manager snapshot cannot roll back a
+    /// concurrent two-phase manager transfer.
+    pub async fn update_domain_addr_profile(
+        &self,
+        email: &str,
+        agent_signature: &str,
+        agent_persona: &str,
+    ) -> AppResult<Option<DomainAddrMetaRecord>> {
+        self.db
+            .update_domain_addr_profile(email, agent_signature, agent_persona)
             .await
     }
 

@@ -68,6 +68,9 @@ pub struct Database {
     pub workspace_binding_cache: WorkspaceBindingCacheMap,
     /// Monotonic insertion counter for the approximate-LRU eviction of the witness cache.
     workspace_binding_cache_seq: Arc<AtomicU64>,
+    /// Invalidation generation: a cache miss must not store a result read before a
+    /// concurrent writer invalidated the group (stale-cache race guard).
+    workspace_binding_cache_generation: Arc<AtomicU64>,
 }
 
 /// Fail closed when encryption is requested but the binary has no SQLCipher.
@@ -245,6 +248,7 @@ impl Database {
                             domain_cache: Arc::new(RwLock::new(HashMap::new())),
                             workspace_binding_cache: Arc::new(RwLock::new(HashMap::new())),
                             workspace_binding_cache_seq: Arc::new(AtomicU64::new(0)),
+                            workspace_binding_cache_generation: Arc::new(AtomicU64::new(0)),
                         });
                     }
                     return Err(e);
@@ -261,6 +265,7 @@ impl Database {
             domain_cache: Arc::new(RwLock::new(HashMap::new())),
             workspace_binding_cache: Arc::new(RwLock::new(HashMap::new())),
             workspace_binding_cache_seq: Arc::new(AtomicU64::new(0)),
+            workspace_binding_cache_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -465,7 +470,13 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             welcome_at         TEXT,
             created_at         TEXT NOT NULL,
             updated_at         TEXT NOT NULL,
-            unbound_at         TEXT
+            unbound_at         TEXT,
+            -- First-pull readiness for the automatic welcome (approved fallback):
+            -- set only after a successful pull/stream/ack with the matching active
+            -- workspace-binding claim; automatic delivery waits for this flag.
+            welcome_ready      INTEGER NOT NULL DEFAULT 0 CHECK (welcome_ready IN (0, 1)),
+            -- Lease for a claimed `sending` welcome, so a crash/restart can reclaim it.
+            welcome_lease_until TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_address_workspace_binding_holder
             ON address_workspace_binding(holder_host_id);
@@ -924,6 +935,36 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         }
     }
 
+    // Automatic-welcome first-pull readiness + sending lease. Additive and
+    // idempotent for databases created before these columns existed.
+    {
+        for (name, sql) in [
+            (
+                "welcome_ready",
+                "ALTER TABLE address_workspace_binding ADD COLUMN welcome_ready INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "welcome_lease_until",
+                "ALTER TABLE address_workspace_binding ADD COLUMN welcome_lease_until TEXT",
+            ),
+        ] {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('address_workspace_binding') WHERE name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if present == 0 {
+                conn.execute(sql, [])?;
+                tracing::info!(
+                    operation = "schema_migration",
+                    "Added address_workspace_binding.{name} column"
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1035,6 +1076,11 @@ pub struct AddressWorkspaceBindingRecord {
     pub created_at: String,
     pub updated_at: String,
     pub unbound_at: Option<String>,
+    /// Automatic welcome may be delivered only after a successful pull/stream/ack
+    /// with the matching active workspace-binding claim (first-pull fallback).
+    pub welcome_ready: bool,
+    /// Lease expiry for a `sending` claim; stale leases are reclaimed to `pending`.
+    pub welcome_lease_until: Option<String>,
 }
 
 /// Is a binding in the active state AND inside its validity window?
@@ -1130,6 +1176,14 @@ pub struct ManagerTransferRecord {
     pub resolved_at: Option<String>,
 }
 
+/// The current Host membership row for one address (primary key = address).
+#[derive(Debug, Clone)]
+pub struct AimailClientAddressRecord {
+    pub client_id: String,
+    pub system_id: String,
+    pub host_id: String,
+}
+
 #[derive(Debug)]
 pub enum ManagerTransferOutcome {
     Confirmed {
@@ -1170,6 +1224,8 @@ fn address_workspace_binding_row(
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         unbound_at: r.get(11)?,
+        welcome_ready: r.get::<_, i64>(12)? != 0,
+        welcome_lease_until: r.get(13)?,
     })
 }
 
@@ -1191,6 +1247,10 @@ fn manager_transfer_row(r: &rusqlite::Row) -> rusqlite::Result<ManagerTransferRe
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
+
+/// Lease for a claimed `sending` welcome. A crash leaves the row `sending`; this lease
+/// lets the next worker scan reclaim it to `pending` without losing `welcome_at`.
+const WELCOME_SEND_LEASE_SECS: i64 = 300;
 
 fn system_domain_row(r: &rusqlite::Row) -> rusqlite::Result<SystemDomainRecord> {
     Ok(SystemDomainRecord {
@@ -1571,6 +1631,69 @@ impl Database {
                 expires_at: None,
             })
         }).await
+    }
+
+    /// Create `domain_addr_meta` for a new address only; never overwrite an existing
+    /// row. Used by new-domain registration after a system_domains row may have been
+    /// deleted while the address metadata/binding/membership still exists (D-09).
+    pub async fn insert_domain_addr_meta_if_absent(
+        &self,
+        email: &str,
+        system_id: &str,
+        manager_address: Option<&str>,
+    ) -> AppResult<()> {
+        let email = email.to_lowercase();
+        let system_id = system_id.to_string();
+        let manager = manager_address.unwrap_or("").trim().to_lowercase();
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO domain_addr_meta
+                    (email_address, system_id, manager_address, agent_signature,
+                     agent_persona, is_active, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '', '', 1, ?4, ?4)
+                 ON CONFLICT(email_address) DO NOTHING",
+                params![email, system_id, manager, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Manager-free profile update: writes only signature/persona (+updated_at) and
+    /// returns the current row. A concurrent manager transfer can never be rolled back
+    /// by a stale manager snapshot.
+    pub async fn update_domain_addr_profile(
+        &self,
+        email: &str,
+        agent_signature: &str,
+        agent_persona: &str,
+    ) -> AppResult<Option<DomainAddrMetaRecord>> {
+        let email = email.to_lowercase();
+        let agent_signature = agent_signature.to_string();
+        let agent_persona = agent_persona.to_string();
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.call_tx(move |tx| {
+            let changed = tx.execute(
+                "UPDATE domain_addr_meta
+                 SET agent_signature = ?2, agent_persona = ?3, updated_at = ?4
+                 WHERE email_address = ?1",
+                params![email, agent_signature, agent_persona, now],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            tx.query_row(
+                "SELECT email_address, system_id, manager_address, agent_signature,
+                        agent_persona, is_active, created_at, updated_at, expires_at
+                 FROM domain_addr_meta WHERE email_address = ?1",
+                params![email],
+                domain_addr_meta_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
     }
 
     /// Set the safety-officer (manager) landing point for an address-code
@@ -2823,19 +2946,38 @@ impl Database {
                 return Ok(hit.clone());
             }
         }
+        let generation_before = self
+            .workspace_binding_cache_generation
+            .load(Ordering::SeqCst);
         let rows = Arc::new(self.list_aimail_client_address_witnesses(&key).await?);
-        self.workspace_binding_cache_store(key, rows.clone());
+        self.workspace_binding_cache_store_if_generation(key, rows.clone(), generation_before);
         Ok(rows)
     }
 
     /// Store one group's witnesses, evicting the OLDEST insertion when the map is at capacity.
-    fn workspace_binding_cache_store(&self, key: String, rows: WorkspaceBindingWitnesses) {
+    ///
+    /// Refuses to store when any invalidation happened after the miss started reading:
+    /// otherwise a stale witness set could be re-inserted permanently after the writer
+    /// already removed the key.
+    fn workspace_binding_cache_store_if_generation(
+        &self,
+        key: String,
+        rows: WorkspaceBindingWitnesses,
+        generation_before: u64,
+    ) {
         let seq = self
             .workspace_binding_cache_seq
             .fetch_add(1, Ordering::Relaxed);
         let Ok(mut cache) = self.workspace_binding_cache.write() else {
             return;
         };
+        if self
+            .workspace_binding_cache_generation
+            .load(Ordering::SeqCst)
+            != generation_before
+        {
+            return;
+        }
         if cache.len() >= WORKSPACE_BINDING_CACHE_MAX && !cache.contains_key(&key) {
             let oldest = cache
                 .iter()
@@ -2850,6 +2992,8 @@ impl Database {
 
     /// Drop one group's cached witness set so the next pull re-reads the DB.
     pub fn invalidate_workspace_binding_witnesses(&self, aimail_client_id: &str) {
+        self.workspace_binding_cache_generation
+            .fetch_add(1, Ordering::SeqCst);
         if let Ok(mut cache) = self.workspace_binding_cache.write() {
             cache.remove(aimail_client_id.trim());
         }
@@ -2895,7 +3039,7 @@ impl Database {
             conn.query_row(
                 "SELECT email_address, system_id, holder_host_id, workspace_binding,
                         mapping_version, state, valid_until, welcome_state, welcome_at,
-                        created_at, updated_at, unbound_at
+                        created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
                  FROM address_workspace_binding WHERE email_address = ?1",
                 params![email],
                 address_workspace_binding_row,
@@ -2941,6 +3085,32 @@ impl Database {
         .await
     }
 
+    /// The current Host membership row for one address (used by registration's
+    /// existing-address check and the send/push membership gates).
+    pub async fn get_aimail_client_address(
+        &self,
+        address: &str,
+    ) -> AppResult<Option<AimailClientAddressRecord>> {
+        let address = address.trim().to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT aimail_client_id, system_id, host_id FROM aimail_client_addresses
+                 WHERE address = ?1",
+                params![address],
+                |r| {
+                    Ok(AimailClientAddressRecord {
+                        client_id: r.get(0)?,
+                        system_id: r.get(1)?,
+                        host_id: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Atomically commit one activation: the AddressWorkspaceBinding transition plus the
     /// membership HostID/HostDID row. This is the only write path for the mapping state machine.
     ///
@@ -2974,7 +3144,7 @@ impl Database {
                     .query_row(
                         "SELECT email_address, system_id, holder_host_id, workspace_binding,
                                 mapping_version, state, valid_until, welcome_state, welcome_at,
-                                created_at, updated_at, unbound_at
+                                created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
                          FROM address_workspace_binding WHERE email_address = ?1",
                         params![email],
                         address_workspace_binding_row,
@@ -3084,7 +3254,7 @@ impl Database {
                 let record = tx.query_row(
                     "SELECT email_address, system_id, holder_host_id, workspace_binding,
                             mapping_version, state, valid_until, welcome_state, welcome_at,
-                            created_at, updated_at, unbound_at
+                            created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
                      FROM address_workspace_binding WHERE email_address = ?1",
                     params![email],
                     address_workspace_binding_row,
@@ -3120,7 +3290,7 @@ impl Database {
                     .query_row(
                         "SELECT email_address, system_id, holder_host_id, workspace_binding,
                                 mapping_version, state, valid_until, welcome_state, welcome_at,
-                                created_at, updated_at, unbound_at
+                                created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
                          FROM address_workspace_binding WHERE email_address = ?1",
                         params![email],
                         address_workspace_binding_row,
@@ -3150,8 +3320,9 @@ impl Database {
                      SET state = 'unbound',
                          unbound_at = ?2,
                          updated_at = ?2,
+                         welcome_lease_until = NULL,
                          welcome_state = CASE
-                             WHEN welcome_state = 'pending' THEN 'cancelled'
+                             WHEN welcome_state IN ('pending', 'sending') THEN 'cancelled'
                              ELSE welcome_state
                          END
                      WHERE email_address = ?1 AND state = 'active'",
@@ -3172,7 +3343,8 @@ impl Database {
         Ok(outcome)
     }
 
-    /// Bindings whose first-activation welcome is waiting for the worker (oldest first).
+    /// Bindings whose first-activation welcome is ready for the worker (oldest first).
+    /// The first-pull readiness flag must be set by a successful claim-bearing pull.
     pub async fn list_pending_welcome_bindings(
         &self,
         limit: i64,
@@ -3181,9 +3353,9 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT email_address, system_id, holder_host_id, workspace_binding,
                         mapping_version, state, valid_until, welcome_state, welcome_at,
-                        created_at, updated_at, unbound_at
+                        created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
                  FROM address_workspace_binding
-                 WHERE state = 'active' AND welcome_state = 'pending'
+                 WHERE state = 'active' AND welcome_state = 'pending' AND welcome_ready = 1
                  ORDER BY updated_at, email_address LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit], address_workspace_binding_row)?;
@@ -3192,21 +3364,28 @@ impl Database {
         .await
     }
 
-    /// Atomically claim one pending welcome (`pending → sending`, `welcome_at` fixed once).
+    /// Atomically claim one ready pending welcome (`pending → sending`), fixing `welcome_at`
+    /// once and writing a reclaim lease for the `sending` state.
     pub async fn claim_pending_welcome(
         &self,
         email: &str,
     ) -> AppResult<Option<AddressWorkspaceBindingRecord>> {
         let email = email.trim().to_lowercase();
         let now = now_rfc3339();
+        let lease_until = (chrono::Utc::now() + chrono::Duration::seconds(WELCOME_SEND_LEASE_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         self.call_tx(move |tx| {
             let changed = tx.execute(
                 "UPDATE address_workspace_binding
                  SET welcome_state = 'sending',
                      welcome_at = COALESCE(welcome_at, ?2),
+                     welcome_lease_until = ?3,
                      updated_at = ?2
-                 WHERE email_address = ?1 AND state = 'active' AND welcome_state = 'pending'",
-                params![email, now],
+                 WHERE email_address = ?1
+                   AND state = 'active'
+                   AND welcome_state = 'pending'
+                   AND welcome_ready = 1",
+                params![email, now, lease_until],
             )?;
             if changed == 0 {
                 return Ok(None);
@@ -3214,13 +3393,66 @@ impl Database {
             tx.query_row(
                 "SELECT email_address, system_id, holder_host_id, workspace_binding,
                         mapping_version, state, valid_until, welcome_state, welcome_at,
-                        created_at, updated_at, unbound_at
+                        created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
                  FROM address_workspace_binding WHERE email_address = ?1",
                 params![email],
                 address_workspace_binding_row,
             )
             .optional()
             .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Mark active pending welcomes ready after a successful pull/stream/ack that
+    /// carried the matching workspace-binding claim. This is the approved
+    /// first-pull fallback: automatic delivery waits for `welcome_ready = 1`.
+    pub async fn mark_welcome_ready(&self, addresses: &[String]) -> AppResult<usize> {
+        if addresses.is_empty() {
+            return Ok(0);
+        }
+        let addresses: Vec<String> = addresses
+            .iter()
+            .map(|address| address.trim().to_lowercase())
+            .filter(|address| !address.is_empty())
+            .collect();
+        if addresses.is_empty() {
+            return Ok(0);
+        }
+        self.call(move |conn| {
+            let placeholders: Vec<String> =
+                (1..=addresses.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "UPDATE address_workspace_binding
+                 SET welcome_ready = 1
+                 WHERE state = 'active' AND welcome_state = 'pending' AND welcome_ready = 0
+                   AND email_address IN ({})",
+                placeholders.join(",")
+            );
+            let params: Vec<&dyn rusqlite::types::ToSql> = addresses
+                .iter()
+                .map(|a| a as &dyn rusqlite::types::ToSql)
+                .collect();
+            let changed = conn.execute(&sql, params.as_slice())?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    /// Reclaim `sending` welcomes whose lease expired (crash/restart fallback). The
+    /// row returns to `pending`; `welcome_at` is preserved for deterministic retries.
+    pub async fn reclaim_stale_welcome_leases(&self) -> AppResult<usize> {
+        let now = now_rfc3339();
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE address_workspace_binding
+                 SET welcome_state = 'pending', welcome_lease_until = NULL, updated_at = ?1
+                 WHERE state = 'active'
+                   AND welcome_state = 'sending'
+                   AND (welcome_lease_until IS NULL OR welcome_lease_until <= ?1)",
+                params![now],
+            )?;
+            Ok(changed)
         })
         .await
     }
@@ -3235,6 +3467,7 @@ impl Database {
                 conn.execute(
                     "UPDATE address_workspace_binding
                      SET welcome_state = CASE WHEN state = 'active' THEN 'sent' ELSE 'cancelled' END,
+                         welcome_lease_until = NULL,
                          updated_at = ?2
                      WHERE email_address = ?1 AND welcome_state = 'sending'",
                     params![email, now],
@@ -3243,6 +3476,7 @@ impl Database {
                 conn.execute(
                     "UPDATE address_workspace_binding
                      SET welcome_state = CASE WHEN state = 'active' THEN 'pending' ELSE 'cancelled' END,
+                         welcome_lease_until = NULL,
                          updated_at = ?2
                      WHERE email_address = ?1 AND welcome_state = 'sending'",
                     params![email, now],
@@ -3260,7 +3494,7 @@ impl Database {
         self.call(move |conn| {
             conn.execute(
                 "UPDATE address_workspace_binding
-                 SET welcome_state = 'none', updated_at = ?2
+                 SET welcome_state = 'none', welcome_lease_until = NULL, updated_at = ?2
                  WHERE email_address = ?1 AND welcome_state = 'sending' AND state = 'active'",
                 params![email, now],
             )?;
@@ -3507,16 +3741,17 @@ impl Database {
         Ok(outcome)
     }
 
-    /// Old-manager cancellation of a pending transfer (token required).
+    /// Old-manager cancellation of a pending transfer. The current authenticated manager
+    /// may cancel without the confirmation token; when a token is supplied it must match.
     pub async fn cancel_manager_transfer(
         &self,
         address: &str,
         sender: &str,
-        token_hash: &str,
+        token_hash: Option<&str>,
     ) -> AppResult<ManagerTransferOutcome> {
         let address = address.trim().to_lowercase();
         let sender = sender.trim().to_lowercase();
-        let token_hash = token_hash.trim().to_string();
+        let token_hash = token_hash.map(|value| value.trim().to_string());
         let now = now_rfc3339();
         self.call_tx(move |tx| {
             let pending = tx
@@ -3558,10 +3793,12 @@ impl Database {
                     reason: format!("sender {sender} is not the current manager of {address}"),
                 });
             }
-            if pending.token_hash != token_hash {
-                return Ok(ManagerTransferOutcome::Failed {
-                    reason: "manager change token does not match".to_string(),
-                });
+            if let Some(token_hash) = token_hash.as_deref() {
+                if pending.token_hash != token_hash {
+                    return Ok(ManagerTransferOutcome::Failed {
+                        reason: "manager change token does not match".to_string(),
+                    });
+                }
             }
             tx.execute(
                 "UPDATE manager_transfers SET state = 'cancelled', resolved_at = ?2 WHERE id = ?1",
@@ -4463,7 +4700,15 @@ impl Database {
                  FROM pending_deliveries p
                  JOIN aimail_client_addresses a
                    ON a.address = p.email AND a.system_id = p.system_id
-                 WHERE a.aimail_client_id = ?1 AND p.status = 'pending'
+                 JOIN address_workspace_binding b
+                   ON b.email_address = lower(a.address)
+                 WHERE a.aimail_client_id = ?1
+                   AND p.status = 'pending'
+                   AND a.host_id <> ''
+                   AND b.state = 'active'
+                   AND b.holder_host_id = a.host_id
+                   AND (b.valid_until IS NULL
+                        OR b.valid_until > strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                  ORDER BY p.id ASC LIMIT ?2",
             )?;
             let mut rows = stmt.query(rusqlite::params![id, lim])?;
@@ -4507,7 +4752,15 @@ impl Database {
                  FROM pending_deliveries p
                  JOIN aimail_client_addresses a
                    ON a.address = p.email AND a.system_id = p.system_id
-                 WHERE a.aimail_client_id = ?1 AND p.status = 'pending'
+                 JOIN address_workspace_binding b
+                   ON b.email_address = lower(a.address)
+                 WHERE a.aimail_client_id = ?1
+                   AND p.status = 'pending'
+                   AND a.host_id <> ''
+                   AND b.state = 'active'
+                   AND b.holder_host_id = a.host_id
+                   AND (b.valid_until IS NULL
+                        OR b.valid_until > strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                  ORDER BY p.id ASC LIMIT ?2",
             )?;
             let rows = stmt
@@ -5751,12 +6004,28 @@ mod tests {
     #[tokio::test]
     async fn aimail_client_pending_is_isolated_and_ackable() {
         let db = temp_db();
-        db.bind_aimail_client_address("asid_a", "a@x.test", "sys_a", "host_a")
-            .await
-            .unwrap();
-        db.bind_aimail_client_address("asid_b", "b@x.test", "sys_b", "host_b")
-            .await
-            .unwrap();
+        db.commit_address_workspace_binding(
+            "asid_a",
+            "a@x.test",
+            "sys_a",
+            "host_a",
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        db.commit_address_workspace_binding(
+            "asid_b",
+            "b@x.test",
+            "sys_b",
+            "host_b",
+            &"b".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let a = db
             .insert_pending_delivery("sys_a", "a@x.test", "a@x.test", "{}", "{}")
             .await
@@ -5847,12 +6116,28 @@ mod tests {
         // address must not leak pending rows across them.
         let a = temp_db();
         let b = temp_db();
-        a.bind_aimail_client_address("asid_same", "same@x.test", "sys_a", "host_same")
-            .await
-            .unwrap();
-        b.bind_aimail_client_address("asid_same", "same@x.test", "sys_b", "host_same")
-            .await
-            .unwrap();
+        a.commit_address_workspace_binding(
+            "asid_same",
+            "same@x.test",
+            "sys_a",
+            "host_same",
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        b.commit_address_workspace_binding(
+            "asid_same",
+            "same@x.test",
+            "sys_b",
+            "host_same",
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let id_a = a
             .insert_pending_delivery("sys_a", "same@x.test", "same@x.test", "{}", "{}")
             .await
@@ -6175,6 +6460,28 @@ mod workspace_binding_tests {
             .await
             .unwrap();
         assert_eq!(rec.welcome_state, "pending");
+        assert!(
+            !rec.welcome_ready,
+            "automatic welcome waits for the first pull"
+        );
+        assert_eq!(
+            db.list_pending_welcome_bindings(10).await.unwrap().len(),
+            0,
+            "a pending welcome is not worker-visible before the first claim-bearing pull"
+        );
+        assert!(
+            db.claim_pending_welcome("pending@example.com")
+                .await
+                .unwrap()
+                .is_none(),
+            "claim must refuse an unready welcome"
+        );
+        assert_eq!(
+            db.mark_welcome_ready(&["pending@example.com".to_string()])
+                .await
+                .unwrap(),
+            1
+        );
         let pending = db.list_pending_welcome_bindings(10).await.unwrap();
         assert_eq!(
             pending
@@ -6258,6 +6565,82 @@ mod workspace_binding_tests {
     }
 
     #[tokio::test]
+    async fn welcome_sending_lease_is_reclaimed_and_release_cancels_sending() {
+        let db = temp_db();
+        let email = "lease@example.com";
+        db.commit_address_workspace_binding("z1", email, "sys1", HOST_A, DIGEST_A, None, true)
+            .await
+            .unwrap();
+        db.mark_welcome_ready(&[email.to_string()]).await.unwrap();
+        let claimed = db
+            .claim_pending_welcome(email)
+            .await
+            .unwrap()
+            .expect("ready welcome claim");
+        let first_at = claimed.welcome_at.clone();
+        assert_eq!(claimed.welcome_state, "sending");
+        assert!(claimed.welcome_lease_until.is_some());
+        assert_eq!(
+            db.reclaim_stale_welcome_leases().await.unwrap(),
+            0,
+            "a live lease must not be reclaimed"
+        );
+
+        // Simulate a crash leaving the row `sending` with an expired lease.
+        let email_owned = email.to_string();
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE address_workspace_binding SET welcome_lease_until = ?2 WHERE email_address = ?1",
+                params![email_owned, "2000-01-01T00:00:00.000Z"],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.reclaim_stale_welcome_leases().await.unwrap(), 1);
+        let reclaimed = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reclaimed.welcome_state, "pending");
+        assert_eq!(
+            reclaimed.welcome_at, first_at,
+            "reclaim must preserve the first-claim timestamp"
+        );
+        assert!(reclaimed.welcome_lease_until.is_none());
+        assert!(reclaimed.welcome_ready);
+        let claimed_again = db
+            .claim_pending_welcome(email)
+            .await
+            .unwrap()
+            .expect("reclaimed welcome can be claimed again");
+        assert_eq!(claimed_again.welcome_at, first_at);
+
+        // Release while `sending` must cancel (not leave a stuck sending row).
+        db.release_address_workspace_binding("z1", email, HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        let released = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(released.state, "unbound");
+        assert_eq!(released.welcome_state, "cancelled");
+        assert!(released.welcome_lease_until.is_none());
+        // A late worker completion cannot resurrect the cancelled welcome.
+        db.finish_welcome_delivery(email, true).await.unwrap();
+        let after_finish = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_finish.welcome_state, "cancelled");
+        assert_eq!(db.reclaim_stale_welcome_leases().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn workspace_binding_expiry_and_host_mismatch_are_inactive() {
         let db = temp_db();
         let past = (chrono::Utc::now() - chrono::Duration::days(1))
@@ -6308,6 +6691,47 @@ mod workspace_binding_tests {
             .clone();
         tampered.host_id = HOST_B.to_string();
         assert!(!tampered.is_active_at(chrono::Utc::now()));
+    }
+
+    #[tokio::test]
+    async fn stale_cache_miss_is_dropped_after_a_concurrent_invalidation() {
+        let db = temp_db();
+        db.commit_address_workspace_binding(
+            "z1",
+            "a@example.com",
+            "sys1",
+            HOST_A,
+            DIGEST_A,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        // A cache miss captures the generation before it reads the DB.
+        let generation_before = db.workspace_binding_cache_generation.load(Ordering::SeqCst);
+        // A writer releases the address and invalidates the key while the miss is
+        // still "in flight".
+        db.release_address_workspace_binding("z1", "a@example.com", HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        let stale = Arc::new(vec![WorkspaceBindingWitness {
+            address: "a@example.com".to_string(),
+            host_id: HOST_A.to_string(),
+            workspace_binding: Some(DIGEST_A.to_string()),
+            binding_state: Some("active".to_string()),
+            holder_host_id: Some(HOST_A.to_string()),
+            valid_until: None,
+        }]);
+        db.workspace_binding_cache_store_if_generation("z1".to_string(), stale, generation_before);
+        let cached = db
+            .aimail_client_address_witnesses_cached("z1")
+            .await
+            .unwrap();
+        assert_eq!(
+            cached[0].binding_state.as_deref(),
+            Some("unbound"),
+            "a stale miss must not populate the cache after invalidation"
+        );
     }
 
     #[tokio::test]
@@ -6567,19 +6991,19 @@ mod workspace_binding_tests {
 
         // Non-manager cannot cancel.
         assert!(matches!(
-            db.cancel_manager_transfer(email, "new@example.com", &token_hash)
+            db.cancel_manager_transfer(email, "new@example.com", Some(&token_hash))
                 .await
                 .unwrap(),
             ManagerTransferOutcome::Failed { .. }
         ));
         assert!(matches!(
-            db.cancel_manager_transfer(email, "old@example.com", "wronghash")
+            db.cancel_manager_transfer(email, "old@example.com", Some("wronghash"))
                 .await
                 .unwrap(),
             ManagerTransferOutcome::Failed { .. }
         ));
         assert!(matches!(
-            db.cancel_manager_transfer(email, "old@example.com", &token_hash)
+            db.cancel_manager_transfer(email, "old@example.com", None)
                 .await
                 .unwrap(),
             ManagerTransferOutcome::Cancelled { .. }
@@ -6636,9 +7060,17 @@ mod workspace_binding_tests {
     #[tokio::test]
     async fn budgeted_pending_query_stops_at_the_byte_budget() {
         let db = temp_db();
-        db.bind_aimail_client_address("asid_x", "a@example.com", "shared_addr_1", HOST_A)
-            .await
-            .unwrap();
+        db.commit_address_workspace_binding(
+            "asid_x",
+            "a@example.com",
+            "shared_addr_1",
+            HOST_A,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let payload = format!("{{\"body\":\"{}\"}}", "x".repeat(10_000));
         for _ in 0..20 {
             db.insert_pending_delivery(

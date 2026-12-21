@@ -16,11 +16,14 @@ fn is_manager(sender: &str, manager_address: &str) -> bool {
     !manager_address.is_empty() && sender.eq_ignore_ascii_case(manager_address)
 }
 
-/// Host-delivery gate: a registered AIMail address may receive mail (pull pending rows or
-/// push webhook posts) only while its AddressWorkspaceBinding is active and unexpired.
+/// Host-delivery gate: an AIMail address may receive Host mail (pull pending rows or
+/// push webhook posts) only while its AddressWorkspaceBinding is active/unexpired AND a
+/// current Host membership row still exists for that address with the same stable
+/// host_id as the binding holder. A `/leave` or admin member removal therefore stops
+/// push delivery even while the binding row remains active.
 ///
-/// Targets that are not exact address rows (domain-level endpoints / external addresses)
-/// are not binding subjects and keep their existing delivery behavior.
+/// Targets that have no address row, binding or membership (domain-level endpoints /
+/// external addresses) are not binding subjects and keep their existing behavior.
 async fn address_may_receive_host_delivery(
     env_factory: &crate::core::factory::EnvFactory,
     address: &str,
@@ -29,15 +32,42 @@ async fn address_may_receive_host_delivery(
     if lower.is_empty() || !lower.contains('@') {
         return true;
     }
-    match env_factory.lookup_domain_addr(&lower).await {
-        Ok(Some(record)) if record.domain.eq_ignore_ascii_case(&lower) => env_factory
-            .db
-            .is_workspace_binding_active(&lower, chrono::Utc::now())
-            .await
-            .unwrap_or(false),
-        Ok(_) => true,
-        Err(_) => false,
+    let registered = match env_factory.lookup_domain_addr(&lower).await {
+        Ok(record) => record,
+        Err(_) => return false,
+    };
+    let binding = match env_factory.db.get_address_workspace_binding(&lower).await {
+        Ok(binding) => binding,
+        Err(_) => return false,
+    };
+    let membership = match env_factory.db.get_aimail_client_address(&lower).await {
+        Ok(membership) => membership,
+        Err(_) => return false,
+    };
+    if registered.is_none() && binding.is_none() && membership.is_none() {
+        return true;
     }
+    let Some(binding) = binding else {
+        return false;
+    };
+    if !binding.is_active_at(chrono::Utc::now()) {
+        return false;
+    }
+    let Some(membership) = membership else {
+        return false;
+    };
+    if membership.host_id.is_empty() || membership.host_id != binding.holder_host_id {
+        return false;
+    }
+    if membership.system_id != binding.system_id {
+        return false;
+    }
+    if let Some(record) = registered.as_ref() {
+        if record.system_id != membership.system_id {
+            return false;
+        }
+    }
+    true
 }
 
 /// Send a single webhook POST request.
@@ -675,9 +705,11 @@ enum ManagerCommand {
     ConfirmManager {
         token: String,
     },
-    /// Old (current) manager cancels a pending transfer with the one-time token.
+    /// Old (current) manager cancels a pending transfer. The token is optional:
+    /// the authenticated current manager may cancel without it; if supplied it must
+    /// match the pending transfer's token hash.
     CancelManager {
-        token: String,
+        token: Option<String>,
     },
 }
 
@@ -929,11 +961,9 @@ fn match_payload(
             .ok_or_else(|| {
                 "body must contain exactly one one-time token (mgr-<64 hex>)".to_string()
             }),
-        CommandKind::CancelManager => extract_manager_transfer_token(body)
-            .map(|token| ManagerCommand::CancelManager { token })
-            .ok_or_else(|| {
-                "body must contain exactly one one-time token (mgr-<64 hex>)".to_string()
-            }),
+        CommandKind::CancelManager => Ok(ManagerCommand::CancelManager {
+            token: extract_manager_transfer_token(body),
+        }),
     }
 }
 
@@ -1287,19 +1317,32 @@ async fn handle_manager_transfer_confirmation(
         }
     };
     let token = match cmd {
-        ManagerCommand::ConfirmManager { token } | ManagerCommand::CancelManager { token } => token,
+        ManagerCommand::ConfirmManager { token } => Some(token),
+        ManagerCommand::CancelManager { token } => token,
         _ => return false,
     };
-    let token_hash = crate::core::api::auth::sha256_hex(&token);
+    let token_hash = token.as_deref().map(crate::core::api::auth::sha256_hex);
     let outcome = if kind == CommandKind::ConfirmManager {
+        let Some(token_hash) = token_hash.as_deref() else {
+            if let Some(fa) = &failed_ack {
+                send_failed_command_ack(
+                    fa,
+                    agent,
+                    name,
+                    "body must contain exactly one one-time token (mgr-<64 hex>)",
+                )
+                .await;
+            }
+            return true;
+        };
         env_factory
             .db
-            .confirm_manager_transfer(agent, &record.sender, &token_hash)
+            .confirm_manager_transfer(agent, &record.sender, token_hash)
             .await
     } else {
         env_factory
             .db
-            .cancel_manager_transfer(agent, &record.sender, &token_hash)
+            .cancel_manager_transfer(agent, &record.sender, token_hash.as_deref())
             .await
     };
     match outcome {
@@ -1402,13 +1445,7 @@ async fn execute_regular(
                 persona.as_str()
             };
             env_factory
-                .upsert_domain_addr_meta(
-                    agent,
-                    &meta.system_id,
-                    Some(&meta.manager_address),
-                    Some(sig),
-                    Some(per),
-                )
+                .update_domain_addr_profile(agent, sig, per)
                 .await
                 .map_err(|e| e.to_string())?;
             info!(operation="manager_persona_approved", agent=%agent, "Manager command: persona and/or signature approved");
@@ -2619,6 +2656,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stale_persona_approval_snapshot_cannot_roll_back_a_concurrent_manager_change() {
+        let (env, _ef) = approval_env();
+        seed_agent(&env).await;
+        let stale_meta = env
+            .resolve_domain_addr_meta("agent@test.com")
+            .await
+            .unwrap()
+            .unwrap();
+        let token_hash = crate::core::api::auth::sha256_hex("mgr-token");
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        env.db
+            .create_manager_transfer(
+                "sys1",
+                "agent@test.com",
+                "mgr@ext.com",
+                "newmgr@ext.com",
+                &token_hash,
+                &expires,
+            )
+            .await
+            .unwrap();
+        let outcome = env
+            .db
+            .confirm_manager_transfer("agent@test.com", "newmgr@ext.com", &token_hash)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::core::storage::ManagerTransferOutcome::Confirmed { .. }
+        ));
+        // The persona command still carries the pre-transfer meta snapshot; its
+        // profile UPDATE must not write that stale manager back.
+        super::execute_regular(
+            super::CommandKind::ApprovePersona,
+            &super::ManagerCommand::PersonaApproval {
+                persona: "new persona".to_string(),
+                signature: "new sig".to_string(),
+            },
+            "agent@test.com",
+            &stale_meta,
+            &env,
+            None,
+        )
+        .await
+        .unwrap();
+        let meta = env
+            .resolve_domain_addr_meta("agent@test.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            meta.manager_address, "newmgr@ext.com",
+            "profile update must not roll back the confirmed manager"
+        );
+        assert_eq!(meta.agent_signature, "new sig");
+        assert_eq!(meta.agent_persona, "new persona");
+    }
+
     // ── transfer manager (change manager) integration ──
 
     #[tokio::test]
@@ -2788,6 +2885,11 @@ mod tests {
                 format!("token: mgr-{}", "b".repeat(64)),
                 "token does not match",
             ),
+            (
+                "newmgr@ext.com",
+                "no token present".to_string(),
+                "one-time token",
+            ),
         ] {
             let rec =
                 manager_command_record(sender, "agent@test.com", "[CMD] confirm manager", &body);
@@ -2887,6 +2989,51 @@ mod tests {
             .unwrap();
         assert_eq!(meta.manager_address, "mgr@ext.com");
         let emails = env.db.list_emails(50).await.unwrap();
+        assert!(emails.iter().any(|m| m.subject
+            == "[AIMail] Manager change cancelled for agent@test.com"
+            && m.recipients.contains("newmgr@ext.com")));
+    }
+
+    #[tokio::test]
+    async fn old_manager_can_cancel_pending_change_without_confirmation_token() {
+        let (env, ef) = approval_env();
+        seed_agent(&env).await;
+        let token = format!("mgr-{}", "a".repeat(64));
+        create_pending_transfer(&env, &token).await;
+        let cfg = ack_cfg();
+        let rec = manager_command_record(
+            "mgr@ext.com",
+            "agent@test.com",
+            "[CMD] cancel manager",
+            "please cancel the pending manager change (no token needed)",
+        );
+        let ack = Some(crate::core::api::outbound::AckCtx {
+            cfg: &cfg,
+            email_factory: &ef,
+            metrics: None,
+            trigger_tx: None,
+        });
+        assert!(
+            super::handle_manager_commands(&rec, &env, &ef, ack, None).await,
+            "old-manager cancel without token is consumed"
+        );
+        assert!(env
+            .db
+            .get_pending_manager_transfer("agent@test.com")
+            .await
+            .unwrap()
+            .is_none());
+        let meta = env
+            .resolve_domain_addr_meta("agent@test.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.manager_address, "mgr@ext.com");
+        let emails = env.db.list_emails(50).await.unwrap();
+        assert!(emails
+            .iter()
+            .any(|m| m.subject == "[AIMail] Command applied: cancel manager"
+                && m.recipients.contains("mgr@ext.com")));
         assert!(emails.iter().any(|m| m.subject
             == "[AIMail] Manager change cancelled for agent@test.com"
             && m.recipients.contains("newmgr@ext.com")));
@@ -3416,6 +3563,29 @@ mod tests {
         assert!(
             !super::address_may_receive_host_delivery(&env, email).await,
             "a registered address without an active binding cannot receive host delivery"
+        );
+        env.db
+            .commit_address_workspace_binding(
+                "client-gate",
+                email,
+                "sys1",
+                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                &"a".repeat(64),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(super::address_may_receive_host_delivery(&env, email).await);
+        // Membership loss alone (binding still active) must stop host push delivery.
+        assert!(env
+            .db
+            .leave_aimail_client_member("client-gate", email, "sys1", "test")
+            .await
+            .unwrap());
+        assert!(
+            !super::address_may_receive_host_delivery(&env, email).await,
+            "no current Host membership must block host delivery"
         );
         env.db
             .commit_address_workspace_binding(

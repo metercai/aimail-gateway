@@ -83,16 +83,15 @@ pub async fn send_email_core(
     // Use base address for all subsequent internal matching (whitelist, domain, etc.)
     let sender = sender_base.as_str();
 
-    // ── 2.1 Active AddressWorkspaceBinding gate ──
+    // ── 2.1 Active AddressWorkspaceBinding + current Host membership gate ──
     // Holding an address key is not enough to send: the address must still have an
-    // active, unexpired workspace binding. An owner release therefore stops sending
-    // immediately, without revoking the address key or EmailBindingVC.
-    let binding_active = state
-        .factories
-        .email
-        .env_factory
+    // active, unexpired workspace binding AND a current Host membership row matching
+    // the binding holder. An owner release or a /leave/admin member removal therefore
+    // stops sending immediately, without revoking the address key or EmailBindingVC.
+    let env_factory = &state.factories.email.env_factory;
+    let binding = env_factory
         .db
-        .is_workspace_binding_active(api_key.email_address.as_str(), chrono::Utc::now())
+        .get_address_workspace_binding(api_key.email_address.as_str())
         .await
         .map_err(|e| {
             (
@@ -103,14 +102,51 @@ pub async fn send_email_core(
                 }),
             )
         })?;
-    if !binding_active {
-        return Err((
+    let binding_inactive = || {
+        (
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
                 error: "workspace_binding_inactive".to_string(),
                 detail: Some(format!(
                     "'{}' has no active AddressWorkspaceBinding; activate the address or ask the \
                      owner to release it before re-binding",
+                    api_key.email_address
+                )),
+            }),
+        )
+    };
+    let Some(binding) = binding else {
+        return Err(binding_inactive());
+    };
+    if !binding.is_active_at(chrono::Utc::now()) {
+        return Err(binding_inactive());
+    }
+    let membership = env_factory
+        .db
+        .get_aimail_client_address(api_key.email_address.as_str())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    let membership_ok = membership.as_ref().is_some_and(|membership| {
+        !membership.host_id.is_empty()
+            && membership.host_id == binding.holder_host_id
+            && membership.system_id == binding.system_id
+    });
+    if !membership_ok {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "host_membership_inactive".to_string(),
+                detail: Some(format!(
+                    "'{}' has no current Host membership matching its workspace binding; \
+                     the Host must be re-activated for this address",
                     api_key.email_address
                 )),
             }),
@@ -1746,5 +1782,96 @@ mod tests {
             .expect_err("send without an active binding must be refused");
         assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(err.1.error, "workspace_binding_inactive");
+    }
+    #[tokio::test]
+    async fn send_requires_current_host_membership_even_with_active_binding() {
+        use crate::core::api::types::{HttpState, SendEmailRequest, SingleSlotLock};
+        use crate::core::authz::{AuthScheme, Principal};
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("aimailgw-send-member-{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(
+            crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap(),
+        );
+        let mut config = crate::core::config::Config::default();
+        config.storage.path = dir.clone();
+        let (trigger_tx, _rx) = tokio::sync::mpsc::channel(8);
+        let state = HttpState {
+            factories: crate::core::email::factory::MailFactories::new(
+                db.clone(),
+                &dir,
+                std::sync::Arc::new(crate::base::strategy::BaseSystemStore),
+            ),
+            metrics: std::sync::Arc::new(crate::core::api::monitor::Metrics::new()),
+            config,
+            trigger_tx,
+            extensions: std::sync::Arc::new(crate::core::strategy::ExtensionProviders::base()),
+            dns_resolver: None,
+            domain_control_resolver: None,
+            send_deduper: crate::core::api::dedup::SendDeduper::new(
+                std::time::Duration::from_secs(60),
+                64,
+            ),
+            delivery_slot: SingleSlotLock::new(),
+            sse_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                tokio::sync::Semaphore::MAX_PERMITS,
+            )),
+            anchor_client: None,
+            health_extra: None,
+        };
+        let email = "alice@test.com";
+        let host = "host_1111111111111111111111111111111111111111111111111111111111111111";
+        let digest = "a".repeat(64);
+        db.insert_system_domain("d1", "sys1", email, None, None)
+            .await
+            .unwrap();
+        db.commit_address_workspace_binding(
+            "client-send",
+            email,
+            "sys1",
+            host,
+            &digest,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        // /leave or an admin member removal deletes the membership while the binding
+        // remains active; send must stop anyway.
+        assert!(db
+            .leave_aimail_client_member("client-send", email, "sys1", "test")
+            .await
+            .unwrap());
+        assert!(db
+            .is_workspace_binding_active(email, chrono::Utc::now())
+            .await
+            .unwrap());
+        let principal = Principal {
+            id: Some(1),
+            system_id: "sys1".to_string(),
+            email_address: email.to_string(),
+            key_prefix: "sendkey".to_string(),
+            scopes: vec!["agent".to_string()],
+            category: "agent".to_string(),
+            scheme: AuthScheme::Hmac,
+        };
+        let req = SendEmailRequest {
+            sender: None,
+            to: "bob@ext.example".to_string(),
+            cc: None,
+            subject: Some("hi".to_string()),
+            markdown: "hello".to_string(),
+            attachments: None,
+            headers: None,
+            body_signed: None,
+        };
+        let err = super::send_email_core(axum::extract::State(state), principal, req)
+            .await
+            .expect_err("send without current Host membership must be refused");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.1.error, "host_membership_inactive");
     }
 }

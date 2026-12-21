@@ -270,6 +270,11 @@ pub async fn deliver_welcome_internal(
 /// (or back to `pending` on failure). Returns the number of successful deliveries.
 pub async fn process_pending_welcomes(state: &HttpState) -> usize {
     let db = &state.factories.email.env_factory.db;
+    // Reclaim `sending` rows whose worker crashed/restarted. `welcome_at` is not
+    // touched, so the deterministic retry keeps the original timestamp/Message-ID.
+    if let Err(e) = db.reclaim_stale_welcome_leases().await {
+        warn!(operation = "welcome_reclaim_failed", error = %e, "Failed to reclaim stale welcome leases");
+    }
     let pending = match db.list_pending_welcome_bindings(50).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -301,6 +306,16 @@ pub async fn process_pending_welcomes(state: &HttpState) -> usize {
         });
         if !eligible {
             let _ = db.abandon_welcome(&claimed.email_address).await;
+            continue;
+        }
+        // Double-check against an owner release that landed between claim and send.
+        let still_claimed = db
+            .get_address_workspace_binding(&claimed.email_address)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.state == "active" && row.welcome_state == "sending");
+        if !still_claimed {
             continue;
         }
         let target = WelcomeTarget {

@@ -17,7 +17,9 @@ mapping_version >= 1
 state: active | unbound
 valid_until
 welcome_state: none | pending | sending | sent | cancelled
-welcome_at
+welcome_at                      -- fixed at first claim (deterministic retries)
+welcome_ready                   -- 0 until the first claim-bearing pull/stream/ack
+welcome_lease_until             -- lease for a claimed `sending` row (crash reclaim)
 created_at, updated_at, unbound_at
 ```
 
@@ -25,7 +27,8 @@ created_at, updated_at, unbound_at
 self-certifying client key (`aimail_client_id`); `HostID` is only the stable
 holder attribute and a digest input. The old `address_anchor` cache was replaced
 by a per-AimailClientId workspace-binding witness cache that every writer
-invalidates.
+invalidates. Invalidation bumps a global generation; a cache miss that started
+before the invalidation refuses to store its (possibly stale) result.
 
 `workspace_binding = H("AddressWorkspaceBinding-v1", lower(email), HostID,
 canonical_workspace_path)` is computed by the client. Old
@@ -85,15 +88,25 @@ without leaving an active binding. The response includes `host_id`,
 
 ## 3. Pull, send and host delivery gates
 
-- Pull (SSE connect, pending poll, ack) requires `X-Aimail-Anchor:
-  <email>;<workspace_binding digest>` for every address of the pull group, an
-  active/unexpired binding whose `holder_host_id == membership.host_id`, and a
-  matching digest. Refusals are 403: `workspace_binding_required`,
-  `workspace_binding_inactive`, `workspace_binding_mismatch`.
-- `POST /api/v1/send` requires an active/unexpired binding for the authenticated
-  sender address (`403 workspace_binding_inactive` otherwise).
+- Pull (SSE connect, pending poll, ack) is authorized **per active address**.
+  Each membership row with an active/unexpired binding whose
+  `holder_host_id == membership.host_id` must carry a matching
+  `X-Aimail-Anchor: <email>;<workspace_binding digest>` claim. Unbound/expired
+  or host-mismatched membership rows are excluded from this pull's active group
+  (they remain as history, e.g. owner release keeps membership) and do not lock
+  the Host's other active addresses. Pending rows for excluded addresses are
+  filtered out by the pull query. Refusals for active addresses are 403
+  `workspace_binding_required` (no claims) or `workspace_binding_mismatch`.
+- `POST /api/v1/send` requires an active/unexpired binding **and** a current
+  Host membership row matching the binding holder (`403
+  workspace_binding_inactive` / `403 host_membership_inactive`). Send is
+  authenticated by the address key, not a HostDID, so this gate can prove that
+  a current membership exists and matches the binding holder, not which
+  HostDID process called.
 - Inbound host delivery (pull queue insertion and push webhook dispatch) skips
-  an exact registered address that has no active/unexpired binding.
+  an address with no active/unexpired binding or no current membership matching
+  the binding holder. `/leave` or admin member removal therefore stops push
+  delivery even while the binding row stays active.
 - Long-lived SSE streams retain the authorizing claim snapshot and re-check it
   before emitting a frame. A membership change (for example a newly activated
   address) or a binding change closes the stream, so the client must reconnect
@@ -131,9 +144,9 @@ AIMail-AddressRelease-v1
 
 The handler verifies the signature/time window/nonce, the membership
 `(address, HostDID, system_id, host_id)`, and then the binding holder + digest.
-A matching active row becomes `unbound` (with `unbound_at`) and a `pending`
-welcome becomes `cancelled`. Already-unbound or missing rows return
-`200 already_unbound`. EmailBinding/EmailBindingVC and address keys are never
+A matching active row becomes `unbound` (with `unbound_at`); a `pending` or
+`sending` welcome becomes `cancelled` and its lease is cleared. Already-unbound
+or missing rows return `200 already_unbound`. EmailBinding/EmailBindingVC and address keys are never
 deleted. Response: `status`, `binding_state`, `mapping_version`,
 `welcome_state`.
 
@@ -169,8 +182,10 @@ rotation.
   token atomically updates `domain_addr_meta.manager_address`, removes the old
   manager whitelist entry and adds the new one. It does not require the sender
   to be the current manager.
-- `[CMD] cancel manager` from the current (old) manager with the token cancels
-  the pending transfer.
+- `[CMD] cancel manager` from the current (old) manager cancels the pending
+  transfer. The one-time token is optional here: the authenticated current
+  manager may cancel without it; if a token is present it must match. Confirm
+  still requires sender == pending new manager and the token.
 - Invalid/unauthorized confirm/cancel commands addressed to a registered
   address are consumed and answered with a failed ack; they are never delivered
   to the agent as ordinary mail.
@@ -185,6 +200,16 @@ rotation.
   manager_address_not_writable`; omitted/blank values ignore defaults and
   preserve the current manager, signature/persona and whitelist. A cross-system
   collision returns `409 already_exists` without mutating manager/meta/whitelist.
+  The existing-address check also treats a surviving `address_workspace_binding`,
+  Host membership, or `domain_addr_meta` row as existing evidence: deleting
+  `system_domains` (and metadata) and re-registering cannot assign or replace a
+  manager through this endpoint (explicit manager -> 400; omitted -> managerless;
+  cross-system surviving binding/membership -> 409).
+- Profile writes are manager-free: `PUT /api/v1/admin/agent-meta/:email` and
+  persona/signature approval update only signature/persona (+updated_at) and
+  never write the manager column, so a stale read snapshot cannot roll back a
+  concurrent two-phase manager transfer. The PUT response reads the current row
+  after the update.
 - Platform recovery: `POST /api/v1/platform/agent-meta/:email/manager-recover`
   with `{"manager_address": "...", "reason": "..."}`, platform scope required.
   It updates manager + whitelist transactionally, cancels a stale pending
@@ -197,9 +222,20 @@ created for the first time, the address has a manager, and persona/signature
 are not both complete. Renewal, restore and remap never change the existing
 welcome state; owner release cancels a pending welcome.
 
+Automatic welcome uses the approved first-pull fallback: `welcome_ready` starts
+at 0, and only a successful pull/stream/ack whose claims cover the active
+address sets it to 1 (the enforcement gate marks it and wakes the worker). The
+worker ignores pending welcomes that are not ready, so a welcome cannot be
+delivered before the client has successfully presented the new workspace-binding
+claim. The manual `/api/v1/system/welcome` resend path is not gated by
+`welcome_ready` (it remains an explicit operator action).
+
 The activation handler wakes the background welcome worker after the binding
 commit (non-blocking); the worker also scans periodically. Claim is an atomic
-`pending -> sending` update with `welcome_at` fixed once. The worker uses the
+`pending -> sending` update with `welcome_at` fixed once and a `sending` lease
+(`welcome_lease_until`). A stale lease is reclaimed to `pending` without
+changing `welcome_at`, so a crash/restart cannot strand the row; release also
+cancels `sending` and the worker re-checks the row immediately before delivery. The worker uses the
 internal `deliver_welcome_internal` helper (no HTTP Principal), creates
 address-derived deterministic email IDs and Message-ID, and reuses records that
 already exist so a retry only fills missing records. Success marks `sent`;
