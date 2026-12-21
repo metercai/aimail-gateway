@@ -116,10 +116,12 @@ path = "/data"                            # data directory. DB → {path}/aimail
 
 [chain_anchor]
 # The ServiceDID is the sole runtime root for DB/Seal/Code/admin/system keys in
-# base Gateway, Advanced Gateway and Advanced/standalone. Configure an explicit
-# identity here, or leave this disabled/empty to let the gateway create a local
-# KeyVault under <storage>/service-identity-keys. Chain-owner connectivity is
-# only required when `enabled = true`.
+# base Gateway, Advanced Gateway and Advanced/standalone. A non-empty service_id
+# is required even when chain-owner is disabled: it is the stable self_id of the
+# managed ServiceDID state and is never inferred from the DID. Without an
+# explicit identity the gateway creates a local KeyVault under
+# <storage>/service-identity-keys. Chain-owner connectivity is only required
+# when `enabled = true`.
 #
 # When enabled, every identity field below (including service_did_key and
 # attestation_trust_root) is mandatory. The ServiceDID state is persisted as
@@ -138,7 +140,7 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # allow_auto_generate_password = false    # production: manage the 0600 password file explicitly
 # operator_key = "chain-account/..."      # chain-account sr25519 key id
 # participant_did_key = "participant-did/..." # participant-did/ or issuer-did/ ed25519 key id
-# service_id = "svc:base"                 # REQUIRED stable ServiceID for managed ServiceDID self-identity
+service_id = "svc:base"                   # REQUIRED stable ServiceID; replace per deployment
 # service_did_key = "service-did/..."     # explicit ServiceDID key; required when enabled
 # vc_storage_path = "/data/gateway-chain-vc" # chain-sdk VC wallet path (gateway does not store the VC body)
 # attestation_trust_root = "did:key:..."  # REQUIRED pinned chain-owner attestation signer
