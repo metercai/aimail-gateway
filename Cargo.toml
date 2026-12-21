@@ -85,8 +85,8 @@ aes-gcm = "0.10"
 base64 = "0.22"
 # M2 DID: verify the bind proof and hash the EmailBinding preimage.
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
-aimail-protocol = { git = "https://github.com/metercai/aimail", rev = "802eade5" }
-# Same did-sdk rev as aimail-protocol, so there is one keyvault-core in the graph.
+aimail-protocol = { git = "https://github.com/metercai/aimail", rev = "3a8fee6f72be52ccf35c6d20f8d16030037cfcc3" }
+# One did-sdk/keyvault-core in the graph: the aimail revision above and chain-sdk v0.5.0 both use did-sdk v0.6.0.
 chain-sdk = { git = "https://github.com/metercai/chain-sdk", tag = "v0.5.0" }
 hex = "0.4"
 secrecy = "0.10"
@@ -124,7 +124,7 @@ strip = true
 futures-executor = "0.3"
 ed25519-dalek = { version = "2", features = ["fast"] }
 bs58 = "0.5"
-centralized-chain-service = { git = "https://github.com/metercai/chain-owner", tag = "v0.4.0" }
-aimail-types = { git = "https://github.com/metercai/aimail", rev = "802eade5" }
+centralized-chain-service = { git = "https://github.com/metercai/chain-owner", rev = "6b32ac1b781a7211d3060b330837ce24ff9b033d" }
+aimail-types = { git = "https://github.com/metercai/aimail", rev = "3a8fee6f72be52ccf35c6d20f8d16030037cfcc3" }
 axum08 = { package = "axum", version = "0.8", features = ["tokio"] }
 tempfile = "3"
