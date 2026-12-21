@@ -148,9 +148,8 @@ impl ServiceIdentity {
             .map_err(|error| AppError::Config(format!("list ServiceDID identities: {error}")))?;
 
         let identity: SelfIdentity = if !configured_key.is_empty() {
-            // Pre-check the explicit key before adoption: `adopt_existing_keys`
-            // imports both namespaces, and a typo must not persist unrelated
-            // identities before failing.
+            // Pre-check the explicit key before adoption, so a typo cannot
+            // persist an unrelated identity before failing.
             let service_keys = vault
                 .list_keys(Some(KeyNamespace::ServiceDid))
                 .await
@@ -256,6 +255,14 @@ impl ServiceIdentity {
                 }
             }
         };
+        if identity.self_id != stable_service_id {
+            return Err(AppError::Config(format!(
+                "managed ServiceDID identity self_id {} does not match configured \
+                 chain_anchor.service_id {stable_service_id}; refusing to start with a \
+                 different stable service identity",
+                identity.self_id
+            )));
+        }
         if identity.state != SelfIdentityState::Active {
             return Err(AppError::Config(format!(
                 "ServiceDID {} is not active; refusing to use it as the runtime root",
@@ -703,6 +710,45 @@ mod tests {
             .expect("empty ServiceID must be rejected");
         assert!(
             error.to_string().contains("service_id"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_service_id_must_match_managed_self_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = file_config(temp.path());
+        config.chain_anchor.key_vault_path = temp.path().join("service-identity-keys");
+        config.chain_anchor.password_file = temp.path().join("service-identity-keyvault.password");
+        let first = ServiceIdentity::load(&config, true, RootDomain::Gateway)
+            .await
+            .expect("first ServiceDID");
+        let key_id = first.service_key.0.clone();
+
+        let mut other = config.clone();
+        other.chain_anchor.service_id = "service:other".into();
+        let error = ServiceIdentity::load(&other, true, RootDomain::Gateway)
+            .await
+            .err()
+            .expect("a different configured ServiceID must fail");
+        assert!(
+            error.to_string().contains("does not match"),
+            "unexpected error: {error}"
+        );
+
+        let mut explicit = config.clone();
+        explicit.chain_anchor.service_id = "service:other".into();
+        explicit.chain_anchor.key_vault_path = temp.path().join("service-identity-keys");
+        explicit.chain_anchor.password_file =
+            temp.path().join("service-identity-keyvault.password");
+        explicit.chain_anchor.password_env = "AIMAILGW_CHAIN_KEYSTORE_PASSWORD".into();
+        explicit.chain_anchor.service_did_key = key_id;
+        let error = ServiceIdentity::load(&explicit, true, RootDomain::Gateway)
+            .await
+            .err()
+            .expect("a configured key under another ServiceID must fail");
+        assert!(
+            error.to_string().contains("does not match"),
             "unexpected error: {error}"
         );
     }
