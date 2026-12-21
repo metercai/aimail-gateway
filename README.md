@@ -253,9 +253,12 @@ actor/target permission matrix is in [PERMISSIONS.md](./PERMISSIONS.md).
 ### ServiceDID and EmailBindingVC
 
 The ServiceDID is the sole runtime root: the DB, seal, activation-code, admin and
-system keys are all derived from it. With `[chain_anchor]` enabled, all of
-`controller_did`, `operator_key`, `participant_did_key`, `service_id`,
-`service_did_key` and `attestation_trust_root` are required. The managed identity
+system keys are all derived from it. A non-empty `[chain_anchor].service_id` is
+required to open the managed ServiceDID even when `[chain_anchor]` is disabled:
+it is the stable `self_id` of the local SelfIdentity and is never inferred from
+the DID. With `[chain_anchor]` enabled, all of `controller_did`, `operator_key`,
+`participant_did_key`, `service_id`, `service_did_key` and
+`attestation_trust_root` are required. The managed identity
 state is written to `<key_vault_path>/gateway-service.self-identity.json` (the
 `advanced-` prefix is used by Advanced); without an explicit chain-anchor vault
 it lives under `<storage>` with the fallback keystore at

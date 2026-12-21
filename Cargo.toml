@@ -87,7 +87,7 @@ base64 = "0.22"
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
 aimail-protocol = { git = "https://github.com/metercai/aimail", rev = "802eade5" }
 # Same did-sdk rev as aimail-protocol, so there is one keyvault-core in the graph.
-chain-sdk = { git = "https://github.com/metercai/chain-sdk", tag = "v0.4.0" }
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", tag = "v0.5.0" }
 hex = "0.4"
 secrecy = "0.10"
 sha2 = "0.10"

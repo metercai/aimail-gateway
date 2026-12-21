@@ -122,6 +122,14 @@ impl ServiceIdentity {
         let anchor = &config.chain_anchor;
         let (kv_config, data_dir) = key_vault_config(config, anchor, domain)?;
         let vault = load_key_vault(config, domain)?;
+        let stable_service_id = anchor.service_id.trim();
+        if stable_service_id.is_empty() {
+            return Err(AppError::Config(
+                "chain_anchor.service_id is required to open the managed ServiceDID self-identity; \
+                 a stable ServiceID is required and there is no ID=DID fallback"
+                    .into(),
+            ));
+        }
 
         let (service_state, issuer_state) = identity_state_stores(&kv_config, &data_dir, domain)?;
         let manager = LocalServiceIdentity::open(vault.clone(), service_state, issuer_state)
@@ -165,10 +173,20 @@ impl ServiceIdentity {
                 })?;
             if found.is_none() {
                 // Explicit adoption for pre-state-store installations. Never
-                // generate when the operator configured an exact identity.
-                manager.adopt_existing_keys().await.map_err(|error| {
-                    AppError::Config(format!("adopt existing service identity keys: {error}"))
-                })?;
+                // generate when the operator configured an exact identity, and
+                // never infer a stable ServiceID from the DID.
+                manager
+                    .adopt_service_did_key(
+                        stable_service_id,
+                        &KeyId(configured_key.to_string()),
+                        Some(domain.generated_name()),
+                    )
+                    .await
+                    .map_err(|error| {
+                        AppError::Config(format!(
+                            "adopt configured ServiceDID key under ServiceID {stable_service_id}: {error}"
+                        ))
+                    })?;
                 found = manager
                     .find_active_service_did(configured_key)
                     .await
@@ -230,7 +248,7 @@ impl ServiceIdentity {
                         )));
                     }
                     manager
-                        .generate_service_did(Some(domain.generated_name()))
+                        .generate_service_did(stable_service_id, Some(domain.generated_name()))
                         .await
                         .map_err(|error| {
                             AppError::Internal(format!("generate ServiceDID: {error}"))
@@ -293,7 +311,7 @@ impl ServiceIdentity {
             issuer_did,
             operator_key,
             operator_ss58,
-            service_id: anchor.service_id.trim().to_string(),
+            service_id: stable_service_id.to_string(),
             domain,
         })
     }
@@ -540,6 +558,7 @@ mod tests {
     async fn runtime_keys_are_stable_and_domain_separated() {
         let mut config = Config::default();
         config.chain_anchor.key_vault_scheme = "memory-keystore".into();
+        config.chain_anchor.service_id = "service:test".into();
         let gateway = ServiceIdentity::load(&config, true, RootDomain::Gateway)
             .await
             .expect("gateway ServiceDID");
@@ -576,6 +595,7 @@ mod tests {
     fn file_config(root: &std::path::Path) -> Config {
         let mut config = Config::default();
         config.storage.path = root.to_path_buf();
+        config.chain_anchor.service_id = "service:test".into();
         config
     }
 
@@ -655,6 +675,7 @@ mod tests {
         let password_file = temp.path().join("service-identity-keyvault.password");
         let mut explicit = Config::default();
         explicit.storage.path = temp.path().to_path_buf();
+        explicit.chain_anchor.service_id = "service:test".into();
         explicit.chain_anchor.service_did_key = key_id.clone();
         explicit.chain_anchor.key_vault_path = key_vault_path.clone();
         explicit.chain_anchor.password_file = password_file;
@@ -672,11 +693,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_service_id_cannot_open_a_managed_service_did() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = file_config(temp.path());
+        config.chain_anchor.service_id.clear();
+        let error = ServiceIdentity::load(&config, true, RootDomain::Gateway)
+            .await
+            .err()
+            .expect("empty ServiceID must be rejected");
+        assert!(
+            error.to_string().contains("service_id"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn configured_missing_service_key_does_not_generate() {
         let temp = tempfile::tempdir().expect("tempdir");
         let key_vault_path = temp.path().join("keys");
         let mut explicit = Config::default();
         explicit.storage.path = temp.path().to_path_buf();
+        explicit.chain_anchor.service_id = "service:test".into();
         explicit.chain_anchor.service_did_key = "service-did/missing".into();
         explicit.chain_anchor.key_vault_path = key_vault_path;
         explicit.chain_anchor.password_file = temp.path().join("password");

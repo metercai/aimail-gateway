@@ -236,8 +236,10 @@ base 只保留启动自举的 admin/system key、自身轮换（`POST /api/v1/ke
 ### ServiceDID 与 EmailBindingVC
 
 ServiceDID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 与 system key 都由它派生。
-开启 `[chain_anchor]` 时，`controller_did`、`operator_key`、`participant_did_key`、
-`service_id`、`service_did_key` 与 `attestation_trust_root` 均为必填。托管身份状态写入
+即使 `[chain_anchor]` 未开启，托管 ServiceDID 也要求非空的 `[chain_anchor].service_id`；
+它是本地 SelfIdentity 的稳定 `self_id`，绝不会从 DID 反推。开启 `[chain_anchor]` 时，
+`controller_did`、`operator_key`、`participant_did_key`、`service_id`、`service_did_key`
+与 `attestation_trust_root` 均为必填。托管身份状态写入
 `<key_vault_path>/gateway-service.self-identity.json`（Advanced 使用 `advanced-` 前缀）；
 未显式配置 chain-anchor KeyVault 时，状态与回退 KeyVault 位于 `<storage>` 下的
 `service-identity-keys/`。state 文件是 0600 元数据，信任根仍是 KeyVault。状态丢失但
