@@ -36,6 +36,8 @@ pub struct EnvFactory {
     anchor_client: Option<Arc<dyn crate::core::anchor::AnchorSource>>,
     /// M3 fresh-install: require DID auth and reject legacy API-key/HMAC requests.
     m3_fresh_install: bool,
+    /// Gateway process Host authority, when this process runs a Host main/context.
+    host_authority: Option<Arc<crate::core::host_authority::HostAuthority>>,
 }
 
 impl EnvFactory {
@@ -228,6 +230,7 @@ impl EnvFactory {
             webhook_allow_private: false,
             anchor_client: None,
             m3_fresh_install: false,
+            host_authority: None,
         }
     }
 
@@ -267,6 +270,20 @@ impl EnvFactory {
     /// Set M3 fresh-install mode.
     pub fn set_m3_fresh_install(&mut self, fresh: bool) {
         self.m3_fresh_install = fresh;
+    }
+
+    /// Attach the Gateway process Host authority.
+    pub fn set_host_authority(
+        &mut self,
+        authority: Arc<crate::core::host_authority::HostAuthority>,
+    ) {
+        self.host_authority = Some(authority);
+    }
+
+    /// Gateway process Host authority, when configured.
+    #[must_use]
+    pub fn host_authority(&self) -> Option<Arc<crate::core::host_authority::HostAuthority>> {
+        self.host_authority.clone()
     }
 
     /// Access the board registry (RCPT substantive check).

@@ -1,17 +1,19 @@
 //! M3.1 address attribution and `DID-Auth-Results` generation.
 //!
 //! The gateway verifies the sender's DID signature, resolves the claimed anchor through chain-sdk,
-//! and compares the anchor payload with the `EmailBinding` preimage for the sender address. The
-//! result string is advisory: the receiving SDK always performs its own selfcheck and never treats
-//! the gateway's `integrity` as authoritative.
+//! and validates the EmailBinding type-level claim through did-sdk for the sender address. The result
+//! string is advisory: the receiving SDK always performs its own selfcheck and never treats the
+//! gateway's `integrity` as authoritative.
 
-use aimail_protocol::anchor::{email_binding_preimage, payload_hash};
 use aimail_protocol::mail::{
     anchor_id_from_vc, canonical_from, content_v1_hash, parse_header, signing_preimage,
     AttachmentDigest, ContentProjection, SigningObject,
 };
 use aimail_protocol::recipient_hash;
 use aimail_protocol::sealed::{sealed_outer_content_v1, SealedEnvelope};
+use chain_sdk::did_sdk::anchor_claim::{
+    verify_anchor_type_claim, AnchorClaimContext, AnchorClaimError,
+};
 use chain_sdk::ChainSdkError;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -196,34 +198,33 @@ pub async fn evaluate_payload_with_evidence(
             None,
         ));
     }
-    if anchor.anchor_type != chain_sdk::AnchorType::EmailBinding {
-        return Some(compose(
+    match verify_anchor_type_claim(
+        &anchor,
+        &AnchorClaimContext::EmailBinding {
+            did: &signature.did,
+            email: &from,
+        },
+    ) {
+        Ok(()) => Some(compose(mode, AddressOutcome::Verified, integrity, None)),
+        Err(AnchorClaimError::TypeMismatch { .. }) => Some(compose(
             mode,
             AddressOutcome::Failed("anchor_type_mismatch"),
             integrity,
             None,
-        ));
-    }
-    let binding = match email_binding_preimage(&signature.did, &from, &anchor.issuer_did) {
-        Ok(value) => value,
-        Err(_) => {
-            return Some(compose(
-                mode,
-                AddressOutcome::Failed("not_verifiable"),
-                integrity,
-                None,
-            ))
-        }
-    };
-    if payload_hash(&binding) != anchor.payload_hash {
-        return Some(compose(
+        )),
+        Err(AnchorClaimError::PayloadHashMismatch { .. }) => Some(compose(
             mode,
             AddressOutcome::Failed("anchor_hash_mismatch"),
             integrity,
             None,
-        ));
+        )),
+        Err(_) => Some(compose(
+            mode,
+            AddressOutcome::Failed("not_verifiable"),
+            integrity,
+            None,
+        )),
     }
-    Some(compose(mode, AddressOutcome::Verified, integrity, None))
 }
 
 fn normalize_addresses(items: &[String]) -> Vec<String> {
@@ -415,6 +416,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+    use aimail_protocol::anchor::{email_binding_preimage, payload_hash};
     use aimail_protocol::mail::{base64url_encode, render_header, DidSignature};
     use async_trait::async_trait;
     use chain_sdk::keyvault_core::crypto::{

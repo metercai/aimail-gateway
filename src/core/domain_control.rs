@@ -1,15 +1,19 @@
 //! M3.6 DomainControl DNS TXT verification.
 //!
-//! The authority is the DomainControl anchor in chain-owner; this module only performs the fresh
-//! `_email-verification.<domain>` TXT lookup and records the local check state.
+//! The authority is the DomainControl anchor in chain-owner; this module performs the fresh
+//! `_email-verification.<domain>` TXT lookup, records the local check state, and validates the
+//! anchor's type-level claim through did-sdk.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::anchor_claim::{
+    verify_anchor_type_claim, AnchorClaimContext, AnchorClaimError,
+};
 use hickory_resolver::{Name, TokioAsyncResolver};
 
 use crate::core::anchor::AnchorSource;
-use crate::core::storage::Database;
+use crate::core::storage::{Database, DomainControlRow};
 use chain_sdk::{AnchorSubject, AnchorType};
 
 /// Minimal TXT lookup port, injectable for tests.
@@ -56,30 +60,44 @@ pub async fn check_domain_control(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "domain_control_anchor_missing".to_string())?;
+    let (_records, ok) = resolve_domain_control_txt(db, resolver, &row).await?;
+    Ok(ok)
+}
+
+/// Resolve the expected TXT records and update the local DomainControl state/audit trail.
+async fn resolve_domain_control_txt(
+    db: &Database,
+    resolver: &dyn TxtResolver,
+    row: &DomainControlRow,
+) -> Result<(Vec<String>, bool), String> {
     let records = resolver.lookup(&row.txt_name).await;
     match records {
         Ok(records) => {
             let ok = expected_txt_present(&records, &row.txt_value);
-            db.set_domain_control_state(domain, ok, if ok { None } else { Some("txt_mismatch") })
-                .await
-                .map_err(|error| error.to_string())?;
+            db.set_domain_control_state(
+                &row.domain,
+                ok,
+                if ok { None } else { Some("txt_mismatch") },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             let _ = db
                 .record_domain_control_event(
-                    domain,
+                    &row.domain,
                     if ok { "verified" } else { "failed" },
                     Some(&row.anchor_id),
                     if ok { None } else { Some("txt_mismatch") },
                 )
                 .await;
-            Ok(ok)
+            Ok((records, ok))
         }
         Err(error) => {
-            db.set_domain_control_state(domain, false, Some(&error))
+            db.set_domain_control_state(&row.domain, false, Some(&error))
                 .await
                 .map_err(|db_error| db_error.to_string())?;
             let _ = db
                 .record_domain_control_event(
-                    domain,
+                    &row.domain,
                     "dns_error",
                     Some(&row.anchor_id),
                     Some(&error),
@@ -110,19 +128,15 @@ pub async fn require_domain_control(
     source: Option<&dyn AnchorSource>,
     domain: &str,
 ) -> Result<(), String> {
-    let _ = db
-        .get_domain_control(domain)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "domain_control_required".to_string())?;
-    if !check_domain_control(db, resolver, domain).await? {
-        return Err("domain_control_txt_mismatch".to_string());
-    }
     let row = db
         .get_domain_control(domain)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "domain_control_required".to_string())?;
+    let (txt_records, ok) = resolve_domain_control_txt(db, resolver, &row).await?;
+    if !ok {
+        return Err("domain_control_txt_mismatch".to_string());
+    }
     let source = source.ok_or_else(|| "domain_control_anchor_unavailable".to_string())?;
     let anchor = source
         .get_anchor(&row.anchor_id)
@@ -142,10 +156,27 @@ pub async fn require_domain_control(
     if !subject_ok {
         return Err("domain_control_anchor_subject_mismatch".to_string());
     }
-    let expected = aimail_protocol::anchor::domain_control_preimage(domain, &anchor.issuer_did)
-        .map_err(|error| error.to_string())?;
-    if anchor.payload_hash != aimail_protocol::anchor::payload_hash(&expected) {
-        return Err("domain_control_anchor_hash_mismatch".to_string());
+    if let Err(error) = verify_anchor_type_claim(
+        &anchor,
+        &AnchorClaimContext::DomainControl {
+            domain,
+            txt_records: &txt_records,
+        },
+    ) {
+        return Err(match error {
+            AnchorClaimError::PayloadHashMismatch { .. } => {
+                "domain_control_anchor_hash_mismatch".to_string()
+            }
+            AnchorClaimError::DomainControlTxtMissing
+            | AnchorClaimError::DomainControlTxtMismatch { .. } => {
+                "domain_control_txt_mismatch".to_string()
+            }
+            AnchorClaimError::TypeMismatch { .. } => "domain_control_anchor_invalid".to_string(),
+            AnchorClaimError::InvalidField {
+                field: "subject", ..
+            } => "domain_control_anchor_subject_mismatch".to_string(),
+            _ => "domain_control_anchor_invalid".to_string(),
+        });
     }
     Ok(())
 }
@@ -312,6 +343,13 @@ mod tests {
         require_domain_control(&db, &resolver, Some(&source), "example.com")
             .await
             .unwrap();
+        let mut bad_hash = anchor.clone();
+        bad_hash.payload_hash = "blake2b:aa".into();
+        let source = StaticAnchorSource(bad_hash);
+        let error = require_domain_control(&db, &resolver, Some(&source), "example.com")
+            .await
+            .unwrap_err();
+        assert_eq!(error, "domain_control_anchor_hash_mismatch");
         let mut bad = anchor;
         bad.revoked = true;
         let source = StaticAnchorSource(bad);

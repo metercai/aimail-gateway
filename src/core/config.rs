@@ -37,6 +37,32 @@ pub struct Config {
     /// M3 fresh-install policy.
     #[serde(default)]
     pub m3: M3Config,
+    /// Gateway process Host identity (main or child session) used for Host proofs.
+    #[serde(default)]
+    pub host: HostIdentityConfig,
+}
+
+/// How the Gateway Host main obtains its runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMode {
+    /// Open an already-initialized Host home. Missing/corrupt state fails closed.
+    #[default]
+    Open,
+    /// Explicit one-time initialization of an empty Host home. Fails if state or a seed exists.
+    Initialize,
+}
+
+/// `[host]` — Gateway process Host identity.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct HostIdentityConfig {
+    /// Whether this process runs a Host main/context.
+    pub enabled: bool,
+    /// Explicit existing host home. Never auto-created or inferred.
+    pub home: PathBuf,
+    /// Explicit open/initialize mode.
+    pub mode: HostMode,
 }
 
 /// M3 fresh-install policy.
@@ -627,6 +653,9 @@ impl Config {
                 "m3.fresh_install requires [chain_anchor] enabled (no M2 local anchor authority)"
                     .to_string(),
             );
+        }
+        if self.host.enabled && self.host.home.as_os_str().is_empty() {
+            errors.push("host.home is required when [host].enabled = true".to_string());
         }
         if self.chain_anchor.enabled {
             for (field, value) in [
@@ -1301,5 +1330,28 @@ mod tests {
         if let Err(error) = config.validate() {
             panic!("unexpected config error: {error}");
         }
+    }
+
+    #[test]
+    fn host_identity_requires_home_and_parses_explicit_mode() {
+        let mut config = Config::default();
+        config.smtp.hostname = Some("gw.example.com".into());
+        config.host.enabled = true;
+        assert!(config.validate().is_err());
+        config.host.home = PathBuf::from("/tmp/gateway-host-home");
+        config.host.mode = HostMode::Initialize;
+        config.validate().expect("host config with explicit home");
+
+        let parsed: Config = toml::from_str(
+            r#"
+[host]
+enabled = true
+home = "/tmp/gateway-host-home"
+mode = "open"
+"#,
+        )
+        .expect("parse [host]");
+        assert!(parsed.host.enabled);
+        assert_eq!(parsed.host.mode, HostMode::Open);
     }
 }

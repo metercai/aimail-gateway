@@ -1,4 +1,5 @@
 pub mod activation;
+pub mod address_host_binding;
 pub mod agent_setup;
 pub mod auth;
 pub mod bindings;
@@ -8,6 +9,7 @@ pub mod did_request;
 pub mod domain_control;
 pub mod email_verify;
 pub mod files;
+pub mod host_identity;
 pub mod http;
 pub mod monitor;
 pub mod outbound;

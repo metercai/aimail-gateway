@@ -11,6 +11,7 @@ pub mod domain_control;
 pub mod email;
 pub mod errors;
 pub mod factory;
+pub mod host_authority;
 pub mod http_guard;
 pub mod mime_guard;
 pub mod pending_notifier;

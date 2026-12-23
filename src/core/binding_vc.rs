@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::anchor_claim::{verify_anchor_type_claim, AnchorClaimContext};
 use chain_sdk::did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, SignatureRequest, SignatureResponse,
     VcIssueRequest, VpRequest, VpResponse,
@@ -98,15 +99,18 @@ impl EmailBindingVcIssuer {
         if anchor.valid_until != 0 && now >= anchor.valid_until {
             return Err(ChainSdkError::AnchorExpired(anchor_id.to_string()));
         }
-        let preimage =
-            crate::core::did::email_binding_preimage(subject_did, &normalized_email, &self.issuer)
-                .map_err(ChainSdkError::InvalidArgument)?;
-        let expected_payload_hash = crate::core::did::payload_hash(&preimage);
-        if anchor.payload_hash != expected_payload_hash {
-            return Err(ChainSdkError::InvalidArgument(format!(
-                "anchor {anchor_id} payload does not match the EmailBinding preimage"
-            )));
-        }
+        verify_anchor_type_claim(
+            &anchor,
+            &AnchorClaimContext::EmailBinding {
+                did: subject_did,
+                email: &normalized_email,
+            },
+        )
+        .map_err(|error| {
+            ChainSdkError::InvalidArgument(format!(
+                "anchor {anchor_id} EmailBinding claim is invalid: {error}"
+            ))
+        })?;
 
         let expiration_date = (anchor.valid_until != 0).then(|| rfc3339_utc(anchor.valid_until));
         let credential_subject = serde_json::json!({

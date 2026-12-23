@@ -294,6 +294,29 @@ API can no longer change the manager. See
 [docs/address-workspace-binding.md](./docs/address-workspace-binding.md) for
 the schemas, signed preimages, endpoints and the welcome worker contract.
 
+### Host identity proxy
+
+The gateway proxies `HostIdentityAnchor` writes and chain-owner `HostIdentityStatus` currentness
+queries through chain-sdk. On that client-Host path it does not verify or sign the client Host's
+evidence. See [HOST-IDENTITY-PROXY.md](./HOST-IDENTITY-PROXY.md) for authentication, trust-boundary
+and error semantics.
+
+### Gateway Host identity
+
+The Gateway process itself can open a Host main from the explicit `[host]` configuration and
+serves `GET /api/v1/address-authority` for its Address-authority issuer and `issuer_host`
+metadata. It can issue Address PrincipalHostBindings through the authenticated
+`/api/v1/address-host-bindings/offer` and `/api/v1/address-host-bindings` endpoints and serves
+their public authority status at `/api/v1/address-host-bindings/:binding_hash/status`; a
+platform-admin can revoke one claims hash at
+`POST /api/v1/admin/address-host-bindings/:binding_hash/revoke`. A platform-admin can also
+enroll the Gateway's own Host as its Service via
+`POST /api/v1/admin/host-identity/anchor`, which requests a chain-owner Service HostBinding,
+accepts it with the Gateway HostContext, verifies the authority proof and registers the initial
+HostIdentityAnchor. See
+[HOST-AUTHORITY.md](./HOST-AUTHORITY.md) for configuration, lifecycle, trust boundary and current
+limits.
+
 ### Environment Variable Overrides
 
 The following environment variables override the matching settings. Precedence: built-in defaults < `config.toml` < environment variables (handy for container/CI deployments where you'd rather not edit the config file):

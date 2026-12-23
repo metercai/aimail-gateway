@@ -21,6 +21,9 @@ path = "src/lib.rs"
 
 [features]
 default = []
+# Forward did-sdk's test-injected Host fingerprint providers and seed store for
+# Gateway tests/development adapters. Never enable this in production builds.
+test-host-provider = ["chain-sdk/test-host-provider"]
 # Opt-in database-at-rest encryption (SQLCipher). It pulls a vendored OpenSSL
 # into the build, which the default musl/static release deliberately avoids:
 #
@@ -85,9 +88,10 @@ aes-gcm = "0.10"
 base64 = "0.22"
 # M2 DID: verify the bind proof and hash the EmailBinding preimage.
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
-aimail-protocol = { git = "https://github.com/metercai/aimail", rev = "4bf9470f514085e242e926646ef147141e42c5e2" }
-# One did-sdk/keyvault-core in the graph: the aimail revision above and chain-sdk v0.5.1 both use did-sdk v0.6.0.
-chain-sdk = { git = "https://github.com/metercai/chain-sdk", tag = "v0.5.1" }
+# Temporary development/CI pin for the unreleased host-centric API; release builds pin tags.
+aimail-protocol = { git = "https://github.com/metercai/aimail", branch = "main" }
+# One did-sdk/keyvault-core in the graph: aimail and chain-sdk both follow did-sdk main during development.
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "main" }
 hex = "0.4"
 secrecy = "0.10"
 sha2 = "0.10"
@@ -124,7 +128,7 @@ strip = true
 futures-executor = "0.3"
 ed25519-dalek = { version = "2", features = ["fast"] }
 bs58 = "0.5"
-centralized-chain-service = { git = "https://github.com/metercai/chain-owner", tag = "v0.5.1" }
-aimail-types = { git = "https://github.com/metercai/aimail", rev = "4bf9470f514085e242e926646ef147141e42c5e2" }
+centralized-chain-service = { git = "https://github.com/metercai/chain-owner", branch = "main" }
+aimail-types = { git = "https://github.com/metercai/aimail", branch = "main" }
 axum08 = { package = "axum", version = "0.8", features = ["tokio"] }
 tempfile = "3"

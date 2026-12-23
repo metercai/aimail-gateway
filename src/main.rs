@@ -4,6 +4,7 @@ mod server;
 
 use clap::Parser;
 use std::fs;
+use std::sync::Arc;
 
 use aimail_base::core::cli::daemon;
 use aimail_base::core::cli::{cmd_status, cmd_stop, init_tracing, Cli, Commands};
@@ -77,12 +78,14 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
     // (base Gateway, Advanced Gateway, Advanced/standalone). It must be loaded
     // before the database is opened: DB, Seal, Code, admin and system keys are
     // all derived from it.
-    let service_identity = aimail_base::core::service_identity::ServiceIdentity::load(
-        &config,
-        true,
-        aimail_base::core::service_identity::RootDomain::Gateway,
-    )
-    .await?;
+    let service_identity = Arc::new(
+        aimail_base::core::service_identity::ServiceIdentity::load(
+            &config,
+            true,
+            aimail_base::core::service_identity::RootDomain::Gateway,
+        )
+        .await?,
+    );
     tracing::info!(
         operation = "service_identity_loaded",
         service_did = %service_identity.service_did,
@@ -90,6 +93,21 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         "ServiceDID runtime root loaded"
     );
     let root_keys = service_identity.derive_runtime_keys().await?;
+    let host_authority = aimail_base::core::host_authority::HostAuthority::from_config(
+        &config.host,
+        service_identity.clone(),
+    )
+    .await?;
+    if let Some(authority) = &host_authority {
+        tracing::info!(
+            operation = "host_identity_loaded",
+            host_id = %authority.host_context().host_id(),
+            generation = authority.host_context().current_generation(),
+            mode = ?config.host.mode,
+            address_authority = authority.address_issuer_did().is_some(),
+            "Gateway Host identity loaded"
+        );
+    }
     // Seal is a ServiceDID leaf. Initialise it before provisioning credentials.
     aimail_base::core::api::seal::init_key(root_keys.seal_key);
 
@@ -134,7 +152,8 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         db_path,
         db_key.as_deref(),
         Some(service_identity.service_did.clone()),
-    )?;
+    )?
+    .with_host_authority(host_authority);
     let _ = server.base_key.set(root_keys.code_key);
 
     // Provision admin/system API Bearer leaves from the ServiceDID root.

@@ -8,6 +8,7 @@ use tracing::info;
 
 use aimail_base::core::config::Config;
 use aimail_base::core::errors::AppResult;
+use aimail_base::core::host_authority::HostAuthority;
 use aimail_base::core::storage::Database;
 
 use aimail_base::core::api::http::create_router;
@@ -24,6 +25,8 @@ pub struct Server {
     /// ServiceDID loaded before the database was opened. Passed to the anchor
     /// source so it does not have to reopen/bootstrap the identity.
     service_did: Option<String>,
+    /// Gateway process Host authority, when `[host].enabled` is configured.
+    host_authority: Option<Arc<HostAuthority>>,
 }
 
 impl Server {
@@ -55,7 +58,15 @@ impl Server {
             metrics,
             base_key: std::sync::OnceLock::new(),
             service_did,
+            host_authority: None,
         })
+    }
+
+    /// Attach the Gateway process Host authority opened by the startup path.
+    #[must_use]
+    pub fn with_host_authority(mut self, authority: Option<Arc<HostAuthority>>) -> Self {
+        self.host_authority = authority;
+        self
     }
 
     /// Return a shared reference to the underlying database.
@@ -141,6 +152,7 @@ impl Server {
         let metrics = self.metrics;
         let config = self.config;
         let service_did = self.service_did;
+        let host_authority = self.host_authority;
 
         let endpoint = aimail_base::core::server::api_endpoint_url(&config);
         info!(%endpoint, "HTTP API endpoint");
@@ -175,6 +187,9 @@ impl Server {
             );
         if let Some(client) = &anchor_client {
             factories = factories.with_anchor_client(client.clone());
+        }
+        if let Some(authority) = host_authority {
+            factories = factories.with_host_authority(authority);
         }
         factories = factories.with_fresh_install(config.m3.fresh_install);
         let extensions = Arc::new(aimail_base::core::strategy::ExtensionProviders::base());

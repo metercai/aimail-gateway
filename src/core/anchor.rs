@@ -9,9 +9,11 @@ use crate::core::binding_vc::EmailBindingVcIssuer;
 use async_trait::async_trait;
 use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
-    AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor, ChainSdk,
-    ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys,
-    ParticipantConfig, SdkRole, VerifiableCredential,
+    AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor,
+    AttestedHostIdentityStatus, ChainSdk, ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig,
+    HostBindingClaims, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration,
+    KeyVaultConfig, KeyVaultKeys, ParticipantConfig, PrincipalHostBinding, SdkRole,
+    VerifiableCredential,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -66,6 +68,55 @@ pub trait AnchorSource: Send + Sync {
         let _ = (subject, anchor_type);
         Err(ChainSdkError::InvalidArgument(
             "anchor source does not implement subject-scoped listing".into(),
+        ))
+    }
+
+    /// Proxy a Host-signed HostIdentityAnchor write to chain-owner.
+    ///
+    /// The gateway authenticates the caller separately; this method forwards the exact body.
+    async fn register_host_identity_anchor(
+        &self,
+        anchor: &HostIdentityAnchor,
+    ) -> Result<HostIdentityAnchorRegistration, ChainSdkError> {
+        let _ = anchor;
+        Err(ChainSdkError::Unsupported(
+            "register_host_identity_anchor".into(),
+        ))
+    }
+
+    /// Proxy a fresh chain-owner Host currentness status request.
+    async fn get_host_identity_status(
+        &self,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedHostIdentityStatus, ChainSdkError> {
+        let _ = (host_id, nonce);
+        Err(ChainSdkError::Unsupported(
+            "get_host_identity_status".into(),
+        ))
+    }
+
+    /// Ask chain-owner for proposed Service HostBinding claims.
+    async fn offer_service_host_binding(
+        &self,
+        _service_id: &str,
+        _host_id: &str,
+        _initial_host_key_binding_hash: &str,
+        _initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "offer_service_host_binding".into(),
+        ))
+    }
+
+    /// Submit Host-accepted Service HostBinding claims for authority signing.
+    async fn issue_service_host_binding(
+        &self,
+        _claims: &HostBindingClaims,
+        _host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "issue_service_host_binding".into(),
         ))
     }
 
@@ -279,6 +330,48 @@ impl AnchorSource for ChainSdkAnchorClient {
         anchor_type: Option<AnchorType>,
     ) -> Result<Vec<AnchorSummary>, ChainSdkError> {
         self.sdk.list_anchors_by_subject(subject, anchor_type).await
+    }
+
+    async fn register_host_identity_anchor(
+        &self,
+        anchor: &HostIdentityAnchor,
+    ) -> Result<HostIdentityAnchorRegistration, ChainSdkError> {
+        self.sdk.register_host_identity_anchor(anchor).await
+    }
+
+    async fn get_host_identity_status(
+        &self,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedHostIdentityStatus, ChainSdkError> {
+        self.sdk.get_host_identity_status(host_id, nonce).await
+    }
+
+    async fn offer_service_host_binding(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainSdkError> {
+        self.sdk
+            .offer_service_host_binding(
+                service_id,
+                host_id,
+                initial_host_key_binding_hash,
+                initial_hkb_generation,
+            )
+            .await
+    }
+
+    async fn issue_service_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainSdkError> {
+        self.sdk
+            .issue_service_host_binding(claims, host_acceptance)
+            .await
     }
 
     async fn issue_email_binding_vc(

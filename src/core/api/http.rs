@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::core::errors::AppError;
 use tracing::{info, warn};
 
+use crate::core::api::address_host_binding::{
+    get_address_host_binding_status, issue_address_host_binding, offer_address_host_binding,
+    revoke_address_host_binding_admin,
+};
 use crate::core::api::auth::{
     auth_layer, check_whitelist_access, is_admin_scope, is_agent_admin_scope, is_agent_scope,
     is_platform_admin_scope, is_system_admin_scope, require_domain_match, require_scope_any,
@@ -30,6 +34,10 @@ use crate::core::api::domain_control::{
     get_domain_control, reissue_domain_control, revoke_domain_control, verify_domain_control,
 };
 use crate::core::api::files::{download_attachment, upload_attachment};
+use crate::core::api::host_identity::{
+    enroll_gateway_host_identity, get_address_authority, get_host_identity_status,
+    register_host_identity_anchor,
+};
 use crate::core::api::monitor::health_check;
 use crate::core::api::send::send_email;
 use crate::core::api::types::*;
@@ -98,6 +106,26 @@ pub fn create_router(
         .route(
             "/api/v1/did/key-encryption/revoke",
             post(crate::core::api::did::revoke_key_encryption),
+        )
+        .route(
+            "/api/v1/host-identity-anchors",
+            post(register_host_identity_anchor),
+        )
+        .route(
+            "/api/v1/address-host-bindings/offer",
+            post(offer_address_host_binding),
+        )
+        .route(
+            "/api/v1/address-host-bindings",
+            post(issue_address_host_binding),
+        )
+        .route(
+            "/api/v1/admin/address-host-bindings/:binding_hash/revoke",
+            post(revoke_address_host_binding_admin),
+        )
+        .route(
+            "/api/v1/admin/host-identity/anchor",
+            post(enroll_gateway_host_identity),
         )
         // Attachments
         .route("/api/v1/upload", post(upload_attachment))
@@ -220,6 +248,15 @@ pub fn create_router(
             "/api/v1/did/anchor/:anchor_id",
             get(crate::core::api::did::get_did_anchor),
         )
+        .route(
+            "/api/v1/hosts/:host_id/identity-status",
+            get(get_host_identity_status),
+        )
+        .route(
+            "/api/v1/address-host-bindings/:binding_hash/status",
+            get(get_address_host_binding_status),
+        )
+        .route("/api/v1/address-authority", get(get_address_authority))
         .route(
             "/api/v1/did/keys/:address",
             get(crate::core::api::did::list_key_encryption_anchors),
@@ -4869,7 +4906,8 @@ mod tests {
     #[allow(unused_imports)]
     use super::*;
 
-    const TEST_HOST: &str = "host_1111111111111111111111111111111111111111111111111111111111111111";
+    pub(crate) const TEST_HOST: &str =
+        "host_1111111111111111111111111111111111111111111111111111111111111111";
 
     // ─── P3-8: domain response meta enrichment ───
 
@@ -4954,7 +4992,7 @@ mod tests {
     }
 
     /// DB + HTTP state + router over a throwaway DB directory.
-    async fn probe_fixture(
+    pub(crate) async fn probe_fixture(
         tag: &str,
     ) -> (
         Arc<Database>,
@@ -5683,7 +5721,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    fn probe_router(state: &HttpState) -> Router {
+    pub(crate) fn probe_router(state: &HttpState) -> Router {
         let hook: Arc<dyn RouterHook> = Arc::new(BaseRouterHook(state.clone()));
         create_router(state.clone(), hook, None, None, None, None)
     }
@@ -5844,7 +5882,7 @@ mod tests {
     }
 
     /// POST round-trip with a v1 signature (same as signed_put, POST verb).
-    async fn signed_post(
+    pub(crate) async fn signed_post(
         router: Router,
         raw_key: &str,
         identity: &str,
@@ -7711,10 +7749,18 @@ mod workspace_binding_enforcement_tests {
     //! The pull gate requires a claim, an active/unexpired AddressWorkspaceBinding whose holder
     //! equals the membership host_id, and a claim matching that binding's digest.
     use super::enforce_workspace_binding;
+    use super::tests::{probe_fixture, probe_router, signed_post, TEST_HOST};
+    use crate::core::api::seal::store_hash;
     use crate::core::storage::Database;
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use chain_sdk::did_sdk::host::{
+        HostBindingAuthorityProof, HostBindingClaims, HostBindingState, HostExecutionProof,
+        HostRef, PrincipalHostBinding,
+    };
+    use std::sync::Arc;
 
     const HOST: &str = "host_1111111111111111111111111111111111111111111111111111111111111111";
+    const VALID_DID_KEY: &str = "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S";
 
     fn temp_db() -> Database {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -7728,6 +7774,52 @@ mod workspace_binding_enforcement_tests {
 
     fn hash(c: char) -> String {
         std::iter::repeat_n(c, 64).collect()
+    }
+
+    fn test_initial_address_host_binding(email: &str) -> PrincipalHostBinding {
+        let hash = format!("blake2b:{}", "1".repeat(64));
+        let claims = HostBindingClaims {
+            issuer: VALID_DID_KEY.into(),
+            subject_kind: "address".into(),
+            subject_id: email.into(),
+            host_id: TEST_HOST.into(),
+            role: None,
+            scope: None,
+            workspace: None,
+            valid_from: 100,
+            valid_until: None,
+            binding_state: HostBindingState::Active,
+            initial_host_key_binding_hash: hash.clone(),
+            initial_hkb_generation: 1,
+            issuer_host: HostRef {
+                host_id: TEST_HOST.into(),
+                host_did: VALID_DID_KEY.into(),
+                host_key_binding_hash: hash.clone(),
+                generation: 1,
+            },
+        };
+        let proof = HostExecutionProof {
+            profile: "host.execution-proof/v1".into(),
+            purpose: "host.principal-binding.issue".into(),
+            payload_hash: hash.clone(),
+            host_id: TEST_HOST.into(),
+            host_did: VALID_DID_KEY.into(),
+            host_key_binding_hash: hash,
+            generation: 1,
+            issued_at: 100,
+            nonce: "0".repeat(64),
+            signature: vec![0u8; 64],
+        };
+        PrincipalHostBinding {
+            profile: "host.principal-binding/v1".into(),
+            claims,
+            authority_proof: HostBindingAuthorityProof {
+                scheme: "test".into(),
+                data: serde_json::json!({"allow": true}),
+            },
+            issuer_host_proof: proof.clone(),
+            host_acceptance: proof,
+        }
     }
 
     fn claims(pairs: &[(&str, String)]) -> HeaderMap {
@@ -8034,5 +8126,914 @@ mod workspace_binding_enforcement_tests {
             1,
             "the worker can now deliver the welcome"
         );
+    }
+
+    struct HostIdentityProxySource {
+        registration: chain_sdk::HostIdentityAnchorRegistration,
+        status: chain_sdk::AttestedHostIdentityStatus,
+        seen_anchor: std::sync::Mutex<Option<chain_sdk::HostIdentityAnchor>>,
+        seen_status: std::sync::Mutex<Option<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::core::anchor::AnchorSource for HostIdentityProxySource {
+        fn participant_did(&self) -> &str {
+            "did:key:test"
+        }
+
+        async fn create_anchor(
+            &self,
+            _anchor_type: chain_sdk::AnchorType,
+            _payload_hash: &str,
+            _valid_until: u64,
+            _options: chain_sdk::AnchorCreateOptions,
+        ) -> Result<String, chain_sdk::ChainSdkError> {
+            Err(chain_sdk::ChainSdkError::Unsupported("test".into()))
+        }
+
+        async fn get_anchor(
+            &self,
+            _anchor_id: &str,
+        ) -> Result<chain_sdk::AnchorRecord, chain_sdk::ChainSdkError> {
+            Err(chain_sdk::ChainSdkError::Unsupported("test".into()))
+        }
+
+        async fn get_anchor_attested(
+            &self,
+            _anchor_id: &str,
+            _nonce: &str,
+        ) -> Result<chain_sdk::AttestedAnchor, chain_sdk::ChainSdkError> {
+            Err(chain_sdk::ChainSdkError::Unsupported("test".into()))
+        }
+
+        async fn register_host_identity_anchor(
+            &self,
+            anchor: &chain_sdk::HostIdentityAnchor,
+        ) -> Result<chain_sdk::HostIdentityAnchorRegistration, chain_sdk::ChainSdkError> {
+            *self.seen_anchor.lock().unwrap() = Some(anchor.clone());
+            Ok(self.registration.clone())
+        }
+
+        async fn get_host_identity_status(
+            &self,
+            host_id: &str,
+            nonce: &str,
+        ) -> Result<chain_sdk::AttestedHostIdentityStatus, chain_sdk::ChainSdkError> {
+            *self.seen_status.lock().unwrap() = Some((host_id.to_string(), nonce.to_string()));
+            Ok(self.status.clone())
+        }
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    struct GatewayHostBindingEnrollmentSource {
+        authority_host: chain_sdk::HostContext,
+        authority_seed: [u8; 32],
+        authority_issuer_did: String,
+        service_id: String,
+        registration: chain_sdk::HostIdentityAnchorRegistration,
+        seen_anchor: std::sync::Mutex<Option<chain_sdk::HostIdentityAnchor>>,
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    #[async_trait::async_trait]
+    impl crate::core::anchor::AnchorSource for GatewayHostBindingEnrollmentSource {
+        fn participant_did(&self) -> &str {
+            &self.authority_issuer_did
+        }
+
+        fn service_id(&self) -> Option<&str> {
+            Some(&self.service_id)
+        }
+
+        async fn create_anchor(
+            &self,
+            _anchor_type: chain_sdk::AnchorType,
+            _payload_hash: &str,
+            _valid_until: u64,
+            _options: chain_sdk::AnchorCreateOptions,
+        ) -> Result<String, chain_sdk::ChainSdkError> {
+            Err(chain_sdk::ChainSdkError::Unsupported("test".into()))
+        }
+
+        async fn get_anchor(
+            &self,
+            _anchor_id: &str,
+        ) -> Result<chain_sdk::AnchorRecord, chain_sdk::ChainSdkError> {
+            Err(chain_sdk::ChainSdkError::Unsupported("test".into()))
+        }
+
+        async fn get_anchor_attested(
+            &self,
+            _anchor_id: &str,
+            _nonce: &str,
+        ) -> Result<chain_sdk::AttestedAnchor, chain_sdk::ChainSdkError> {
+            Err(chain_sdk::ChainSdkError::Unsupported("test".into()))
+        }
+
+        async fn offer_service_host_binding(
+            &self,
+            service_id: &str,
+            host_id: &str,
+            initial_host_key_binding_hash: &str,
+            initial_hkb_generation: u64,
+        ) -> Result<HostBindingClaims, chain_sdk::ChainSdkError> {
+            Ok(HostBindingClaims {
+                issuer: self.authority_issuer_did.clone(),
+                subject_kind: "service".into(),
+                subject_id: service_id.to_string(),
+                host_id: host_id.to_string(),
+                role: None,
+                scope: None,
+                workspace: None,
+                valid_from: chrono::Utc::now().timestamp().max(0) as u64,
+                valid_until: None,
+                binding_state: HostBindingState::Active,
+                initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
+                initial_hkb_generation,
+                issuer_host: self.authority_host.host_ref(),
+            })
+        }
+
+        async fn issue_service_host_binding(
+            &self,
+            claims: &HostBindingClaims,
+            host_acceptance: &HostExecutionProof,
+        ) -> Result<PrincipalHostBinding, chain_sdk::ChainSdkError> {
+            let claims_input = claims
+                .signing_input()
+                .map_err(|error| chain_sdk::ChainSdkError::InvalidArgument(error.to_string()))?;
+            let issuer_host_proof = self
+                .authority_host
+                .sign_execution(
+                    chain_sdk::did_sdk::host::HOST_BINDING_ISSUE_PURPOSE,
+                    &claims_input,
+                )
+                .map_err(|error| chain_sdk::ChainSdkError::SigningFailed(error.to_string()))?;
+            let signature = chain_sdk::keyvault_core::crypto::ed25519::sign_with_seed(
+                &self.authority_seed,
+                &claims_input,
+            );
+            Ok(PrincipalHostBinding {
+                profile: chain_sdk::did_sdk::host::HOST_PRINCIPAL_BINDING_PROFILE.into(),
+                claims: claims.clone(),
+                authority_proof: HostBindingAuthorityProof::did_key_ed25519(
+                    &claims.issuer,
+                    &hex::encode(signature),
+                ),
+                issuer_host_proof,
+                host_acceptance: host_acceptance.clone(),
+            })
+        }
+
+        async fn register_host_identity_anchor(
+            &self,
+            anchor: &chain_sdk::HostIdentityAnchor,
+        ) -> Result<chain_sdk::HostIdentityAnchorRegistration, chain_sdk::ChainSdkError> {
+            *self.seen_anchor.lock().unwrap() = Some(anchor.clone());
+            Ok(self.registration.clone())
+        }
+    }
+
+    fn host_identity_anchor_body(host_id: &str) -> serde_json::Value {
+        let nonce = "0".repeat(64);
+        let hash = format!("blake2b:{}", "0".repeat(64));
+        serde_json::json!({
+            "claim": {
+                "profile": "host.identity-anchor/v1",
+                "host_key_binding": {
+                    "profile": "host.key-binding/v1",
+                    "host_id": host_id,
+                    "host_did": "did:key:test",
+                    "generation": 1,
+                    "previous_binding_id": null,
+                    "previous_host_did": null,
+                    "issued_at": 100,
+                    "valid_from": 100,
+                    "valid_until": null,
+                    "key_nonce": nonce,
+                    "host_root_scheme": 1,
+                    "host_fingerprint_provider": "test.provider",
+                    "signature": [],
+                    "rotation_signature": null
+                },
+                "previous_anchor_id": null,
+                "initial_authority_host_bindings": []
+            },
+            "host_proof": {
+                "profile": "host.execution-proof/v1",
+                "purpose": "host.identity-anchor",
+                "payload_hash": hash,
+                "host_id": host_id,
+                "host_did": "did:key:test",
+                "host_key_binding_hash": hash,
+                "generation": 1,
+                "issued_at": 100,
+                "nonce": nonce,
+                "signature": []
+            }
+        })
+    }
+
+    fn attested_host_identity_status(
+        host_id: &str,
+        nonce: &str,
+    ) -> chain_sdk::AttestedHostIdentityStatus {
+        serde_json::from_value(serde_json::json!({
+            "status_json": serde_json::json!({
+                "profile": "host.identity-status/v1",
+                "host_id": host_id,
+                "host_did": "did:key:test",
+                "host_key_binding_hash": "blake2b:test",
+                "generation": 1,
+                "current_anchor_id": "anchor:host",
+                "status": "active",
+                "issued_at": 100,
+                "valid_until": null
+            }).to_string(),
+            "proof": {
+                "version": 1,
+                "nonce": nonce,
+                "attested_at": 100,
+                "signer": "did:key:test",
+                "signature": "00"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn host_identity_anchor_registration(
+        anchor_id: &str,
+        nonce: &str,
+    ) -> chain_sdk::HostIdentityAnchorRegistration {
+        serde_json::from_value(serde_json::json!({
+            "anchor_id": anchor_id,
+            "attested_anchor": {
+                "anchor_json": "{}",
+                "proof": {
+                    "version": 1,
+                    "nonce": nonce,
+                    "attested_at": 100,
+                    "signer": "did:key:test",
+                    "signature": "00"
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_identity_anchor_proxy_requires_address_host_binding() {
+        let (db, mut state, _rx, dir) = probe_fixture("host-identity-proxy").await;
+        let registration = host_identity_anchor_registration("anchor:host", "write-nonce");
+        let source = Arc::new(HostIdentityProxySource {
+            registration: registration.clone(),
+            status: attested_host_identity_status(TEST_HOST, "unused"),
+            seen_anchor: std::sync::Mutex::new(None),
+            seen_status: std::sync::Mutex::new(None),
+        });
+        state.anchor_client = Some(source.clone());
+        let router = probe_router(&state);
+        let email = "host@x.test";
+        let raw_key = "hostproxykey001";
+        let system_id = "sys-host";
+        let scopes = vec!["agent_admin".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            system_id,
+            email,
+            &store_hash(&crate::core::api::auth::sha256_hex(raw_key)),
+            &raw_key[..8],
+            &scopes,
+            None,
+            "agent_admin",
+        ))
+        .await
+        .unwrap();
+        db.commit_address_workspace_binding(
+            "as-host",
+            email,
+            system_id,
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let other_host = format!("host_{}", "2".repeat(64));
+        let unauthorized = host_identity_anchor_body(&other_host);
+        let (status, body) = signed_post(
+            router.clone(),
+            raw_key,
+            email,
+            "/api/v1/host-identity-anchors",
+            &unauthorized,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "host_identity_not_authorized");
+        assert!(source.seen_anchor.lock().unwrap().is_none());
+
+        let anchor = host_identity_anchor_body(TEST_HOST);
+        let expected_anchor: chain_sdk::HostIdentityAnchor =
+            serde_json::from_value(anchor.clone()).unwrap();
+        let (status, body) = signed_post(
+            router,
+            raw_key,
+            email,
+            "/api/v1/host-identity-anchors",
+            &anchor,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::to_value(&registration).unwrap());
+        let seen = source.seen_anchor.lock().unwrap().clone().unwrap();
+        assert_eq!(seen, expected_anchor);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn host_identity_currentness_proxy_passes_through_attested_evidence() {
+        let (_db, mut state, _rx, dir) = probe_fixture("host-identity-status").await;
+        let nonce = "fresh-host-status";
+        let expected = attested_host_identity_status(TEST_HOST, nonce);
+        let source = Arc::new(HostIdentityProxySource {
+            registration: host_identity_anchor_registration("anchor:host", "unused"),
+            status: expected.clone(),
+            seen_anchor: std::sync::Mutex::new(None),
+            seen_status: std::sync::Mutex::new(None),
+        });
+        state.anchor_client = Some(source.clone());
+        let uri = format!("/api/v1/hosts/{TEST_HOST}/identity-status?nonce={nonce}");
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::to_value(&expected).unwrap());
+        assert_eq!(
+            source.seen_status.lock().unwrap().clone(),
+            Some((TEST_HOST.to_string(), nonce.to_string()))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn host_identity_anchor_proxy_rejects_revoked_initial_address_host_binding() {
+        let (db, mut state, _rx, dir) = probe_fixture("host-identity-revoked-binding").await;
+        let registration = host_identity_anchor_registration("anchor:host", "write-nonce");
+        let source = Arc::new(HostIdentityProxySource {
+            registration,
+            status: attested_host_identity_status(TEST_HOST, "unused"),
+            seen_anchor: std::sync::Mutex::new(None),
+            seen_status: std::sync::Mutex::new(None),
+        });
+        state.anchor_client = Some(source.clone());
+        let router = probe_router(&state);
+        let email = "host@x.test";
+        let raw_key = "hostbindingproxy001";
+        let system_id = "sys-host-binding-proxy";
+        let scopes = vec!["agent_admin".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            system_id,
+            email,
+            &store_hash(&crate::core::api::auth::sha256_hex(raw_key)),
+            &raw_key[..8],
+            &scopes,
+            None,
+            "agent_admin",
+        ))
+        .await
+        .unwrap();
+        db.commit_address_workspace_binding(
+            "as-host-binding",
+            email,
+            system_id,
+            TEST_HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let binding = test_initial_address_host_binding(email);
+        let issuer = binding.claims.issuer.clone();
+        let binding_hash = binding.binding_hash().unwrap();
+        let claims_json = serde_json::to_string(&binding.claims).unwrap();
+        db.commit_address_host_binding(
+            &binding_hash,
+            email,
+            TEST_HOST,
+            &issuer,
+            &claims_json,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut anchor = host_identity_anchor_body(TEST_HOST);
+        anchor["claim"]["initial_authority_host_bindings"] = serde_json::json!([binding]);
+
+        let (status, body) = signed_post(
+            router.clone(),
+            raw_key,
+            email,
+            "/api/v1/host-identity-anchors",
+            &anchor,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(source.seen_anchor.lock().unwrap().is_some());
+        source.seen_anchor.lock().unwrap().take();
+
+        let replacement_hash = format!("blake2b:{}", "2".repeat(64));
+        db.commit_address_host_binding(&replacement_hash, email, TEST_HOST, &issuer, "{}", None)
+            .await
+            .unwrap();
+        let (status, body) = signed_post(
+            router,
+            raw_key,
+            email,
+            "/api/v1/host-identity-anchors",
+            &anchor,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "address_host_binding_not_active");
+        assert!(source.seen_anchor.lock().unwrap().is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn address_authority_info_is_unavailable_without_a_gateway_host() {
+        let (_db, state, _rx, dir) = probe_fixture("address-authority-missing").await;
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/address-authority")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "address_authority_unavailable");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    #[tokio::test]
+    async fn address_authority_info_reports_the_gateway_host_and_issuer() {
+        let (authority, _host_dir) =
+            crate::core::host_authority::test_support::host_authority().await;
+        let expected_issuer = authority
+            .address_issuer_did()
+            .expect("test issuer")
+            .to_string();
+        let expected_host = authority.host_ref();
+        let (_db, mut state, _rx, dir) = probe_fixture("address-authority").await;
+        state.factories = state.factories.with_host_authority(authority);
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/address-authority")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["issuer"], expected_issuer);
+        assert_eq!(
+            body["issuer_host"],
+            serde_json::to_value(&expected_host).unwrap()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn address_host_binding_status_rejects_invalid_or_unknown_hashes() {
+        let (_db, state, _rx, dir) = probe_fixture("address-host-binding-status").await;
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/address-host-bindings/not-a-hash/status")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "invalid_binding_hash");
+
+        let hash = format!("blake2b:{}", "f".repeat(64));
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/address-host-bindings/{hash}/status"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn admin_revoke_address_host_binding_requires_platform_scope() {
+        let (db, state, _rx, dir) = probe_fixture("admin-host-binding-revoke").await;
+        let router = probe_router(&state);
+        let email = "adminbind@x.test";
+        db.commit_address_workspace_binding(
+            "as-admin",
+            email,
+            "sys-admin-binding",
+            HOST,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let hash = format!("blake2b:{}", "8".repeat(64));
+        db.commit_address_host_binding(&hash, email, HOST, "did:key:test", "{}", None)
+            .await
+            .unwrap();
+        let path = format!("/api/v1/admin/address-host-bindings/{hash}/revoke");
+
+        let agent_key = "adminbindagent001";
+        let agent_scopes = vec!["agent_admin".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            "sys-admin-binding",
+            email,
+            &store_hash(&crate::core::api::auth::sha256_hex(agent_key)),
+            &agent_key[..8],
+            &agent_scopes,
+            None,
+            "agent_admin",
+        ))
+        .await
+        .unwrap();
+        let (status, _) = signed_post(
+            router.clone(),
+            agent_key,
+            email,
+            &path,
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            db.get_address_host_binding(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        let platform_key = "adminbindplatform001";
+        let platform_scopes = vec!["platform".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            "sys-platform",
+            "",
+            &store_hash(&crate::core::api::auth::sha256_hex(platform_key)),
+            &platform_key[..8],
+            &platform_scopes,
+            None,
+            "platform",
+        ))
+        .await
+        .unwrap();
+        let (status, body) = signed_post(
+            router,
+            platform_key,
+            "sys-platform",
+            &path,
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "revoked");
+        assert_eq!(
+            db.get_address_host_binding(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+        assert!(db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_active_at(chrono::Utc::now()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    #[tokio::test]
+    async fn address_host_binding_offer_issue_and_status_follow_workspace_lifecycle() {
+        use crate::core::api::address_host_binding::AddressHostBindingOffer;
+        use chain_sdk::did_sdk::host::accept_principal_host_binding;
+
+        let (authority, _gateway_host_dir) =
+            crate::core::host_authority::test_support::host_authority().await;
+        let (client, _client_host_dir) =
+            crate::core::host_authority::test_support::host_context().await;
+        let expected_issuer = authority
+            .address_issuer_did()
+            .expect("test issuer")
+            .to_string();
+        let expected_host = authority.host_ref();
+        let (db, mut state, _rx, dir) = probe_fixture("address-host-binding-flow").await;
+        state.factories = state.factories.with_host_authority(authority);
+        let router = probe_router(&state);
+        let email = "hostbinding@x.test";
+        let raw_key = "hostbindingkey001";
+        let system_id = "sys-host-binding";
+        let scopes = vec!["agent_admin".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            system_id,
+            email,
+            &store_hash(&crate::core::api::auth::sha256_hex(raw_key)),
+            &raw_key[..8],
+            &scopes,
+            None,
+            "agent_admin",
+        ))
+        .await
+        .unwrap();
+        let client_host_id = client.host_id().to_string();
+        db.commit_address_workspace_binding(
+            "as-host-binding",
+            email,
+            system_id,
+            &client_host_id,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let offer_body = serde_json::json!({
+            "host_id": &client_host_id,
+            "initial_host_key_binding_hash": client.current_host_key_binding().binding_hash(),
+            "initial_hkb_generation": client.current_generation(),
+        });
+        let wrong_offer = serde_json::json!({
+            "host_id": HOST,
+            "initial_host_key_binding_hash": client.current_host_key_binding().binding_hash(),
+            "initial_hkb_generation": client.current_generation(),
+        });
+        let (status, body) = signed_post(
+            router.clone(),
+            raw_key,
+            email,
+            "/api/v1/address-host-bindings/offer",
+            &wrong_offer,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "address_host_binding_not_authorized");
+
+        let (status, offer_json) = signed_post(
+            router.clone(),
+            raw_key,
+            email,
+            "/api/v1/address-host-bindings/offer",
+            &offer_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{offer_json}");
+        let offer: AddressHostBindingOffer = serde_json::from_value(offer_json).unwrap();
+        assert_eq!(offer.claims.issuer, expected_issuer);
+        assert_eq!(offer.claims.issuer_host, expected_host);
+        assert_eq!(offer.claims.subject_id, email);
+
+        let acceptance = accept_principal_host_binding(&client, &offer.claims).unwrap();
+        let issue_body = serde_json::json!({
+            "claims": &offer.claims,
+            "host_acceptance": &acceptance,
+        });
+        let (status, issued_json) = signed_post(
+            router,
+            raw_key,
+            email,
+            "/api/v1/address-host-bindings",
+            &issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{issued_json}");
+        let issued: chain_sdk::did_sdk::host::PrincipalHostBinding =
+            serde_json::from_value(issued_json).unwrap();
+        assert_eq!(issued.claims, offer.claims);
+        let input = issued.claims.signing_input().unwrap();
+        issued.verify_did_key_authority_signature(&input).unwrap();
+        issued.issuer_host_proof.verify_payload(&input).unwrap();
+        issued.host_acceptance.verify_payload(&input).unwrap();
+        let binding_hash = issued.binding_hash().unwrap();
+
+        let status_uri = format!("/api/v1/address-host-bindings/{binding_hash}/status");
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(status_uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["state"], "active");
+        assert_eq!(body["binding_hash"], binding_hash);
+
+        db.release_address_workspace_binding(
+            "as-host-binding",
+            email,
+            &client_host_id,
+            &"a".repeat(64),
+        )
+        .await
+        .unwrap();
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/v1/address-host-bindings/{binding_hash}/status"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["state"], "revoked");
+
+        db.commit_address_workspace_binding(
+            "as-host-binding",
+            email,
+            system_id,
+            &client_host_id,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (status, body) = signed_post(
+            probe_router(&state),
+            raw_key,
+            email,
+            "/api/v1/address-host-bindings",
+            &issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "address_host_binding_revoked");
+
+        let new_validity = (chrono::Utc::now() + chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.commit_address_workspace_binding(
+            "as-host-binding",
+            email,
+            system_id,
+            &client_host_id,
+            &"a".repeat(64),
+            Some(&new_validity),
+            false,
+        )
+        .await
+        .unwrap();
+        let (status, body) = signed_post(
+            probe_router(&state),
+            raw_key,
+            email,
+            "/api/v1/address-host-bindings",
+            &issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "address_host_binding_stale");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    #[tokio::test]
+    async fn gateway_host_enrollment_issues_service_binding_and_registers_anchor() {
+        let (target_authority, target_dir) =
+            crate::core::host_authority::test_support::host_authority().await;
+        let target_host_id = target_authority.host_context().host_id().to_string();
+        let (authority_host, authority_dir) =
+            crate::core::host_authority::test_support::host_context().await;
+        let authority_seed = [0x7a; 32];
+        let signing = chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(
+            &authority_seed,
+        );
+        let authority_issuer_did =
+            chain_sdk::keyvault_core::crypto::encode_did_key(&signing.verifying_key().to_bytes());
+        let registration = host_identity_anchor_registration("anchor:gateway-host", "write-nonce");
+        let source = Arc::new(GatewayHostBindingEnrollmentSource {
+            authority_host,
+            authority_seed,
+            authority_issuer_did: authority_issuer_did.clone(),
+            service_id: "service:gateway".into(),
+            registration: registration.clone(),
+            seen_anchor: std::sync::Mutex::new(None),
+        });
+        let (db, mut state, _rx, dir) = probe_fixture("gateway-host-enrollment").await;
+        state.factories = state.factories.with_host_authority(target_authority);
+        state.anchor_client = Some(source.clone());
+        state.config.chain_anchor.enabled = true;
+        state.config.chain_anchor.service_id = "service:gateway".into();
+        state.config.chain_anchor.attestation_trust_root = Some(authority_issuer_did);
+
+        let platform_key = "gatewayenrollplat001";
+        let scopes = vec!["platform".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            "sys-platform",
+            "",
+            &store_hash(&crate::core::api::auth::sha256_hex(platform_key)),
+            &platform_key[..8],
+            &scopes,
+            None,
+            "platform",
+        ))
+        .await
+        .unwrap();
+        let system_key = "gatewayenrollsystem01";
+        let system_scopes = vec!["system".to_string()];
+        db.insert_api_key(crate::core::storage::ApiKeyParams::new(
+            "sys-system",
+            "",
+            &store_hash(&crate::core::api::auth::sha256_hex(system_key)),
+            &system_key[..8],
+            &system_scopes,
+            None,
+            "platform",
+        ))
+        .await
+        .unwrap();
+        let (status, _) = signed_post(
+            probe_router(&state),
+            system_key,
+            "sys-system",
+            "/api/v1/admin/host-identity/anchor",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = signed_post(
+            probe_router(&state),
+            platform_key,
+            "sys-platform",
+            "/api/v1/admin/host-identity/anchor",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            body["registration"],
+            serde_json::to_value(&registration).unwrap()
+        );
+        let anchor: chain_sdk::HostIdentityAnchor =
+            serde_json::from_value(body["host_identity_anchor"].clone()).unwrap();
+        assert_eq!(anchor.claim.host_key_binding.host_id, target_host_id);
+        assert_eq!(anchor.claim.initial_authority_host_bindings.len(), 1);
+        let binding = &anchor.claim.initial_authority_host_bindings[0];
+        assert_eq!(binding.claims.subject_kind, "service");
+        assert_eq!(binding.claims.subject_id, "service:gateway");
+        assert!(binding.host_acceptance_matches_initial_hkb());
+        assert_eq!(source.seen_anchor.lock().unwrap().clone().unwrap(), anchor);
+
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
+        drop(target_dir);
+        drop(authority_dir);
     }
 }

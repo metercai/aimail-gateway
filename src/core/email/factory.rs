@@ -693,6 +693,18 @@ impl MailFactories {
         self
     }
 
+    /// Attach the Gateway process Host authority to the shared env factory.
+    #[must_use]
+    pub fn with_host_authority(
+        mut self,
+        authority: std::sync::Arc<crate::core::host_authority::HostAuthority>,
+    ) -> Self {
+        if let Some(email) = std::sync::Arc::get_mut(&mut self.email) {
+            email.env_factory.set_host_authority(authority);
+        }
+        self
+    }
+
     /// Apply M3 fresh-install mode to the shared env factory (server wiring).
     #[must_use]
     pub fn with_fresh_install(mut self, fresh: bool) -> Self {

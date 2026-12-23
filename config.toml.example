@@ -151,6 +151,24 @@ service_id = "svc:base"                   # REQUIRED stable ServiceID; replace p
 # checks it through the gateway's attested anchor endpoint. did:key issuers are
 # required until AIMail ships a host did:web resolver.
 
+# ── Gateway Host identity ──────────────────────────────────────────────
+
+[host]
+# The Gateway process Host main/home used for its own Host context and
+# Address-authority metadata. Disabled by default. The home must already exist;
+# it is never inferred or auto-created. Use mode = "initialize" only for the
+# explicit first boot, then switch to "open"; existing-state boot never
+# implicitly re-creates a Host.
+# enabled = false
+# home = "/var/lib/aimail-gateway/host"
+# mode = "open"                           # open | initialize
+#
+# Address HostBinding authority also requires the ServiceIdentity issuer-did/
+# Ed25519 key; the issuer DID must be a did:key. GET /api/v1/address-authority
+# returns the Gateway's own issuer and issuer_host metadata. Authenticated
+# POST /api/v1/address-host-bindings/offer and POST /api/v1/address-host-bindings
+# implement the Address HostBinding flow; the binding status endpoint is public.
+
 # ── Inbound DID results (M3.1) ──────────────────────────────────────────
 
 [did]

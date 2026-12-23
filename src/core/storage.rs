@@ -482,6 +482,25 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             ON address_workspace_binding(holder_host_id);
         CREATE INDEX IF NOT EXISTS idx_address_workspace_binding_welcome
             ON address_workspace_binding(state, welcome_state);
+        -- Address HostBinding authority state. The signed PrincipalHostBinding is held by the Host;
+        -- the authority tracks active/revoked claims by immutable claims hash for currentness and
+        -- lifecycle. The binding hash is never revived once revoked.
+        CREATE TABLE IF NOT EXISTS address_host_bindings (
+            binding_hash    TEXT PRIMARY KEY,
+            email_address   TEXT NOT NULL,
+            host_id         TEXT NOT NULL,
+            issuer_did      TEXT NOT NULL,
+            claims_json     TEXT NOT NULL,
+            valid_until     INTEGER,
+            state           TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            revoked_at      TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_address_host_bindings_email_state
+            ON address_host_bindings(email_address, state);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_address_host_bindings_one_active
+            ON address_host_bindings(email_address) WHERE state = 'active';
         -- The pre-v2 address↔anchor table is no longer part of the protocol. Drop it on open
         -- (direct switch; no data migration and no compatibility read path).
         DROP TABLE IF EXISTS address_anchor;
@@ -1083,6 +1102,24 @@ pub struct AddressWorkspaceBindingRecord {
     pub welcome_lease_until: Option<String>,
 }
 
+/// One Address-authority PrincipalHostBinding claim record.
+///
+/// The signed binding remains with the Host; this row is the authority's currentness/revocation
+/// state keyed by the immutable claims hash.
+#[derive(Debug, Clone)]
+pub struct AddressHostBindingRecord {
+    pub binding_hash: String,
+    pub email_address: String,
+    pub host_id: String,
+    pub issuer_did: String,
+    pub claims_json: String,
+    pub valid_until: Option<i64>,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revoked_at: Option<String>,
+}
+
 /// Is a binding in the active state AND inside its validity window?
 ///
 /// Expiry does not delete the row: the state machine keeps `active`/`unbound`
@@ -1229,6 +1266,21 @@ fn address_workspace_binding_row(
     })
 }
 
+fn address_host_binding_row(r: &rusqlite::Row) -> rusqlite::Result<AddressHostBindingRecord> {
+    Ok(AddressHostBindingRecord {
+        binding_hash: r.get(0)?,
+        email_address: r.get(1)?,
+        host_id: r.get(2)?,
+        issuer_did: r.get(3)?,
+        claims_json: r.get(4)?,
+        valid_until: r.get(5)?,
+        state: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        revoked_at: r.get(9)?,
+    })
+}
+
 fn manager_transfer_row(r: &rusqlite::Row) -> rusqlite::Result<ManagerTransferRecord> {
     Ok(ManagerTransferRecord {
         id: r.get(0)?,
@@ -1246,6 +1298,36 @@ fn manager_transfer_row(r: &rusqlite::Row) -> rusqlite::Result<ManagerTransferRe
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn revoke_active_address_host_bindings_tx(
+    tx: &rusqlite::Transaction<'_>,
+    email: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE address_host_bindings
+         SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+         WHERE email_address = ?1 AND state = 'active'",
+        params![email, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn workspace_binding_valid_until_epoch(
+    valid_until: Option<&str>,
+) -> AppResult<Option<i64>> {
+    valid_until
+        .map(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|value| value.timestamp())
+                .map_err(|error| {
+                    AppError::Internal(format!(
+                        "address_workspace_binding has invalid valid_until: {error}"
+                    ))
+                })
+        })
+        .transpose()
 }
 
 /// Lease for a claimed `sending` welcome. A crash leaves the row `sending`; this lease
@@ -3062,6 +3144,184 @@ impl Database {
             .is_some_and(|row| row.is_active_at(now)))
     }
 
+    /// Commit an Address HostBinding authority record.
+    ///
+    /// The active AddressWorkspaceBinding is re-checked in the same transaction. A `valid_until`
+    /// mismatch with the current address binding is a stale conflict. Other active HostBindings
+    /// for the address are revoked; a previously revoked claims hash can never be revived.
+    pub async fn commit_address_host_binding(
+        &self,
+        binding_hash: &str,
+        email: &str,
+        host_id: &str,
+        issuer_did: &str,
+        claims_json: &str,
+        valid_until: Option<i64>,
+    ) -> AppResult<AddressHostBindingRecord> {
+        let binding_hash = binding_hash.trim().to_string();
+        let email = email.trim().to_lowercase();
+        let host_id = host_id.trim().to_string();
+        let issuer_did = issuer_did.trim().to_string();
+        let claims_json = claims_json.to_string();
+        let now = now_rfc3339();
+        let now_utc = chrono::Utc::now();
+        self.call_tx(move |tx| {
+            let workspace = tx
+                .query_row(
+                    "SELECT email_address, system_id, holder_host_id, workspace_binding,
+                            mapping_version, state, valid_until, welcome_state, welcome_at,
+                            created_at, updated_at, unbound_at, welcome_ready, welcome_lease_until
+                     FROM address_workspace_binding WHERE email_address = ?1",
+                    params![email],
+                    address_workspace_binding_row,
+                )
+                .optional()?;
+            let Some(workspace) = workspace else {
+                return Err(AppError::Conflict(
+                    "address_host_binding_no_active_address".to_string(),
+                ));
+            };
+            if !workspace.is_active_at(now_utc) {
+                return Err(AppError::Conflict(
+                    "address_host_binding_no_active_address".to_string(),
+                ));
+            }
+            if workspace.holder_host_id != host_id {
+                return Err(AppError::Conflict(
+                    "address_host_binding_host_mismatch".to_string(),
+                ));
+            }
+            if workspace_binding_valid_until_epoch(workspace.valid_until.as_deref())? != valid_until
+            {
+                return Err(AppError::Conflict("address_host_binding_stale".to_string()));
+            }
+
+            let existing = tx
+                .query_row(
+                    "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                            valid_until, state, created_at, updated_at, revoked_at
+                     FROM address_host_bindings WHERE binding_hash = ?1",
+                    params![binding_hash],
+                    address_host_binding_row,
+                )
+                .optional()?;
+            if let Some(existing) = existing.as_ref() {
+                if existing.state == "revoked" {
+                    return Err(AppError::Conflict(
+                        "address_host_binding_revoked".to_string(),
+                    ));
+                }
+                if existing.email_address != email || existing.host_id != host_id {
+                    return Err(AppError::Conflict(
+                        "address_host_binding_conflict".to_string(),
+                    ));
+                }
+            }
+            tx.execute(
+                "UPDATE address_host_bindings
+                 SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+                 WHERE email_address = ?1 AND state = 'active' AND binding_hash <> ?3",
+                params![email, now, binding_hash],
+            )?;
+            if existing.is_some() {
+                tx.execute(
+                    "UPDATE address_host_bindings
+                     SET issuer_did = ?2, claims_json = ?3, valid_until = ?4,
+                         state = 'active', updated_at = ?5, revoked_at = NULL
+                     WHERE binding_hash = ?1",
+                    params![binding_hash, issuer_did, claims_json, valid_until, now],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO address_host_bindings
+                        (binding_hash, email_address, host_id, issuer_did, claims_json,
+                         valid_until, state, created_at, updated_at, revoked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, NULL)",
+                    params![
+                        binding_hash,
+                        email,
+                        host_id,
+                        issuer_did,
+                        claims_json,
+                        valid_until,
+                        now
+                    ],
+                )?;
+            }
+            let record = tx.query_row(
+                "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                        valid_until, state, created_at, updated_at, revoked_at
+                 FROM address_host_bindings WHERE binding_hash = ?1",
+                params![binding_hash],
+                address_host_binding_row,
+            )?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Look up the authority state for an Address HostBinding claims hash.
+    pub async fn get_address_host_binding(
+        &self,
+        binding_hash: &str,
+    ) -> AppResult<Option<AddressHostBindingRecord>> {
+        let binding_hash = binding_hash.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                        valid_until, state, created_at, updated_at, revoked_at
+                 FROM address_host_bindings WHERE binding_hash = ?1",
+                params![binding_hash],
+                address_host_binding_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Explicitly revoke one Address HostBinding authority record (idempotent).
+    ///
+    /// This revokes the claims hash only; the AddressWorkspaceBinding remains unchanged. A later
+    /// HostBinding for the same address must use a different claims hash (for example a new
+    /// `valid_from` from a fresh offer).
+    pub async fn revoke_address_host_binding(
+        &self,
+        binding_hash: &str,
+    ) -> AppResult<AddressHostBindingRecord> {
+        let binding_hash = binding_hash.to_string();
+        let now = now_rfc3339();
+        self.call_tx(move |tx| {
+            let existing = tx
+                .query_row(
+                    "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                            valid_until, state, created_at, updated_at, revoked_at
+                     FROM address_host_bindings WHERE binding_hash = ?1",
+                    params![binding_hash],
+                    address_host_binding_row,
+                )
+                .optional()?;
+            let Some(mut record) = existing else {
+                return Err(AppError::NotFound(
+                    "address_host_binding_not_found".to_string(),
+                ));
+            };
+            if record.state != "revoked" {
+                tx.execute(
+                    "UPDATE address_host_bindings
+                     SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+                     WHERE binding_hash = ?1",
+                    params![binding_hash, now],
+                )?;
+                record.state = "revoked".to_string();
+                record.revoked_at = Some(now.clone());
+                record.updated_at = now;
+            }
+            Ok(record)
+        })
+        .await
+    }
+
     /// Look up the membership row for one client/address/system and return its stable host_id.
     pub async fn aimail_client_membership_host(
         &self,
@@ -3159,6 +3419,12 @@ impl Database {
                                 "workspace_binding_conflict".to_string(),
                             ));
                         }
+                        // Address HostBindings mirror the AddressWorkspaceBinding validity.
+                        // Any validity change requires a fresh HostBinding; keep the old one
+                        // from outliving its authorization window.
+                        if row.valid_until.as_deref() != valid_until.as_deref() {
+                            revoke_active_address_host_bindings_tx(tx, &email, &now)?;
+                        }
                         tx.execute(
                             "UPDATE address_workspace_binding
                              SET system_id = ?2, valid_until = ?3, updated_at = ?4
@@ -3175,6 +3441,7 @@ impl Database {
                         } else {
                             row.mapping_version + 1
                         };
+                        revoke_active_address_host_bindings_tx(tx, &email, &now)?;
                         tx.execute(
                             "UPDATE address_workspace_binding
                              SET system_id = ?2, holder_host_id = ?3, workspace_binding = ?4,
@@ -3205,6 +3472,7 @@ impl Database {
                     }
                     None => {
                         let welcome_state = if welcome_eligible { "pending" } else { "none" };
+                        revoke_active_address_host_bindings_tx(tx, &email, &now)?;
                         tx.execute(
                             "INSERT INTO address_workspace_binding
                                 (email_address, system_id, holder_host_id, workspace_binding,
@@ -3297,11 +3565,13 @@ impl Database {
                     )
                     .optional()?;
                 let Some(row) = existing else {
+                    revoke_active_address_host_bindings_tx(tx, &email, &now)?;
                     return Ok(WorkspaceBindingRelease::AlreadyUnbound {
                         mapping_version: None,
                     });
                 };
                 if row.state == "unbound" {
+                    revoke_active_address_host_bindings_tx(tx, &email, &now)?;
                     return Ok(WorkspaceBindingRelease::AlreadyUnbound {
                         mapping_version: Some(row.mapping_version),
                     });
@@ -3315,6 +3585,7 @@ impl Database {
                 if row.holder_host_id != host_id || row.workspace_binding != workspace_binding {
                     return Err(AppError::Conflict("workspace_binding_conflict".to_string()));
                 }
+                revoke_active_address_host_bindings_tx(tx, &email, &now)?;
                 tx.execute(
                     "UPDATE address_workspace_binding
                      SET state = 'unbound',
@@ -6276,6 +6547,7 @@ mod workspace_binding_tests {
                 .collect::<Result<_, _>>()?;
             assert!(!names.contains(&"address_anchor".to_string()));
             assert!(names.contains(&"address_workspace_binding".to_string()));
+            assert!(names.contains(&"address_host_bindings".to_string()));
             assert!(names.contains(&"manager_transfers".to_string()));
             assert!(names.contains(&"manager_recoveries".to_string()));
             let host_column: i64 = conn.query_row(
@@ -6426,6 +6698,158 @@ mod workspace_binding_tests {
             }
             other => panic!("expected already_unbound, got {other:?}"),
         }
+    }
+
+    async fn seed_workspace_binding(db: &Database, email: &str) {
+        db.commit_address_workspace_binding(
+            "zclient", email, "sys1", HOST_A, DIGEST_A, None, false,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn address_host_bindings_follow_workspace_release_and_never_revive() {
+        let db = temp_db();
+        let email = "host-binding@example.com";
+        seed_workspace_binding(&db, email).await;
+        let hash1 = format!("blake2b:{}", "1".repeat(64));
+        let first = db
+            .commit_address_host_binding(&hash1, email, HOST_A, "did:key:test", "{}", None)
+            .await
+            .unwrap();
+        assert_eq!(first.state, "active");
+
+        let hash2 = format!("blake2b:{}", "2".repeat(64));
+        db.commit_address_host_binding(&hash2, email, HOST_A, "did:key:test", "{}", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_address_host_binding(&hash1)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+        assert_eq!(
+            db.get_address_host_binding(&hash2)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        db.release_address_workspace_binding("zclient", email, HOST_A, DIGEST_A)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_address_host_binding(&hash2)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+
+        seed_workspace_binding(&db, email).await;
+        let error = db
+            .commit_address_host_binding(&hash2, email, HOST_A, "did:key:test", "{}", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::Conflict(ref code) if code == "address_host_binding_revoked"
+        ));
+        let hash3 = format!("blake2b:{}", "3".repeat(64));
+        let third = db
+            .commit_address_host_binding(&hash3, email, HOST_A, "did:key:test", "{}", None)
+            .await
+            .unwrap();
+        assert_eq!(third.state, "active");
+    }
+
+    #[tokio::test]
+    async fn workspace_validity_change_revokes_address_host_bindings() {
+        let db = temp_db();
+        let email = "host-binding-validity@example.com";
+        seed_workspace_binding(&db, email).await;
+        let hash = format!("blake2b:{}", "4".repeat(64));
+        db.commit_address_host_binding(&hash, email, HOST_A, "did:key:test", "{}", None)
+            .await
+            .unwrap();
+        let valid_until = in_days(1);
+        let (_, transition, _) = db
+            .commit_address_workspace_binding(
+                "zclient",
+                email,
+                "sys1",
+                HOST_A,
+                DIGEST_A,
+                Some(&valid_until),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(transition, WorkspaceBindingTransition::Renewed);
+        assert_eq!(
+            db.get_address_host_binding(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn address_host_binding_commit_rejects_validity_not_matching_workspace() {
+        let db = temp_db();
+        let email = "host-binding-stale@example.com";
+        seed_workspace_binding(&db, email).await;
+        let hash = format!("blake2b:{}", "5".repeat(64));
+        let error = db
+            .commit_address_host_binding(&hash, email, HOST_A, "did:key:test", "{}", Some(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::Conflict(ref code) if code == "address_host_binding_stale"
+        ));
+        assert!(db.get_address_host_binding(&hash).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn address_host_binding_admin_revoke_is_idempotent_and_keeps_workspace_binding() {
+        let db = temp_db();
+        let email = "host-binding-admin@example.com";
+        seed_workspace_binding(&db, email).await;
+        let hash = format!("blake2b:{}", "6".repeat(64));
+        db.commit_address_host_binding(&hash, email, HOST_A, "did:key:test", "{}", None)
+            .await
+            .unwrap();
+        let first = db.revoke_address_host_binding(&hash).await.unwrap();
+        assert_eq!(first.state, "revoked");
+        assert!(first.revoked_at.is_some());
+        let revoked_at = first.revoked_at.clone();
+        let second = db.revoke_address_host_binding(&hash).await.unwrap();
+        assert_eq!(second.state, "revoked");
+        assert_eq!(second.revoked_at, revoked_at);
+        assert!(db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_active_at(chrono::Utc::now()));
+        let error = db
+            .revoke_address_host_binding(&format!("blake2b:{}", "7".repeat(64)))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::NotFound(ref code) if code == "address_host_binding_not_found"
+        ));
     }
 
     #[tokio::test]
