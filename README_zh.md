@@ -239,7 +239,8 @@ ServiceDID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 
 即使 `[chain_anchor]` 未开启，托管 ServiceDID 也要求非空的 `[chain_anchor].service_id`；
 它是本地 SelfIdentity 的稳定 `self_id`，绝不会从 DID 反推。开启 `[chain_anchor]` 时，
 `controller_did`、`operator_key`、`participant_did_key`、`service_id`、`service_did_key`
-与 `attestation_trust_root` 均为必填。托管身份状态写入
+与 `attestation_trust_root` 均为必填；交付 EmailBindingVC 还必须启用 `[host]`，以便 VC
+携带 issuer Host proof。托管身份状态写入
 `<key_vault_path>/gateway-service.self-identity.json`（Advanced 使用 `advanced-` 前缀）；
 未显式配置 chain-anchor KeyVault 时，状态与回退 KeyVault 位于 `<storage>` 下的
 `service-identity-keys/`。state 文件是 0600 元数据，信任根仍是 KeyVault。状态丢失但
@@ -248,9 +249,10 @@ ServiceDID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 
 
 对于每个新建的 mail-signing EmailBinding 事实锚，网关签发一个 `EmailBindingVC`，并在激活、
 `/api/v1/did/bindings` 与 `/api/v1/did/bindings/renew` 的 mail-signing 响应中内联返回字段
-`email_binding_vc`。VC 的 `credentialStatus.anchorId` 指向 chain-owner 中的事实锚；chain-owner
-只保存该锚。AIMail 将 VC 保存到本地凭证库，用于 R2，并通过网关的 attested anchor 接口校验
-锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
+`email_binding_vc`。VC 携带 `credential.email-binding-vc/v1` profile、`issuer_host`、
+`subject_host` 及独立的顶层 Host proof；签发要求 `[host]` 身份已启用。VC 的
+`credentialStatus.anchorId` 指向 chain-owner 中的事实锚；chain-owner 只保存该锚。AIMail 将 VC
+保存到本地凭证库，用于 R2，并通过网关的 attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
 没有 host `did:web` resolver。
 
 ### 环境变量覆盖

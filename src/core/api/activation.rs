@@ -870,6 +870,7 @@ pub async fn activate_address_code_compat_handler(
                             public_payload: None,
                             service_id: None,
                             idempotency_key: None,
+                            ..Default::default()
                         },
                     )
                     .await
@@ -900,7 +901,7 @@ pub async fn activate_address_code_compat_handler(
         did_anchor_id = Some(anchor);
         if let Some(anchor_id) = did_anchor_id.as_deref() {
             if let Some(vc) = client
-                .issue_email_binding_vc(&did, &email, anchor_id)
+                .issue_email_binding_vc(&did, &email, anchor_id, &host_id)
                 .await
                 .map_err(|error| {
                     activation_error(
@@ -952,6 +953,7 @@ pub async fn activate_address_code_compat_handler(
                                 public_payload: None,
                                 service_id: None,
                                 idempotency_key: None,
+                                ..Default::default()
                             },
                         )
                         .await
@@ -1015,6 +1017,7 @@ pub async fn activate_address_code_compat_handler(
                         ),
                         service_id: None,
                         idempotency_key: None,
+                        ..Default::default()
                     },
                 )
                 .await

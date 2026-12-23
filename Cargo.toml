@@ -125,6 +125,7 @@ strip = true
 
 
 [dev-dependencies]
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "main", features = ["test-host-provider"] }
 futures-executor = "0.3"
 ed25519-dalek = { version = "2", features = ["fast"] }
 bs58 = "0.5"

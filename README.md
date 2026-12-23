@@ -258,7 +258,8 @@ required to open the managed ServiceDID even when `[chain_anchor]` is disabled:
 it is the stable `self_id` of the local SelfIdentity and is never inferred from
 the DID. With `[chain_anchor]` enabled, all of `controller_did`, `operator_key`,
 `participant_did_key`, `service_id`, `service_did_key` and
-`attestation_trust_root` are required. The managed identity
+`attestation_trust_root` are required; EmailBindingVC delivery additionally requires
+`[host]` enabled so the VC can carry its issuer Host proof. The managed identity
 state is written to `<key_vault_path>/gateway-service.self-identity.json` (the
 `advanced-` prefix is used by Advanced); without an explicit chain-anchor vault
 it lives under `<storage>` with the fallback keystore at
@@ -272,8 +273,11 @@ paths.
 The gateway issues an `EmailBindingVC` for each new mail-signing EmailBinding
 fact anchor and returns it inline as `email_binding_vc` in the activation
 response and in mail-signing `/api/v1/did/bindings` and
-`/api/v1/did/bindings/renew` responses. The VC's `credentialStatus.anchorId`
-references the chain-owner anchor; chain-owner stores only that anchor. AIMail
+`/api/v1/did/bindings/renew` responses. The VC now carries the
+`credential.email-binding-vc/v1` profile, `issuer_host`, `subject_host`, and a
+separate top-level Host proof; the `[host]` identity must be enabled to issue it.
+The VC's `credentialStatus.anchorId` references the chain-owner anchor;
+chain-owner stores only that anchor. AIMail
 saves the VC in its local credential store and uses it for R2, checking the
 anchor through the gateway's attested anchor endpoint. Use a `did:key`
 IssuerDID as `controller_did` for AIMail delivery: AIMail's did-sdk has no

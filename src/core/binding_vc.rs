@@ -1,21 +1,23 @@
 //! EmailBindingVC issuance for the gateway host.
 //!
-//! The fact anchor is created and owned by chain-owner. did-sdk builds the W3C VC
-//! and the issuer proof; the gateway only supplies the issuer key and the narrow
-//! confirmation policy for this operation. No VC body is stored in chain-owner
-//! or in the gateway.
+//! The fact anchor is created and owned by chain-owner. did-sdk builds the
+//! host-grounded W3C VC, its issuer proof and the separate issuer-Host proof; the
+//! gateway only supplies the issuer key, Host context and narrow confirmation policy
+//! for this operation. No VC body is stored in chain-owner or in the gateway.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::did_sdk::anchor_claim::{verify_anchor_type_claim, AnchorClaimContext};
+use chain_sdk::did_sdk::host::{HostContext, HostRef};
 use chain_sdk::did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, SignatureRequest, SignatureResponse,
     VcIssueRequest, VpRequest, VpResponse,
 };
 use chain_sdk::did_sdk::{
-    build_did_sdk_with_vault, CredentialIssuer, DidSdkConfig, DidSdkError, RequestHandler,
-    ServiceCredentialRequest, Signature, VerifiableCredential,
+    build_did_sdk_with_vault, CredentialIssuer, DidSdkConfig, DidSdkError,
+    EmailBindingVcIssueRequest, RequestHandler, Signature, VerifiableCredential,
+    EMAIL_BINDING_VC_PROFILE,
 };
 use chain_sdk::keyvault_core::MemoryKeystore;
 use chain_sdk::sd::rfc3339_utc;
@@ -28,6 +30,7 @@ pub struct EmailBindingVcIssuer {
     issuer: String,
     service_id: String,
     vc_storage_path: std::path::PathBuf,
+    issuer_host: Option<HostContext>,
 }
 
 impl EmailBindingVcIssuer {
@@ -37,6 +40,7 @@ impl EmailBindingVcIssuer {
         sdk: Arc<dyn ChainSdk>,
         service_id: String,
         vc_storage_path: std::path::PathBuf,
+        issuer_host: Option<HostContext>,
     ) -> Self {
         let issuer = sdk.participant_did().to_string();
         Self {
@@ -44,6 +48,7 @@ impl EmailBindingVcIssuer {
             issuer,
             service_id,
             vc_storage_path,
+            issuer_host,
         }
     }
 
@@ -58,6 +63,7 @@ impl EmailBindingVcIssuer {
         subject_did: &str,
         email: &str,
         anchor_id: &str,
+        subject_host: &str,
     ) -> Result<VerifiableCredential, ChainSdkError> {
         let normalized_email = email.trim().to_ascii_lowercase();
         let anchor = self.sdk.get_anchor_for_verification(anchor_id).await?;
@@ -112,13 +118,12 @@ impl EmailBindingVcIssuer {
             ))
         })?;
 
+        let issuer_host = self.issuer_host.as_ref().ok_or_else(|| {
+            ChainSdkError::SigningFailed(
+                "Gateway Host identity is not configured for EmailBindingVC host evidence".into(),
+            )
+        })?;
         let expiration_date = (anchor.valid_until != 0).then(|| rfc3339_utc(anchor.valid_until));
-        let credential_subject = serde_json::json!({
-            "id": subject_did,
-            "did": subject_did,
-            "email": normalized_email,
-            "issuer_did": self.issuer,
-        });
         let credential_status = serde_json::json!({
             "id": format!("chain:{anchor_id}"),
             "type": "AnchorStatus",
@@ -129,6 +134,9 @@ impl EmailBindingVcIssuer {
             subject_did: subject_did.to_string(),
             email: normalized_email.clone(),
             anchor_id: anchor_id.to_string(),
+            profile: EMAIL_BINDING_VC_PROFILE.into(),
+            issuer_host: issuer_host.host_ref(),
+            subject_host: subject_host.to_string(),
         };
         let sdk_config = DidSdkConfig {
             vc_storage_path: self.vc_storage_path.clone(),
@@ -146,12 +154,13 @@ impl EmailBindingVcIssuer {
             issuer: self.issuer.clone(),
         });
         let issued = did_sdk
-            .issue_service_vc(
+            .issue_email_binding_vc(
+                issuer_host,
                 issuer,
-                ServiceCredentialRequest {
-                    credential_type: "EmailBindingVC".into(),
-                    credential_subject,
-                    disclosable: Vec::new(),
+                EmailBindingVcIssueRequest {
+                    holder_did: subject_did.to_string(),
+                    email: normalized_email.clone(),
+                    subject_host: subject_host.to_string(),
                     expiration_date,
                     credential_status: Some(credential_status),
                 },
@@ -201,6 +210,9 @@ struct ExpectedEmailBindingIssue {
     subject_did: String,
     email: String,
     anchor_id: String,
+    profile: String,
+    issuer_host: HostRef,
+    subject_host: String,
 }
 
 impl ExpectedEmailBindingIssue {
@@ -225,6 +237,17 @@ impl ExpectedEmailBindingIssue {
                 .get("email")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|email| email.eq_ignore_ascii_case(&self.email))
+            && subject.get("profile").and_then(serde_json::Value::as_str)
+                == Some(self.profile.as_str())
+            && subject
+                .get("subject_host")
+                .and_then(serde_json::Value::as_str)
+                == Some(self.subject_host.as_str())
+            && subject
+                .get("issuer_host")
+                .and_then(|value| serde_json::from_value::<HostRef>(value.clone()).ok())
+                .as_ref()
+                == Some(&self.issuer_host)
             && anchor_matches
     }
 }

@@ -146,10 +146,12 @@ service_id = "svc:base"                   # REQUIRED stable ServiceID; replace p
 # attestation_trust_root = "did:key:..."  # REQUIRED pinned chain-owner attestation signer
 #
 # EmailBindingVC delivery: activation and mail-signing binding/renewal responses
-# include `email_binding_vc` inline. The VC's credentialStatus.anchorId points
-# at the chain-owner EmailBinding fact anchor. AIMail stores the VC locally and
-# checks it through the gateway's attested anchor endpoint. did:key issuers are
-# required until AIMail ships a host did:web resolver.
+# include `email_binding_vc` inline. The VC carries credential.email-binding-vc/v1,
+# issuer_host, subject_host and a separate Host proof; enable [host] to issue it.
+# The VC's credentialStatus.anchorId points at the chain-owner EmailBinding fact
+# anchor. AIMail stores the VC locally and checks it through the gateway's
+# attested anchor endpoint. did:key issuers are required until AIMail ships a
+# host did:web resolver.
 
 # ── Gateway Host identity ──────────────────────────────────────────────
 
@@ -163,9 +165,11 @@ service_id = "svc:base"                   # REQUIRED stable ServiceID; replace p
 # home = "/var/lib/aimail-gateway/host"
 # mode = "open"                           # open | initialize
 #
-# Address HostBinding authority also requires the ServiceIdentity issuer-did/
-# Ed25519 key; the issuer DID must be a did:key. GET /api/v1/address-authority
-# returns the Gateway's own issuer and issuer_host metadata. Authenticated
+# The chain-anchor EmailBindingVC issuer Host proof also uses this Host context;
+# issuing EmailBindingVC fails closed when [host] is disabled. Address HostBinding
+# authority additionally requires the ServiceIdentity issuer-did/ Ed25519 key; the
+# issuer DID must be a did:key. GET /api/v1/address-authority returns the Gateway's
+# own issuer and issuer_host metadata. Authenticated
 # POST /api/v1/address-host-bindings/offer and POST /api/v1/address-host-bindings
 # implement the Address HostBinding flow; the binding status endpoint is public.
 

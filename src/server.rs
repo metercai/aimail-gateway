@@ -173,9 +173,14 @@ impl Server {
             Arc::new(aimail_base::base::strategy::BaseSystemStore);
 
         let dns_resolver = aimail_base::core::server::create_dns_resolver(&config)?;
-        let anchor_client =
-            aimail_base::core::anchor::from_config(&config.chain_anchor, service_did.as_deref())
-                .await?;
+        let anchor_client = aimail_base::core::anchor::from_config(
+            &config.chain_anchor,
+            service_did.as_deref(),
+            host_authority
+                .as_ref()
+                .map(|authority| authority.host_context()),
+        )
+        .await?;
         let mut factories =
             aimail_base::core::email::factory::MailFactories::new_with_signature_auth(
                 db_arc.clone(),

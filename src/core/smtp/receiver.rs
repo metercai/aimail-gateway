@@ -2489,6 +2489,10 @@ mod trusted_tests {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         };
         (raw.into_bytes(), record)
     }

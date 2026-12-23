@@ -497,6 +497,7 @@ pub async fn create_system_domain(
                             public_payload: None,
                             service_id: None,
                             idempotency_key: None,
+                            ..Default::default()
                         },
                     )
                     .await

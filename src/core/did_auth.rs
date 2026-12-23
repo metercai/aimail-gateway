@@ -506,6 +506,10 @@ mod tests {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         };
         (
             serde_json::json!({
@@ -611,6 +615,10 @@ mod tests {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         };
         let source = Source(record);
         let envelope = String::from_utf8(message.envelope_bytes.clone()).unwrap();
@@ -714,6 +722,10 @@ mod tests {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         };
         let source = Source(record);
         let evidence = IntegrityEvidence {

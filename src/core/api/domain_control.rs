@@ -190,6 +190,7 @@ pub async fn reissue_domain_control(
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                ..Default::default()
             },
         )
         .await

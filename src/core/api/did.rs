@@ -408,6 +408,7 @@ pub async fn publish_key_encryption(
                 public_payload: Some(serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did})),
                 service_id: None,
                 idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -524,6 +525,10 @@ mod tests {
                 subject: None,
                 public_payload: None,
                 service_id: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             })
         }
 

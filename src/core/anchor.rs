@@ -11,9 +11,9 @@ use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
     AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor,
     AttestedHostIdentityStatus, ChainSdk, ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig,
-    HostBindingClaims, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration,
-    KeyVaultConfig, KeyVaultKeys, ParticipantConfig, PrincipalHostBinding, SdkRole,
-    VerifiableCredential,
+    HostBindingClaims, HostContext, HostExecutionProof, HostIdentityAnchor,
+    HostIdentityAnchorRegistration, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
+    PrincipalHostBinding, SdkRole, VerifiableCredential,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -129,6 +129,7 @@ pub trait AnchorSource: Send + Sync {
         subject_did: &str,
         email: &str,
         anchor_id: &str,
+        _subject_host: &str,
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
         let _ = (subject_did, email, anchor_id);
         Ok(None)
@@ -142,6 +143,7 @@ pub trait AnchorSource: Send + Sync {
 pub async fn from_config(
     config: &crate::core::config::ChainAnchorConfig,
     service_did: Option<&str>,
+    host_context: Option<&HostContext>,
 ) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
     if !config.enabled {
         return Ok(None);
@@ -213,6 +215,7 @@ pub async fn from_config(
         sdk.clone(),
         config.service_id.clone(),
         config.vc_storage_path.clone(),
+        host_context.cloned(),
     );
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
@@ -379,9 +382,10 @@ impl AnchorSource for ChainSdkAnchorClient {
         subject_did: &str,
         email: &str,
         anchor_id: &str,
+        subject_host: &str,
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
         self.vc_issuer
-            .issue(subject_did, email, anchor_id)
+            .issue(subject_did, email, anchor_id, subject_host)
             .await
             .map(Some)
     }
@@ -407,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_config_returns_no_client() {
         let config = ChainAnchorConfig::default();
-        assert!(from_config(&config, None).await.unwrap().is_none());
+        assert!(from_config(&config, None, None).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -416,7 +420,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let error = from_config(&config, None)
+        let error = from_config(&config, None, None)
             .await
             .err()
             .expect("config error");

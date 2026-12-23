@@ -20,6 +20,7 @@ use aimail_protocol::mail::bind_proof_preimage;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use centralized_chain_service::{router, AppState, GenesisParticipant, ServiceConfig};
+use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
 use chain_sdk::keyvault_core::crypto::ed25519_dalek::Signer as _;
 use chain_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use chain_sdk::{
@@ -28,8 +29,9 @@ use chain_sdk::{
         keyvault_core::{crypto::encode_did_key, MemoryKeystore},
         DidSdkConfig, SigningContext,
     },
-    AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, ServiceDidBinding,
-    ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityState, ServiceKind,
+    AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, HostRuntime,
+    ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityState,
+    ServiceKind,
 };
 use secrecy::SecretString;
 use tower::ServiceExt as _;
@@ -43,6 +45,18 @@ fn ed_key(
     let signing = chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&seed);
     let did = encode_did_key(&signing.verifying_key().to_bytes());
     (signing, did)
+}
+
+struct GatewayHostFixedProvider;
+
+impl HostFingerprintProvider for GatewayHostFixedProvider {
+    fn provider_id(&self) -> &str {
+        "test.provider"
+    }
+
+    fn read(&self) -> Result<String, chain_sdk::did_sdk::DidSdkError> {
+        Ok("gateway-v4-host-binding-test-fingerprint".into())
+    }
 }
 
 async fn did_post(
@@ -262,7 +276,17 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         vc_storage_path: dir.path().join("gateway-vc"),
         attestation_trust_root: Some(trust_root),
     };
-    let source = from_config(&gateway_config, Some(&service_did))
+    let host_home = dir.path().join("gateway-host");
+    std::fs::create_dir_all(&host_home).unwrap();
+    let host_runtime = HostRuntime::initialize_main_with_providers(
+        &host_home,
+        vec![Arc::new(GatewayHostFixedProvider)],
+        Arc::new(MemoryHostSeedStore::new()),
+    )
+    .await
+    .unwrap();
+    let host_context = host_runtime.context();
+    let source = from_config(&gateway_config, Some(&service_did), Some(&host_context))
         .await
         .unwrap()
         .expect("gateway anchor client");
@@ -282,6 +306,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -303,6 +328,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -690,6 +716,28 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
             .and_then(serde_json::Value::as_str),
         Some(activation_email)
     );
+    assert!(
+        activation_vc.host_proof.is_some(),
+        "EmailBindingVC must carry its separate issuer Host proof"
+    );
+    assert_eq!(
+        activation_vc
+            .credential_subject
+            .get("profile")
+            .and_then(serde_json::Value::as_str),
+        Some("credential.email-binding-vc/v1")
+    );
+    assert_eq!(
+        activation_vc
+            .credential_subject
+            .get("subject_host")
+            .and_then(serde_json::Value::as_str),
+        Some(host_id)
+    );
+    assert!(activation_vc
+        .credential_subject
+        .get("issuer_host")
+        .is_some_and(serde_json::Value::is_object));
     assert!(
         activation_vc.anchor_id.is_none(),
         "EmailBindingVC is not a credential-anchor IssuedVc"

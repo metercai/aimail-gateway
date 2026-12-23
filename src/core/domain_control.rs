@@ -328,6 +328,10 @@ mod tests {
             subject: Some(chain_sdk::AnchorSubject::Domain("example.com".into())),
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         };
         let resolver = Fake(vec!["ev-anchor=chain:anchor-domain".into()]);
         db.upsert_domain_control(

@@ -208,6 +208,7 @@ pub async fn enroll_did_binding(
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -243,8 +244,28 @@ pub async fn enroll_did_binding(
         .map(|binding| binding.is_primary)
         .unwrap_or(false);
     let email_binding_vc = if purpose == "mail-signing" {
+        // Transitional subjectHost source until activation atomically creates the authoritative
+        // AddressHostBinding (owner decision B).
+        let binding = db
+            .get_address_workspace_binding(&address)
+            .await
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database_error",
+                    &error.to_string(),
+                )
+            })?;
+        let Some(binding) = binding.filter(|binding| binding.is_active_at(chrono::Utc::now()))
+        else {
+            return Err(binding_error(
+                StatusCode::CONFLICT,
+                "address_workspace_binding_required",
+                "EmailBindingVC subjectHost requires an active AddressWorkspaceBinding",
+            ));
+        };
         client
-            .issue_email_binding_vc(&did, &address, &anchor_id)
+            .issue_email_binding_vc(&did, &address, &anchor_id, &binding.holder_host_id)
             .await
             .map_err(|error| {
                 binding_error(
@@ -415,6 +436,7 @@ pub async fn renew_binding(
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -458,8 +480,28 @@ pub async fn renew_binding(
         ));
     }
     let email_binding_vc = if purpose == "mail-signing" {
+        // Transitional subjectHost source until activation atomically creates the authoritative
+        // AddressHostBinding (owner decision B).
+        let binding = db
+            .get_address_workspace_binding(&address)
+            .await
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database_error",
+                    &error.to_string(),
+                )
+            })?;
+        let Some(binding) = binding.filter(|binding| binding.is_active_at(chrono::Utc::now()))
+        else {
+            return Err(binding_error(
+                StatusCode::CONFLICT,
+                "address_workspace_binding_required",
+                "EmailBindingVC subjectHost requires an active AddressWorkspaceBinding",
+            ));
+        };
         client
-            .issue_email_binding_vc(&did, &address, &anchor_id)
+            .issue_email_binding_vc(&did, &address, &anchor_id, &binding.holder_host_id)
             .await
             .map_err(|error| {
                 binding_error(

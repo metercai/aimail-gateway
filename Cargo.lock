@@ -537,7 +537,7 @@ dependencies = [
 [[package]]
 name = "centralized-chain-service"
 version = "0.5.1"
-source = "git+https://github.com/metercai/chain-owner?branch=main#a840137564be0ab953f63ab50bb3acb53f9df50c"
+source = "git+https://github.com/metercai/chain-owner?branch=main#8ffabad6255e48e1531862ba1b278eb89bd9805e"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -608,7 +608,7 @@ dependencies = [
 [[package]]
 name = "chain-owner-sdk"
 version = "0.5.1"
-source = "git+https://github.com/metercai/chain-owner?branch=main#a840137564be0ab953f63ab50bb3acb53f9df50c"
+source = "git+https://github.com/metercai/chain-owner?branch=main#8ffabad6255e48e1531862ba1b278eb89bd9805e"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -627,7 +627,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.5.1"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#aadcae92e34cb89f26fac9e7e420a42d6d523df6"
+source = "git+https://github.com/metercai/chain-sdk?branch=main#e6369e719afb4bf1973ed90d3f0cf5609e009d37"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -937,7 +937,7 @@ dependencies = [
 [[package]]
 name = "did-sdk"
 version = "0.6.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#7cb4aed73edde2e5e22fae1f9c15caf8bd046f18"
+source = "git+https://github.com/metercai/did-sdk?branch=main#00d7de82f9351abea3db423471f6805e2d991a3d"
 dependencies = [
  "argon2",
  "async-lock",
@@ -968,7 +968,7 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#7cb4aed73edde2e5e22fae1f9c15caf8bd046f18"
+source = "git+https://github.com/metercai/did-sdk?branch=main#00d7de82f9351abea3db423471f6805e2d991a3d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1134,7 +1134,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2746,7 +2746,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3148,10 +3148,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
