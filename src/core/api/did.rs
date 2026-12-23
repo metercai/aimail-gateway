@@ -386,6 +386,28 @@ pub async fn publish_key_encryption(
             "M3 requires a chain_anchor source",
         ));
     };
+    let Some(host_binding) = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .get_active_address_host_binding(&address, chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            publish_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+    else {
+        return Err(publish_error(
+            StatusCode::CONFLICT,
+            "address_host_binding_required",
+            "host-grounded Address anchors require an active AddressHostBinding",
+        ));
+    };
+    let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
     let payload_hash = aimail_protocol::anchor::payload_hash(
         &aimail_protocol::anchor::key_encryption_preimage(&did, &address, &issuer, &enc_pub_b64)
@@ -408,6 +430,7 @@ pub async fn publish_key_encryption(
                 public_payload: Some(serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did})),
                 service_id: None,
                 idempotency_key: None,
+                subject_host: Some(subject_host),
                 ..Default::default()
             },
         )

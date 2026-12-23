@@ -8,12 +8,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::anchor_claim::{verify_anchor_type_claim, AnchorClaimContext};
+use chain_sdk::did_sdk::anchor_claim::AnchorClaimContext;
 use chain_sdk::did_sdk::host::{HostContext, HostRef};
 use chain_sdk::did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, SignatureRequest, SignatureResponse,
     VcIssueRequest, VpRequest, VpResponse,
 };
+use chain_sdk::did_sdk::verify_hosted_anchor_claim;
 use chain_sdk::did_sdk::{
     build_did_sdk_with_vault, CredentialIssuer, DidSdkConfig, DidSdkError,
     EmailBindingVcIssueRequest, RequestHandler, Signature, VerifiableCredential,
@@ -98,6 +99,11 @@ impl EmailBindingVcIssuer {
         if anchor.revoked {
             return Err(ChainSdkError::AnchorRevoked(anchor_id.to_string()));
         }
+        if anchor.subject_host.as_deref() != Some(subject_host) {
+            return Err(ChainSdkError::InvalidArgument(format!(
+                "anchor {anchor_id} subjectHost does not match the active AddressHostBinding"
+            )));
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -105,7 +111,7 @@ impl EmailBindingVcIssuer {
         if anchor.valid_until != 0 && now >= anchor.valid_until {
             return Err(ChainSdkError::AnchorExpired(anchor_id.to_string()));
         }
-        verify_anchor_type_claim(
+        verify_hosted_anchor_claim(
             &anchor,
             &AnchorClaimContext::EmailBinding {
                 did: subject_did,

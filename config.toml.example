@@ -165,8 +165,9 @@ service_id = "svc:base"                   # REQUIRED stable ServiceID; replace p
 # home = "/var/lib/aimail-gateway/host"
 # mode = "open"                           # open | initialize
 #
-# The chain-anchor EmailBindingVC issuer Host proof also uses this Host context;
-# issuing EmailBindingVC fails closed when [host] is disabled. Address HostBinding
+# Gateway-created EmailBinding/KeyEncryption/DomainControl anchors and the
+# chain-anchor EmailBindingVC issuer Host proof also use this Host context;
+# creating those anchors or issuing EmailBindingVC fails closed when [host] is disabled. Address HostBinding
 # authority additionally requires the ServiceIdentity issuer-did/ Ed25519 key; the
 # issuer DID must be a did:key. When that authority is configured, activation
 # requires an AddressHostBinding: the preflight offer is signed by the Host and

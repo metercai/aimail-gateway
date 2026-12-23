@@ -187,6 +187,24 @@ pub async fn enroll_did_binding(
             "M3 requires a chain_anchor source",
         ));
     };
+    let Some(host_binding) = db
+        .get_active_address_host_binding(&address, chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+    else {
+        return Err(binding_error(
+            StatusCode::CONFLICT,
+            "address_host_binding_required",
+            "host-grounded Address anchors require an active AddressHostBinding",
+        ));
+    };
+    let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
         .map_err(|error| {
@@ -208,6 +226,7 @@ pub async fn enroll_did_binding(
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                subject_host: Some(subject_host.clone()),
                 ..Default::default()
             },
         )
@@ -244,25 +263,8 @@ pub async fn enroll_did_binding(
         .map(|binding| binding.is_primary)
         .unwrap_or(false);
     let email_binding_vc = if purpose == "mail-signing" {
-        let binding = db
-            .get_active_address_host_binding(&address, chrono::Utc::now())
-            .await
-            .map_err(|error| {
-                binding_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "database_error",
-                    &error.to_string(),
-                )
-            })?;
-        let Some(binding) = binding else {
-            return Err(binding_error(
-                StatusCode::CONFLICT,
-                "address_host_binding_required",
-                "EmailBindingVC subjectHost requires an active AddressHostBinding",
-            ));
-        };
         client
-            .issue_email_binding_vc(&did, &address, &anchor_id, &binding.host_id)
+            .issue_email_binding_vc(&did, &address, &anchor_id, &subject_host)
             .await
             .map_err(|error| {
                 binding_error(
@@ -413,6 +415,24 @@ pub async fn renew_binding(
             "M3 requires a chain_anchor source",
         ));
     };
+    let Some(host_binding) = db
+        .get_active_address_host_binding(&address, chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+    else {
+        return Err(binding_error(
+            StatusCode::CONFLICT,
+            "address_host_binding_required",
+            "host-grounded Address anchors require an active AddressHostBinding",
+        ));
+    };
+    let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
         .map_err(|error| {
@@ -433,6 +453,7 @@ pub async fn renew_binding(
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                subject_host: Some(subject_host.clone()),
                 ..Default::default()
             },
         )
@@ -477,25 +498,8 @@ pub async fn renew_binding(
         ));
     }
     let email_binding_vc = if purpose == "mail-signing" {
-        let binding = db
-            .get_active_address_host_binding(&address, chrono::Utc::now())
-            .await
-            .map_err(|error| {
-                binding_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "database_error",
-                    &error.to_string(),
-                )
-            })?;
-        let Some(binding) = binding else {
-            return Err(binding_error(
-                StatusCode::CONFLICT,
-                "address_host_binding_required",
-                "EmailBindingVC subjectHost requires an active AddressHostBinding",
-            ));
-        };
         client
-            .issue_email_binding_vc(&did, &address, &anchor_id, &binding.host_id)
+            .issue_email_binding_vc(&did, &address, &anchor_id, &subject_host)
             .await
             .map_err(|error| {
                 binding_error(

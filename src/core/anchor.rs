@@ -7,6 +7,11 @@ use std::sync::Arc;
 
 use crate::core::binding_vc::EmailBindingVcIssuer;
 use async_trait::async_trait;
+use chain_sdk::did_sdk::{
+    AnchorHostEvidenceClaims, ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE,
+    ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE, ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE,
+    DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE, KEY_ENCRYPTION_PROFILE,
+};
 use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
     AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor,
@@ -223,6 +228,7 @@ pub async fn from_config(
         config.service_id.clone(),
         Some(service_did),
         vc_issuer,
+        host_context.cloned(),
     ))))
 }
 
@@ -261,6 +267,28 @@ pub struct ChainSdkAnchorClient {
     service_id: String,
     service_did: Option<String>,
     vc_issuer: EmailBindingVcIssuer,
+    host_context: Option<HostContext>,
+}
+
+fn anchor_host_profile(anchor_type: &AnchorType) -> Option<(&'static str, &'static str, bool)> {
+    match anchor_type {
+        AnchorType::EmailBinding => Some((
+            EMAIL_BINDING_PROFILE,
+            ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
+            true,
+        )),
+        AnchorType::KeyEncryption => Some((
+            KEY_ENCRYPTION_PROFILE,
+            ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE,
+            true,
+        )),
+        AnchorType::DomainControl => Some((
+            DOMAIN_CONTROL_PROFILE,
+            ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE,
+            false,
+        )),
+        _ => None,
+    }
 }
 
 impl ChainSdkAnchorClient {
@@ -273,6 +301,7 @@ impl ChainSdkAnchorClient {
         service_id: String,
         service_did: Option<String>,
         vc_issuer: EmailBindingVcIssuer,
+        host_context: Option<HostContext>,
     ) -> Self {
         Self {
             sdk,
@@ -280,6 +309,7 @@ impl ChainSdkAnchorClient {
             service_id,
             service_did,
             vc_issuer,
+            host_context,
         }
     }
 
@@ -313,6 +343,51 @@ impl AnchorSource for ChainSdkAnchorClient {
     ) -> Result<String, ChainSdkError> {
         if options.service_id.is_none() && !self.service_id.trim().is_empty() {
             options.service_id = Some(self.service_id.clone());
+        }
+        if let Some((profile, purpose, requires_subject_host)) = anchor_host_profile(&anchor_type) {
+            let Some(host) = self.host_context.as_ref() else {
+                return Err(ChainSdkError::InvalidArgument(
+                    "chain_anchor requires the Gateway Host identity for host-grounded anchors"
+                        .into(),
+                ));
+            };
+            if let Some(existing) = options.profile.as_deref() {
+                if existing != profile {
+                    return Err(ChainSdkError::InvalidArgument(format!(
+                        "anchor profile {existing} does not match {profile} for this anchor type"
+                    )));
+                }
+            }
+            if requires_subject_host && options.subject_host.is_none() {
+                return Err(ChainSdkError::InvalidArgument(
+                    "host-grounded Address anchor requires subject_host".into(),
+                ));
+            }
+            if !requires_subject_host && options.subject_host.is_some() {
+                return Err(ChainSdkError::InvalidArgument(
+                    "this host-grounded anchor profile forbids subject_host".into(),
+                ));
+            }
+            options.profile = Some(profile.to_string());
+            let claims = AnchorHostEvidenceClaims {
+                anchor_type: anchor_type.clone(),
+                issuer_did: self.sdk.participant_did().to_string(),
+                payload_hash: payload_hash.to_string(),
+                subject: options.subject.clone(),
+                subject_host: options.subject_host.clone(),
+                service_id: options.service_id.clone(),
+                delegated_by_did: None,
+                public_payload: options.public_payload.clone(),
+                issuer_host: host.host_ref(),
+            };
+            let signing_input = claims
+                .signing_input(profile)
+                .map_err(|error| ChainSdkError::InvalidArgument(error.to_string()))?;
+            let proof = host
+                .sign_execution(purpose, &signing_input)
+                .map_err(|error| ChainSdkError::SigningFailed(error.to_string()))?;
+            options.issuer_host = Some(host.host_ref());
+            options.issuer_host_proof = Some(proof);
         }
         self.sdk
             .create_anchor_with_options(anchor_type, payload_hash, valid_until, options)

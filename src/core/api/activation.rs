@@ -1176,6 +1176,7 @@ pub async fn activate_address_code_compat_handler(
                             public_payload: None,
                             service_id: None,
                             idempotency_key: None,
+                            subject_host: Some(subject_host.clone()),
                             ..Default::default()
                         },
                     )
@@ -1259,6 +1260,7 @@ pub async fn activate_address_code_compat_handler(
                                 public_payload: None,
                                 service_id: None,
                                 idempotency_key: None,
+                                subject_host: Some(subject_host.clone()),
                                 ..Default::default()
                             },
                         )
@@ -1323,6 +1325,7 @@ pub async fn activate_address_code_compat_handler(
                         ),
                         service_id: None,
                         idempotency_key: None,
+                        subject_host: Some(subject_host.clone()),
                         ..Default::default()
                     },
                 )

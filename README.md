@@ -293,6 +293,11 @@ anchor through the gateway's attested anchor endpoint. Use a `did:key`
 IssuerDID as `controller_did` for AIMail delivery: AIMail's did-sdk has no
 host `did:web` resolver.
 
+Gateway-created EmailBinding, KeyEncryption and DomainControl anchors now carry their
+host-grounded Anchor profile plus `issuer_host`/`issuer_host_proof`; address anchors
+also carry `subject_host` from the active AddressHostBinding. EmailBindingVC issuance
+verifies that host evidence and rejects hostless anchors.
+
 ### Address workspace binding and manager transfer
 
 HostID is the stable `SelfIdentity.self_id`, while the HostDID stays the

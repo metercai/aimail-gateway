@@ -333,6 +333,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .await
     .unwrap();
     let host_context = host_runtime.context();
+    let host_id = host_context.host_id().to_string();
     let source = from_config(&gateway_config, Some(&service_did), Some(&host_context))
         .await
         .unwrap()
@@ -375,6 +376,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                subject_host: Some(host_id.clone()),
                 ..Default::default()
             },
         )
@@ -514,7 +516,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .await
     .unwrap();
     let activation_email = email;
-    let host_id = host_context.host_id().to_string();
     let workspace_binding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let proof_ts = chrono::Utc::now().timestamp();
     let api_did = user_sdk.generate_did_key().await.unwrap();
@@ -767,6 +768,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         activated.public_payload.is_none(),
         "chain-owner stores the fact anchor, not the VC body"
     );
+    assert_eq!(
+        activated.profile.as_deref(),
+        Some(chain_sdk::did_sdk::EMAIL_BINDING_PROFILE)
+    );
+    assert_eq!(activated.subject_host.as_deref(), Some(host_id.as_str()));
+    assert!(activated.issuer_host.is_some());
+    assert!(activated.issuer_host_proof.is_some());
     let activation_preimage =
         aimail_protocol::anchor::email_binding_preimage(&user_did, activation_email, &issuer_did)
             .unwrap();
@@ -862,6 +870,16 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let activation_key_anchor = activation["key_encryption_anchor_id"].as_str().unwrap();
     let activation_key_anchor = source.get_anchor(activation_key_anchor).await.unwrap();
     assert_eq!(activation_key_anchor.anchor_type, AnchorType::KeyEncryption);
+    assert_eq!(
+        activation_key_anchor.profile.as_deref(),
+        Some(chain_sdk::did_sdk::KEY_ENCRYPTION_PROFILE)
+    );
+    assert_eq!(
+        activation_key_anchor.subject_host.as_deref(),
+        Some(host_id.as_str())
+    );
+    assert!(activation_key_anchor.issuer_host.is_some());
+    assert!(activation_key_anchor.issuer_host_proof.is_some());
     assert_eq!(
         activation_key_anchor.public_payload,
         Some(serde_json::json!({"enc_pub_b64": activation_enc_pub, "did": user_did}))

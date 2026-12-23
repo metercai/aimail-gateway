@@ -263,6 +263,9 @@ hash 与 generation 调用 `/api/v1/public/activation-code/preflight`，响应�
 attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
 没有 host `did:web` resolver。
 
+Gateway 创建的 EmailBinding、KeyEncryption 与 DomainControl Anchor 现在携带各自的 host-grounded Anchor profile 以及 `issuer_host`/`issuer_host_proof`；地址类 Anchor 还携带来自 active AddressHostBinding 的 `subject_host`。EmailBindingVC 签发会校验这些 host evidence，并拒绝 hostless Anchor。
+
+
 ### 环境变量覆盖
 
 以下环境变量可覆盖同名配置项，优先级为：内置默认值 < `config.toml` < 环境变量（容器/CI 部署时可不改配置文件）：
