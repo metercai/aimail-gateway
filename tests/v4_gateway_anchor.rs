@@ -14,13 +14,17 @@ use aimail_base::core::api::types::{HttpState, SingleSlotLock};
 use aimail_base::core::config::ChainAnchorConfig;
 use aimail_base::core::config::Config;
 use aimail_base::core::email::factory::MailFactories;
+use aimail_base::core::host_authority::HostAuthority;
+use aimail_base::core::service_identity::{RootDomain, ServiceIdentity as GatewayServiceIdentity};
 use aimail_base::core::storage::Database;
 use aimail_base::core::strategy::{ExtensionProviders, RouterHook};
 use aimail_protocol::mail::bind_proof_preimage;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use centralized_chain_service::{router, AppState, GenesisParticipant, ServiceConfig};
-use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
+use chain_sdk::did_sdk::host::{
+    HostBindingClaims, HostFingerprintProvider, MemoryHostSeedStore, HOST_BINDING_ACCEPT_PURPOSE,
+};
 use chain_sdk::keyvault_core::crypto::ed25519_dalek::Signer as _;
 use chain_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use chain_sdk::{
@@ -29,9 +33,9 @@ use chain_sdk::{
         keyvault_core::{crypto::encode_did_key, MemoryKeystore},
         DidSdkConfig, SigningContext,
     },
-    AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, HostRuntime,
-    ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityState,
-    ServiceKind,
+    AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, HostContext,
+    HostRuntime, ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity,
+    ServiceIdentityState, ServiceKind,
 };
 use secrecy::SecretString;
 use tower::ServiceExt as _;
@@ -57,6 +61,49 @@ impl HostFingerprintProvider for GatewayHostFixedProvider {
     fn read(&self) -> Result<String, chain_sdk::did_sdk::DidSdkError> {
         Ok("gateway-v4-host-binding-test-fingerprint".into())
     }
+}
+
+async fn activation_host_binding_fields(
+    app: &axum::Router,
+    host: &HostContext,
+    code: &str,
+    host_id: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let current = host.current_host_key_binding();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/public/activation-code/preflight")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "code": code,
+                "host_id": host_id,
+                "initial_host_key_binding_hash": current.binding_hash(),
+                "initial_hkb_generation": current.generation,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let preflight: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(preflight["valid"], true, "preflight rejected: {preflight}");
+    let claims_value = preflight["address_host_binding_offer"]["claims"].clone();
+    assert!(
+        !claims_value.is_null(),
+        "preflight did not return AddressHostBinding claims: {preflight}"
+    );
+    let claims: HostBindingClaims = serde_json::from_value(claims_value.clone()).unwrap();
+    let proof = host
+        .sign_execution(
+            HOST_BINDING_ACCEPT_PURPOSE,
+            &claims.signing_input().unwrap(),
+        )
+        .unwrap();
+    (claims_value, serde_json::to_value(proof).unwrap())
 }
 
 async fn did_post(
@@ -377,8 +424,32 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     // Exercise the production public-discovery path (subject-scoped chain-owner query), not the
     // injected test source branch.
     config.chain_anchor = gateway_config.clone();
+    let identity_keystore = Arc::new(
+        FileKeystore::new(
+            gateway_config.key_vault_path.clone(),
+            SecretString::from(password.to_string()),
+        )
+        .unwrap(),
+    );
+    let gateway_service_identity = Arc::new(GatewayServiceIdentity {
+        vault: identity_keystore,
+        service_key: service_did_key.clone(),
+        service_did: service_did.clone(),
+        issuer_key: Some(issuer_key.clone()),
+        issuer_did: Some(issuer_did.clone()),
+        operator_key: Some(operator.clone()),
+        operator_ss58: Some(operator_local.clone()),
+        service_id: "service:test".into(),
+        domain: RootDomain::Gateway,
+    });
+    let host_authority = Arc::new(HostAuthority::new(
+        host_context.clone(),
+        gateway_service_identity,
+    ));
+    let factories = MailFactories::new(db.clone(), &gateway_dir, Arc::new(BaseSystemStore))
+        .with_host_authority(host_authority);
     let state = HttpState {
-        factories: MailFactories::new(db.clone(), &gateway_dir, Arc::new(BaseSystemStore)),
+        factories,
         metrics: Arc::new(Metrics::new()),
         config,
         trigger_tx,
@@ -396,7 +467,9 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let mut state = state;
     state.factories = state.factories.with_fresh_install(true);
     let hook: Arc<dyn RouterHook> = Arc::new(BaseRouterHook(state.clone()));
-    let app = create_router(state.clone(), hook, None, None, None, None);
+    let app = create_router(state.clone(), hook, None, None, None, None).merge(
+        aimail_base::core::api::activation::base_activation_router(state.clone()),
+    );
     let response = app
         .clone()
         .oneshot(
@@ -441,7 +514,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .await
     .unwrap();
     let activation_email = email;
-    let host_id = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let host_id = host_context.host_id().to_string();
     let workspace_binding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let proof_ts = chrono::Utc::now().timestamp();
     let api_did = user_sdk.generate_did_key().await.unwrap();
@@ -500,7 +573,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let client_preimage = aimail_base::core::client::client_join_preimage(
         "sys-test",
         &client_id,
-        host_id,
+        &host_id,
         activation_email,
         &api_did,
         &sha256_hex(activation_code),
@@ -511,7 +584,9 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .unwrap();
     let client_proof =
         aimail_protocol::mail::base64url_encode(&client_signing.sign(&client_preimage).to_bytes());
-    let activation_body = serde_json::json!({
+    let (host_binding_claims, host_binding_acceptance) =
+        activation_host_binding_fields(&app, &host_context, activation_code, &host_id).await;
+    let mut activation_body = serde_json::json!({
         "code": activation_code,
         "email_address": activation_email,
         "host_id": host_id,
@@ -529,6 +604,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         "client_proof_ts": proof_ts,
         "client_proof_nonce": client_nonce,
     });
+    activation_body["host_binding_claims"] = host_binding_claims;
+    activation_body["host_binding_acceptance"] = host_binding_acceptance;
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/activate-address-code")
@@ -543,9 +620,20 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .unwrap();
     let activation: serde_json::Value = serde_json::from_slice(&activation_bytes).unwrap();
     assert_eq!(activation["host_id"], host_id);
+    assert_eq!(activation["subject_host"], host_id);
     assert_eq!(activation["workspace_binding"], workspace_binding);
     assert_eq!(activation["mapping_version"], 1);
     assert_eq!(activation["binding_state"], "active");
+    let active_host_binding = db
+        .get_active_address_host_binding(activation_email, chrono::Utc::now())
+        .await
+        .unwrap()
+        .expect("activation must atomically persist an AddressHostBinding");
+    assert_eq!(active_host_binding.host_id, host_id);
+    assert_eq!(
+        activation["address_host_binding_hash"].as_str(),
+        Some(active_host_binding.binding_hash.as_str())
+    );
     let binding_row = db
         .get_address_workspace_binding(activation_email)
         .await
@@ -560,7 +648,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
             .await
             .unwrap()
             .as_deref(),
-        Some(host_id)
+        Some(host_id.as_str())
     );
     assert!(
         db.get_api_key_by_email(activation_email)
@@ -583,6 +671,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     )
     .await
     .unwrap();
+    let (host_binding_claims, host_binding_acceptance) =
+        activation_host_binding_fields(&app, &host_context, second_code, &host_id).await;
     let (second_signing, second_client_id) = ed_key([0x43; 32]);
     let second_client_id = second_client_id
         .strip_prefix("did:key:")
@@ -593,7 +683,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let second_preimage = aimail_base::core::client::client_join_preimage(
         "sys-test",
         &second_client_id,
-        host_id,
+        &host_id,
         activation_email,
         "",
         &sha256_hex(second_code),
@@ -604,7 +694,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     .unwrap();
     let second_proof =
         aimail_protocol::mail::base64url_encode(&second_signing.sign(&second_preimage).to_bytes());
-    let second_body = serde_json::json!({
+    let mut second_body = serde_json::json!({
         "code": second_code,
         "email_address": activation_email,
         "host_id": host_id,
@@ -613,6 +703,8 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         "client_proof_ts": second_ts,
         "client_proof_nonce": second_nonce,
     });
+    second_body["host_binding_claims"] = host_binding_claims;
+    second_body["host_binding_acceptance"] = host_binding_acceptance;
     let second_request = Request::builder()
         .method("POST")
         .uri("/api/v1/activate-address-code")
@@ -732,7 +824,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
             .credential_subject
             .get("subject_host")
             .and_then(serde_json::Value::as_str),
-        Some(host_id)
+        Some(host_id.as_str())
     );
     assert!(activation_vc
         .credential_subject

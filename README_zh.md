@@ -247,12 +247,20 @@ ServiceDID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 
 密钥材料仍在时，网关失败关闭，不会自动生成替代身份。每个 ServiceDID/state 目录只应有一个
 活跃网关实例，生产环境所有身份、密码、VC 钱包与数据库路径都应配置为绝对路径或持久卷。
 
+当 Gateway 配置了 Address HostBinding authority（`[host]` 及 `issuer-did/` Service issuer
+key）时，激活还会创建 Address HostBinding。Host 先以激活码、`host_id`、当前 HostKeyBinding
+hash 与 generation 调用 `/api/v1/public/activation-code/preflight`，响应返回
+`address_host_binding_offer.claims`；Host 对该 claims 签名后，把 `host_binding_claims` 与
+`host_binding_acceptance` 随 `/api/v1/activate-address-code` 提交。Gateway 将 AddressHostBinding
+与 AddressWorkspaceBinding 以相同有效期原子提交。
+
 对于每个新建的 mail-signing EmailBinding 事实锚，网关签发一个 `EmailBindingVC`，并在激活、
 `/api/v1/did/bindings` 与 `/api/v1/did/bindings/renew` 的 mail-signing 响应中内联返回字段
 `email_binding_vc`。VC 携带 `credential.email-binding-vc/v1` profile、`issuer_host`、
-`subject_host` 及独立的顶层 Host proof；签发要求 `[host]` 身份已启用。VC 的
-`credentialStatus.anchorId` 指向 chain-owner 中的事实锚；chain-owner 只保存该锚。AIMail 将 VC
-保存到本地凭证库，用于 R2，并通过网关的 attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
+`subject_host` 及独立的顶层 Host proof；签发要求 `[host]` 身份已启用。VC 的 `subject_host`
+来自当前 active AddressHostBinding 记录。VC 的 `credentialStatus.anchorId` 指向 chain-owner
+中的事实锚；chain-owner 只保存该锚。AIMail 将 VC 保存到本地凭证库，用于 R2，并通过网关的
+attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
 没有 host `did:web` resolver。
 
 ### 环境变量覆盖

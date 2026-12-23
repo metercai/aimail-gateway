@@ -24,7 +24,7 @@ use crate::core::storage::{
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
 /// Maximum accepted age of an Address HostBinding offer's `valid_from` at issuance.
-const ADDRESS_HOST_BINDING_OFFER_MAX_AGE_SECS: u64 = 600;
+pub(crate) const ADDRESS_HOST_BINDING_OFFER_MAX_AGE_SECS: u64 = 600;
 
 /// Request for the authority's proposed Address HostBinding claims.
 #[derive(Debug, Deserialize)]

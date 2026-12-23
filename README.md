@@ -270,12 +270,22 @@ Run one active gateway instance per ServiceDID/state directory and use absolute,
 persistent paths or volumes for all identity, password, VC-wallet and database
 paths.
 
+Activation also creates the Address HostBinding when the Gateway has an Address
+HostBinding authority (`[host]` plus the `issuer-did/` Service issuer key). The
+Host first calls `/api/v1/public/activation-code/preflight` with the activation
+code, `host_id`, current HostKeyBinding hash and generation; the response carries
+`address_host_binding_offer.claims`. The Host signs that claims input and submits
+`host_binding_claims` plus `host_binding_acceptance` with
+`/api/v1/activate-address-code`. The Gateway commits the AddressHostBinding and
+AddressWorkspaceBinding atomically with the same validity window.
+
 The gateway issues an `EmailBindingVC` for each new mail-signing EmailBinding
 fact anchor and returns it inline as `email_binding_vc` in the activation
 response and in mail-signing `/api/v1/did/bindings` and
 `/api/v1/did/bindings/renew` responses. The VC now carries the
 `credential.email-binding-vc/v1` profile, `issuer_host`, `subject_host`, and a
 separate top-level Host proof; the `[host]` identity must be enabled to issue it.
+The VC's `subject_host` comes from the active AddressHostBinding record.
 The VC's `credentialStatus.anchorId` references the chain-owner anchor;
 chain-owner stores only that anchor. AIMail
 saves the VC in its local credential store and uses it for R2, checking the

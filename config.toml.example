@@ -139,7 +139,7 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # password_file = "/data/gateway-chain-keyvault.password"
 # allow_auto_generate_password = false    # production: manage the 0600 password file explicitly
 # operator_key = "chain-account/..."      # chain-account sr25519 key id
-# participant_did_key = "participant-did/..." # participant-did/ or issuer-did/ ed25519 key id
+# participant_did_key = "issuer-did/..."    # issuer-did/ is required for the Gateway Address HostBinding authority
 service_id = "svc:base"                   # REQUIRED stable ServiceID; replace per deployment
 # service_did_key = "service-did/..."     # explicit ServiceDID key; required when enabled
 # vc_storage_path = "/data/gateway-chain-vc" # chain-sdk VC wallet path (gateway does not store the VC body)
@@ -168,10 +168,13 @@ service_id = "svc:base"                   # REQUIRED stable ServiceID; replace p
 # The chain-anchor EmailBindingVC issuer Host proof also uses this Host context;
 # issuing EmailBindingVC fails closed when [host] is disabled. Address HostBinding
 # authority additionally requires the ServiceIdentity issuer-did/ Ed25519 key; the
-# issuer DID must be a did:key. GET /api/v1/address-authority returns the Gateway's
-# own issuer and issuer_host metadata. Authenticated
-# POST /api/v1/address-host-bindings/offer and POST /api/v1/address-host-bindings
-# implement the Address HostBinding flow; the binding status endpoint is public.
+# issuer DID must be a did:key. When that authority is configured, activation
+# requires an AddressHostBinding: the preflight offer is signed by the Host and
+# submitted with activation, then committed atomically with AddressWorkspaceBinding.
+# GET /api/v1/address-authority returns the Gateway's own issuer and issuer_host
+# metadata. Authenticated POST /api/v1/address-host-bindings/offer and
+# POST /api/v1/address-host-bindings implement the standalone Address HostBinding
+# flow; the binding status endpoint is public.
 
 # ── Inbound DID results (M3.1) ──────────────────────────────────────────
 

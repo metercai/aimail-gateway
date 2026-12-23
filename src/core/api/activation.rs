@@ -12,7 +12,15 @@ use axum::{
 /// application window (same as advanced shared-domain defaults).
 const ADDRESS_CODE_TTL_HOURS: i64 = 24;
 
+use crate::core::api::address_host_binding::ADDRESS_HOST_BINDING_OFFER_MAX_AGE_SECS;
 use crate::core::api::types::{ErrorResponse, HttpState};
+use crate::core::storage::{
+    workspace_binding_valid_until_epoch, PendingActivationAddressHostBinding,
+};
+use chain_sdk::did_sdk::host::{
+    issue_principal_host_binding, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
+    HostBindingState, HostExecutionProof,
+};
 
 /// Canonical activation prompt rendered into both base and advanced address
 /// activation emails. Keep this the single source of truth: advanced imports
@@ -304,6 +312,240 @@ fn is_expired(expires_at: Option<&str>) -> bool {
     }
 }
 
+fn activation_host_binding_valid_until(
+    address_expires_at: Option<&str>,
+) -> Result<Option<u64>, String> {
+    let Some(epoch) = workspace_binding_valid_until_epoch(address_expires_at)
+        .map_err(|error| format!("resolve address validity: {error}"))?
+    else {
+        return Ok(None);
+    };
+    u64::try_from(epoch)
+        .map(Some)
+        .map_err(|_| "address validity is outside the supported range".to_string())
+}
+
+fn activation_host_binding_error(error: HostBindingError) -> (StatusCode, Json<ErrorResponse>) {
+    let (status, code) = match &error {
+        HostBindingError::SigningFailed(_) | HostBindingError::AuthorityRejected(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "address_authority_signing_failed",
+        ),
+        HostBindingError::NotActive => (StatusCode::CONFLICT, "address_host_binding_not_active"),
+        HostBindingError::InvalidField { .. }
+        | HostBindingError::UnsupportedProfile(_)
+        | HostBindingError::HostProofInvalid(_)
+        | HostBindingError::IssuerHostMismatch
+        | HostBindingError::HostIdMismatch => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_address_host_binding",
+        ),
+    };
+    activation_error(status, code, Some(error.to_string()))
+}
+
+async fn activation_address_host_binding_offer(
+    state: &HttpState,
+    email: &str,
+    host_id: &str,
+    initial_host_key_binding_hash: &str,
+    initial_hkb_generation: u64,
+) -> Result<serde_json::Value, String> {
+    let host_authority = state
+        .factories
+        .email
+        .env_factory
+        .host_authority()
+        .ok_or_else(|| "Gateway Host authority is not configured".to_string())?;
+    let issuer = host_authority
+        .address_issuer_did()
+        .ok_or_else(|| "Gateway Address-authority issuer is not configured".to_string())?
+        .to_string();
+    let address_meta = state
+        .factories
+        .email
+        .env_factory
+        .resolve_domain_addr_meta(email)
+        .await
+        .map_err(|error| format!("resolve address metadata: {error}"))?;
+    let expires_at = address_meta
+        .as_ref()
+        .and_then(|record| record.expires_at.clone());
+    let valid_until = activation_host_binding_valid_until(expires_at.as_deref())?;
+    let valid_from = u64::try_from(chrono::Utc::now().timestamp())
+        .map_err(|_| "current time is outside the supported range".to_string())?;
+    let claims = HostBindingClaims {
+        issuer,
+        subject_kind: "address".into(),
+        subject_id: email.to_string(),
+        host_id: host_id.to_string(),
+        role: None,
+        scope: None,
+        workspace: None,
+        valid_from,
+        valid_until,
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
+        initial_hkb_generation,
+        issuer_host: host_authority.host_ref(),
+    };
+    claims.validate().map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({ "claims": claims }))
+}
+
+async fn prepare_activation_address_host_binding(
+    state: &HttpState,
+    email: &str,
+    host_id: &str,
+    did_present: bool,
+    address_expires_at: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<Option<(PendingActivationAddressHostBinding, String)>, (StatusCode, Json<ErrorResponse>)>
+{
+    let host_authority = state.factories.email.env_factory.host_authority();
+    let has_address_authority = host_authority
+        .as_ref()
+        .is_some_and(|authority| authority.address_issuer_did().is_some());
+    if did_present && !has_address_authority {
+        return Err(activation_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "address_authority_unavailable",
+            Some("Gateway Address authority is required to issue a DID EmailBindingVC".into()),
+        ));
+    }
+    let claims_value = body.get("host_binding_claims").cloned();
+    let acceptance_value = body.get("host_binding_acceptance").cloned();
+    if claims_value.is_some() != acceptance_value.is_some() {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "address_host_binding_required",
+            Some(
+                "host_binding_claims and host_binding_acceptance must be supplied together".into(),
+            ),
+        ));
+    }
+    if (did_present || has_address_authority) && claims_value.is_none() {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "address_host_binding_required",
+            Some("activation requires AddressHostBinding claims and Host acceptance".into()),
+        ));
+    }
+    let Some(claims_value) = claims_value else {
+        return Ok(None);
+    };
+    let Some(authority) = host_authority else {
+        return Err(activation_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "address_authority_unavailable",
+            Some("Gateway Host authority is not configured".into()),
+        ));
+    };
+    let Some(issuer_did) = authority.address_issuer_did() else {
+        return Err(activation_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "address_authority_unavailable",
+            Some("Gateway Address-authority issuer is not configured".into()),
+        ));
+    };
+    let claims: HostBindingClaims = serde_json::from_value(claims_value).map_err(|error| {
+        activation_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_address_host_binding",
+            Some(error.to_string()),
+        )
+    })?;
+    let acceptance: HostExecutionProof =
+        serde_json::from_value(acceptance_value.expect("both host binding fields are present"))
+            .map_err(|error| {
+                activation_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_address_host_binding",
+                    Some(error.to_string()),
+                )
+            })?;
+    claims.validate().map_err(activation_host_binding_error)?;
+    let expected_valid_until =
+        activation_host_binding_valid_until(address_expires_at).map_err(|error| {
+            activation_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "address_host_binding_clock_error",
+                Some(error),
+            )
+        })?;
+    let now = u64::try_from(chrono::Utc::now().timestamp()).map_err(|_| {
+        activation_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "address_host_binding_clock_error",
+            Some("current time is outside the supported range".into()),
+        )
+    })?;
+    if claims.issuer != issuer_did
+        || claims.subject_kind != "address"
+        || claims.subject_id != email
+        || claims.host_id != host_id
+        || claims.role.is_some()
+        || claims.scope.is_some()
+        || claims.workspace.is_some()
+        || claims.binding_state != HostBindingState::Active
+        || claims.issuer_host != authority.host_ref()
+        || claims.valid_from > now
+        || claims
+            .valid_from
+            .saturating_add(ADDRESS_HOST_BINDING_OFFER_MAX_AGE_SECS)
+            < now
+        || claims.valid_until != expected_valid_until
+    {
+        return Err(activation_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_address_host_binding",
+            Some("HostBinding claims do not match the activation Address policy".into()),
+        ));
+    }
+    let signer: &dyn HostBindingAuthoritySigner = authority.address_issuer().ok_or_else(|| {
+        activation_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "address_authority_unavailable",
+            Some("Gateway Address-authority issuer is not configured".into()),
+        )
+    })?;
+    let binding =
+        issue_principal_host_binding(authority.host_context(), signer, claims, acceptance)
+            .await
+            .map_err(activation_host_binding_error)?;
+    let binding_hash = binding
+        .binding_hash()
+        .map_err(activation_host_binding_error)?;
+    let claims_json = serde_json::to_string(&binding.claims).map_err(|error| {
+        activation_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_error",
+            Some(error.to_string()),
+        )
+    })?;
+    let valid_until = expected_valid_until
+        .map(|value| {
+            i64::try_from(value).map_err(|_| {
+                activation_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "address_host_binding_clock_error",
+                    Some("address validity is outside the supported range".into()),
+                )
+            })
+        })
+        .transpose()?;
+    Ok(Some((
+        PendingActivationAddressHostBinding {
+            binding_hash: binding_hash.clone(),
+            host_id: binding.claims.host_id.clone(),
+            issuer_did: issuer_did.to_string(),
+            claims_json,
+            valid_until,
+        },
+        binding_hash,
+    )))
+}
+
 /// POST /api/v1/public/activation-code/preflight {code}
 /// Returns code metadata WITHOUT consuming the code.
 pub async fn preflight_activation_code_handler(
@@ -337,8 +579,9 @@ pub async fn preflight_activation_code_handler(
     } else {
         "system"
     };
-    Json(serde_json::json!({
-        "valid": !claimed && !frozen && !expired,
+    let valid = !claimed && !frozen && !expired;
+    let mut response = serde_json::json!({
+        "valid": valid,
         "code_type": code_type,
         "scope": scope,
         "system_id": system_id,
@@ -349,7 +592,44 @@ pub async fn preflight_activation_code_handler(
         "is_frozen": frozen,
         "expires_at": expires_at,
         "error": if claimed { "already claimed" } else if frozen { "frozen" } else if expired { "expired" } else { "" },
-    }))
+    });
+    if valid {
+        let host_id = body
+            .get("host_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let initial_host_key_binding_hash = body
+            .get("initial_host_key_binding_hash")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let initial_hkb_generation = body
+            .get("initial_hkb_generation")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let host_binding_requested = body.get("host_id").is_some()
+            || body.get("initial_host_key_binding_hash").is_some()
+            || body.get("initial_hkb_generation").is_some();
+        if host_binding_requested {
+            let email = email.trim().to_ascii_lowercase();
+            match activation_address_host_binding_offer(
+                &state,
+                &email,
+                &host_id,
+                &initial_host_key_binding_hash,
+                initial_hkb_generation,
+            )
+            .await
+            {
+                Ok(offer) => response["address_host_binding_offer"] = offer,
+                Err(error) => response["address_host_binding_error"] = serde_json::json!(error),
+            }
+        }
+    }
+    Json(response)
 }
 
 /// POST /api/v1/activate-address-code — AIMail-ClientJoin-v2 address activation.
@@ -736,6 +1016,32 @@ pub async fn activate_address_code_compat_handler(
             }
         }
     }
+    let address_meta = state
+        .factories
+        .email
+        .env_factory
+        .resolve_domain_addr_meta(&email)
+        .await
+        .ok()
+        .flatten();
+    let address_expires_at = address_meta.as_ref().and_then(|r| r.expires_at.clone());
+    let host_binding = prepare_activation_address_host_binding(
+        &state,
+        &email,
+        &host_id,
+        !did.is_empty(),
+        address_expires_at.as_deref(),
+        &body,
+    )
+    .await?;
+    let (pending_address_host_binding, address_host_binding_hash) = match host_binding {
+        Some((pending, hash)) => (Some(pending), Some(hash)),
+        None => (None, None),
+    };
+    let subject_host = pending_address_host_binding
+        .as_ref()
+        .map(|pending| pending.host_id.clone())
+        .unwrap_or_else(|| host_id.clone());
     // Step 2: mapping precheck. An active mapping may only be renewed by the same
     // holder/digest; a conflicting activation is refused BEFORE the code is consumed.
     // The final commit re-checks the same conditions atomically.
@@ -901,7 +1207,7 @@ pub async fn activate_address_code_compat_handler(
         did_anchor_id = Some(anchor);
         if let Some(anchor_id) = did_anchor_id.as_deref() {
             if let Some(vc) = client
-                .issue_email_binding_vc(&did, &email, anchor_id, &host_id)
+                .issue_email_binding_vc(&did, &email, anchor_id, &subject_host)
                 .await
                 .map_err(|error| {
                     activation_error(
@@ -1033,19 +1339,10 @@ pub async fn activate_address_code_compat_handler(
         did_issuer = Some(issuer);
     }
 
-    let address_meta = state
-        .factories
-        .email
-        .env_factory
-        .resolve_domain_addr_meta(&email)
-        .await
-        .ok()
-        .flatten();
     let manager_address = address_meta
         .as_ref()
         .map(|r| r.manager_address.clone())
         .unwrap_or_default();
-    let address_expires_at = address_meta.as_ref().and_then(|r| r.expires_at.clone());
     let welcome_eligible = !manager_address.trim().is_empty()
         && address_meta.as_ref().is_some_and(|r| {
             r.agent_persona.trim().is_empty() || r.agent_signature.trim().is_empty()
@@ -1055,38 +1352,60 @@ pub async fn activate_address_code_compat_handler(
     // AddressWorkspaceBinding transition and the membership row (stable host_id +
     // current HostDID). A late concurrent conflict must fail without leaving an
     // active binding or welcome.
-    let (binding_record, transition, _previous_client) = state
-        .factories
-        .email
-        .env_factory
-        .db
-        .commit_address_workspace_binding(
-            &client_claim,
-            &email,
-            &sid,
-            &host_id,
-            &workspace_binding,
-            address_expires_at.as_deref(),
-            welcome_eligible,
-        )
-        .await
-        .map_err(|e| match e {
-            crate::core::errors::AppError::Conflict(_) => (
+    let database = &state.factories.email.env_factory.db;
+    let committed = match pending_address_host_binding {
+        Some(pending) => {
+            database
+                .commit_activation_address_binding(
+                    &client_claim,
+                    &email,
+                    &sid,
+                    &host_id,
+                    &workspace_binding,
+                    address_expires_at.as_deref(),
+                    welcome_eligible,
+                    pending,
+                )
+                .await
+        }
+        None => {
+            database
+                .commit_address_workspace_binding(
+                    &client_claim,
+                    &email,
+                    &sid,
+                    &host_id,
+                    &workspace_binding,
+                    address_expires_at.as_deref(),
+                    welcome_eligible,
+                )
+                .await
+        }
+    };
+    let (binding_record, transition, _previous_client) = committed.map_err(|e| match e {
+        crate::core::errors::AppError::Conflict(code) if code == "address_host_binding_stale" => {
+            activation_error(
                 StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    error: "workspace_binding_conflict".to_string(),
-                    detail: Some(
-                        "an active workspace binding exists for a different HostID or workspace"
-                            .to_string(),
-                    ),
-                }),
-            ),
-            other => activation_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database error",
-                Some(other.to_string()),
-            ),
-        })?;
+                "address_host_binding_stale",
+                Some("the AddressHostBinding no longer matches the activation validity".into()),
+            )
+        }
+        crate::core::errors::AppError::Conflict(_) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "workspace_binding_conflict".to_string(),
+                detail: Some(
+                    "an active workspace binding exists for a different HostID or workspace"
+                        .to_string(),
+                ),
+            }),
+        ),
+        other => activation_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database error",
+            Some(other.to_string()),
+        ),
+    })?;
     tracing::info!(
         operation = "address_workspace_binding_committed",
         email = %email,
@@ -1120,6 +1439,8 @@ pub async fn activate_address_code_compat_handler(
             "workspace_binding": workspace_binding,
             "mapping_version": binding_record.mapping_version,
             "binding_state": binding_record.state,
+            "address_host_binding_hash": address_host_binding_hash,
+            "subject_host": subject_host,
             // M2: the DID side has its own names (`did_anchor_id` is the chain-owner anchor).
             "did_anchor_id": did_anchor_id,
             "email_binding_vc": email_binding_vc,

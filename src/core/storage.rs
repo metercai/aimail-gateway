@@ -1120,6 +1120,21 @@ pub struct AddressHostBindingRecord {
     pub revoked_at: Option<String>,
 }
 
+/// Address HostBinding that must be committed atomically with an activation's workspace binding.
+#[derive(Debug, Clone)]
+pub struct PendingActivationAddressHostBinding {
+    /// Immutable canonical claims hash.
+    pub binding_hash: String,
+    /// Bound HostID.
+    pub host_id: String,
+    /// Gateway Address-authority issuer DID.
+    pub issuer_did: String,
+    /// Serialized signed HostBinding claims.
+    pub claims_json: String,
+    /// Validity end (Unix seconds).
+    pub valid_until: Option<i64>,
+}
+
 /// Is a binding in the active state AND inside its validity window?
 ///
 /// Expiry does not delete the row: the state machine keeps `active`/`unbound`
@@ -3280,6 +3295,33 @@ impl Database {
         .await
     }
 
+    /// Find the currently active Address HostBinding for an address.
+    pub async fn get_active_address_host_binding(
+        &self,
+        email: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> AppResult<Option<AddressHostBindingRecord>> {
+        let email = email.trim().to_lowercase();
+        let now = now.timestamp();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                        valid_until, state, created_at, updated_at, revoked_at
+                 FROM address_host_bindings
+                 WHERE email_address = ?1
+                   AND state = 'active'
+                   AND (valid_until IS NULL OR valid_until >= ?2)
+                 ORDER BY created_at DESC, binding_hash DESC
+                 LIMIT 1",
+                params![email, now],
+                address_host_binding_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Explicitly revoke one Address HostBinding authority record (idempotent).
     ///
     /// This revokes the claims hash only; the AddressWorkspaceBinding remains unchanged. A later
@@ -3386,6 +3428,65 @@ impl Database {
         workspace_binding: &str,
         valid_until: Option<&str>,
         welcome_eligible: bool,
+    ) -> AppResult<(
+        AddressWorkspaceBindingRecord,
+        WorkspaceBindingTransition,
+        Option<String>,
+    )> {
+        self.commit_address_workspace_binding_inner(
+            aimail_client_id,
+            email,
+            system_id,
+            host_id,
+            workspace_binding,
+            valid_until,
+            welcome_eligible,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically commit an activation's AddressWorkspaceBinding and AddressHostBinding.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_activation_address_binding(
+        &self,
+        aimail_client_id: &str,
+        email: &str,
+        system_id: &str,
+        host_id: &str,
+        workspace_binding: &str,
+        valid_until: Option<&str>,
+        welcome_eligible: bool,
+        pending_host_binding: PendingActivationAddressHostBinding,
+    ) -> AppResult<(
+        AddressWorkspaceBindingRecord,
+        WorkspaceBindingTransition,
+        Option<String>,
+    )> {
+        self.commit_address_workspace_binding_inner(
+            aimail_client_id,
+            email,
+            system_id,
+            host_id,
+            workspace_binding,
+            valid_until,
+            welcome_eligible,
+            Some(pending_host_binding),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_address_workspace_binding_inner(
+        &self,
+        aimail_client_id: &str,
+        email: &str,
+        system_id: &str,
+        host_id: &str,
+        workspace_binding: &str,
+        valid_until: Option<&str>,
+        welcome_eligible: bool,
+        pending_host_binding: Option<PendingActivationAddressHostBinding>,
     ) -> AppResult<(
         AddressWorkspaceBindingRecord,
         WorkspaceBindingTransition,
@@ -3518,6 +3619,53 @@ impl Database {
                             params![email, previous_owner, client, system_id],
                         )?;
                     }
+                }
+                if let Some(pending) = pending_host_binding {
+                    let workspace_state: (String, String, Option<String>) = tx.query_row(
+                        "SELECT state, holder_host_id, valid_until
+                         FROM address_workspace_binding WHERE email_address = ?1",
+                        params![email],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    if workspace_state.0 != "active"
+                        || workspace_state.1 != pending.host_id
+                        || workspace_binding_valid_until_epoch(workspace_state.2.as_deref())?
+                            != pending.valid_until
+                    {
+                        return Err(AppError::Conflict(
+                            "address_host_binding_stale".to_string(),
+                        ));
+                    }
+                    tx.execute(
+                        "UPDATE address_host_bindings
+                         SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+                         WHERE email_address = ?1 AND state = 'active' AND binding_hash <> ?3",
+                        params![email, now, pending.binding_hash],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO address_host_bindings
+                            (binding_hash, email_address, host_id, issuer_did, claims_json,
+                             valid_until, state, created_at, updated_at, revoked_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, NULL)
+                         ON CONFLICT(binding_hash) DO UPDATE SET
+                            email_address = excluded.email_address,
+                            host_id = excluded.host_id,
+                            issuer_did = excluded.issuer_did,
+                            claims_json = excluded.claims_json,
+                            valid_until = excluded.valid_until,
+                            state = 'active',
+                            updated_at = excluded.updated_at,
+                            revoked_at = NULL",
+                        params![
+                            pending.binding_hash,
+                            email,
+                            pending.host_id,
+                            pending.issuer_did,
+                            pending.claims_json,
+                            pending.valid_until,
+                            now
+                        ],
+                    )?;
                 }
                 let record = tx.query_row(
                     "SELECT email_address, system_id, holder_host_id, workspace_binding,
