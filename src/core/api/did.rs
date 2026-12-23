@@ -8,20 +8,6 @@ use axum::{
 };
 use serde_json::Value;
 
-/// Minimal public anchor projection: trust-chain and key-discovery fields only.
-#[derive(serde::Deserialize)]
-struct PublicKeyAnchor {
-    anchor_id: String,
-    anchor_type: chain_sdk::AnchorType,
-    issuer_did: String,
-    payload_hash: String,
-    revoked: bool,
-    created_at: u64,
-    valid_until: u64,
-    subject: Option<chain_sdk::AnchorSubject>,
-    public_payload: Option<Value>,
-}
-
 use crate::core::api::types::{ErrorResponse, HttpState};
 
 /// `GET /api/v1/did/anchor/:anchor_id` and `?nonce=...`.
@@ -140,57 +126,65 @@ pub async fn list_key_encryption_anchors(
     };
     // Public discovery must not become a full enumeration of the anchor store. Production
     // gateways query chain-owner by subject; the injected anchor source is the test/offline path.
-    let anchors: Vec<PublicKeyAnchor> = client
+    // Listing summaries is only the first step: each current candidate is read in full so the
+    // client receives the immutable Anchor Host evidence it needs to verify the key.
+    let candidates = client
         .list_anchors_by_subject(&address, Some(chain_sdk::AnchorType::KeyEncryption))
         .await
-        .map_err(map_anchor_error)?
-        .into_iter()
-        .map(|anchor| PublicKeyAnchor {
-            anchor_id: anchor.anchor_id,
-            anchor_type: anchor.anchor_type,
-            issuer_did: anchor.issuer_did,
-            payload_hash: anchor.payload_hash,
-            revoked: anchor.revoked,
-            created_at: anchor.created_at,
-            valid_until: anchor.valid_until,
-            subject: anchor.subject,
-            public_payload: anchor.public_payload,
-        })
-        .collect();
+        .map_err(map_anchor_error)?;
     let now = chrono::Utc::now().timestamp().max(0) as u64;
-    let matching: Vec<Value> = anchors
-        .into_iter()
-        .filter(|anchor| {
-            matches!(
-                anchor.subject.as_ref(),
+    let mut matching = Vec::new();
+    for summary in candidates {
+        if !matches!(
+            &summary.subject,
+            Some(chain_sdk::AnchorSubject::Email(email)) if email.eq_ignore_ascii_case(&address)
+        ) {
+            continue;
+        }
+        if summary.revoked || (summary.valid_until != 0 && summary.valid_until <= now) {
+            continue;
+        }
+        let anchor = client
+            .get_anchor(&summary.anchor_id)
+            .await
+            .map_err(map_anchor_error)?;
+        if anchor.anchor_type != chain_sdk::AnchorType::KeyEncryption
+            || anchor.revoked
+            || (anchor.valid_until != 0 && anchor.valid_until <= now)
+            || !matches!(
+                &anchor.subject,
                 Some(chain_sdk::AnchorSubject::Email(email)) if email.eq_ignore_ascii_case(&address)
             )
-        })
-        // The public discovery surface returns only current, usable keys. Historical/revoked
-        // anchors remain reachable by anchor id through the public by-id endpoint.
-        .filter(|anchor| !anchor.revoked && (anchor.valid_until == 0 || anchor.valid_until > now))
-        .map(|anchor| {
-            let mut public_payload = serde_json::Map::new();
-            if let Some(serde_json::Value::Object(payload)) = anchor.public_payload.as_ref() {
-                for key in ["did", "enc_pub_b64"] {
-                    if let Some(value) = payload.get(key) {
-                        public_payload.insert(key.to_string(), value.clone());
-                    }
+        {
+            continue;
+        }
+        let mut public_payload = serde_json::Map::new();
+        if let Some(Value::Object(payload)) = anchor.public_payload.as_ref() {
+            for key in ["did", "enc_pub_b64"] {
+                if let Some(value) = payload.get(key) {
+                    public_payload.insert(key.to_string(), value.clone());
                 }
             }
-            serde_json::json!({
-                "anchor_id": anchor.anchor_id,
-                "anchor_type": anchor.anchor_type,
-                "issuer_did": anchor.issuer_did,
-                "payload_hash": anchor.payload_hash,
-                "revoked": anchor.revoked,
-                "created_at": anchor.created_at,
-                "valid_until": anchor.valid_until,
-                "subject": anchor.subject,
-                "public_payload": serde_json::Value::Object(public_payload),
-            })
-        })
-        .collect();
+        }
+        matching.push(serde_json::json!({
+            "anchor_id": anchor.anchor_id,
+            "anchor_type": anchor.anchor_type,
+            "submitter_id": anchor.submitter_id,
+            "issuer_did": anchor.issuer_did,
+            "delegated_by_did": anchor.delegated_by_did,
+            "payload_hash": anchor.payload_hash,
+            "revoked": anchor.revoked,
+            "created_at": anchor.created_at,
+            "valid_until": anchor.valid_until,
+            "subject": anchor.subject,
+            "public_payload": Value::Object(public_payload),
+            "service_id": anchor.service_id,
+            "profile": anchor.profile,
+            "issuer_host": anchor.issuer_host,
+            "issuer_host_proof": anchor.issuer_host_proof,
+            "subject_host": anchor.subject_host,
+        }));
+    }
     Ok(Json(
         serde_json::json!({ "address": address, "keys": matching }),
     ))

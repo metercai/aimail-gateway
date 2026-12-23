@@ -263,7 +263,7 @@ hash 与 generation 调用 `/api/v1/public/activation-code/preflight`，响应�
 attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
 没有 host `did:web` resolver。
 
-Gateway 创建的 EmailBinding、KeyEncryption 与 DomainControl Anchor 现在携带各自的 host-grounded Anchor profile 以及 `issuer_host`/`issuer_host_proof`；地址类 Anchor 还携带来自 active AddressHostBinding 的 `subject_host`。EmailBindingVC 签发会校验这些 host evidence，并拒绝 hostless Anchor。
+Gateway 创建的 EmailBinding、KeyEncryption 与 DomainControl Anchor 现在携带各自的 host-grounded Anchor profile 以及 `issuer_host`/`issuer_host_proof`；地址类 Anchor 还携带来自 active AddressHostBinding 的 `subject_host`。EmailBindingVC 签发会校验这些 host evidence，并拒绝 hostless Anchor。公开的密钥加密发现接口（`GET /api/v1/did/keys/:address?purpose=key-encryption`）会为每个当前 KeyEncryption Anchor 返回 host-evidence 字段，客户端可以在使用收件人密钥前校验 host-grounded Anchor。
 
 
 ### 环境变量覆盖

@@ -298,6 +298,10 @@ host-grounded Anchor profile plus `issuer_host`/`issuer_host_proof`; address anc
 also carry `subject_host` from the active AddressHostBinding. EmailBindingVC issuance
 verifies that host evidence and rejects hostless anchors.
 
+The public key-encryption discovery route (`GET /api/v1/did/keys/:address?purpose=key-encryption`)
+returns each current KeyEncryption anchor's host-evidence fields so clients can verify the
+host-grounded anchor before using the recipient key.
+
 ### Address workspace binding and manager transfer
 
 HostID is the stable `SelfIdentity.self_id`, while the HostDID stays the

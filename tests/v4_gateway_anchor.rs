@@ -1245,10 +1245,18 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .iter()
         .find(|anchor| anchor["anchor_id"] == key_anchor_id)
         .unwrap();
-    assert!(public_key.get("submitter_id").is_none());
-    assert!(public_key.get("delegated_by_did").is_none());
+    assert!(public_key.get("submitter_id").is_some());
+    assert!(public_key["delegated_by_did"].is_null());
     assert_eq!(public_key["issuer_did"], issuer_did);
     assert!(public_key["payload_hash"].as_str().is_some());
+    assert_eq!(public_key["service_id"], "service:test");
+    assert_eq!(
+        public_key["profile"].as_str(),
+        Some(chain_sdk::did_sdk::KEY_ENCRYPTION_PROFILE)
+    );
+    assert_eq!(public_key["subject_host"].as_str(), Some(host_id.as_str()));
+    assert!(public_key["issuer_host"].is_object());
+    assert!(public_key["issuer_host_proof"].is_object());
 
     // Rotation: publish a new key and revoke the previous anchor in one authenticated request.
     let rotation_enc_pub = aimail_protocol::mail::base64url_encode(&[0x44u8; 32]);
