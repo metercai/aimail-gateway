@@ -9208,4 +9208,49 @@ mod workspace_binding_enforcement_tests {
             .await
             .is_err());
     }
+    #[tokio::test]
+    async fn address_host_bindings_survive_database_backup_restore() {
+        let (db, state, _rx, dir) = probe_fixture("address-hostbinding-backup").await;
+        let email = "backup@x.test";
+        let host_id = format!("host_{}", "7".repeat(64));
+        db.commit_address_workspace_binding(
+            "as-backup",
+            email,
+            "sys-backup",
+            &host_id,
+            &"d".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        db.commit_address_host_binding(
+            &format!("blake2b:{}", "e".repeat(64)),
+            email,
+            &host_id,
+            VALID_DID_KEY,
+            "{}",
+            None,
+        )
+        .await
+        .unwrap();
+        let before = db
+            .get_active_address_host_binding(email, chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(state);
+        drop(db);
+        let backup = dir.join("backup.db");
+        std::fs::copy(dir.join("aimail.db"), &backup).unwrap();
+        let restored = Database::open(&backup, 4, None).unwrap();
+        let after = restored
+            .get_active_address_host_binding(email, chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.binding_hash, before.binding_hash);
+        assert_eq!(after.host_id, before.host_id);
+        assert_eq!(after.email_address, before.email_address);
+    }
 }
