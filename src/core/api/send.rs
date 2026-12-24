@@ -194,6 +194,44 @@ pub async fn send_email_core(
                 }),
             ));
         }
+        // Host currentness: the binding must be pinned to this Gateway Host's current
+        // HostKeyBinding. A HostDID rotation requires re-enrolling the address binding.
+        let Some(authority) = env_factory.host_authority() else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "host_authority_unavailable".to_string(),
+                    detail: Some("Gateway Host identity is not configured".to_string()),
+                }),
+            ));
+        };
+        let host = authority.host_context();
+        let hkb = host.current_host_key_binding();
+        let claims: chain_sdk::HostBindingClaims =
+            serde_json::from_str(&address_binding.claims_json).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "address_host_binding_invalid".to_string(),
+                        detail: Some(error.to_string()),
+                    }),
+                )
+            })?;
+        if claims.host_id != hkb.host_id
+            || claims.initial_host_key_binding_hash != hkb.binding_hash()
+            || claims.initial_hkb_generation != hkb.generation
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "address_host_binding_host_not_current".to_string(),
+                    detail: Some(format!(
+                        "'{}' Address HostBinding is not current for this Gateway Host key; re-enroll the address binding after a HostDID rotation",
+                        api_key.email_address
+                    )),
+                }),
+            ));
+        }
     }
 
     // ── 2a. Resolve attachments from server-side metadata ──
