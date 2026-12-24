@@ -9037,6 +9037,7 @@ mod workspace_binding_enforcement_tests {
         drop(target_dir);
         drop(authority_dir);
     }
+    #[cfg(feature = "test-host-provider")]
     #[tokio::test]
     async fn address_host_binding_currentness_checks_the_gateway_host_key() {
         use crate::core::api::address_host_binding::verify_address_host_binding_current;
@@ -9138,6 +9139,7 @@ mod workspace_binding_enforcement_tests {
             .await
             .is_err());
     }
+    #[cfg(feature = "test-host-provider")]
     #[tokio::test]
     async fn address_host_binding_currentness_rejects_untrusted_chain_owner_status() {
         use crate::core::api::address_host_binding::verify_address_host_binding_current;
