@@ -1,5 +1,7 @@
 //! Domain-driven environment factory.
 
+use chain_sdk::did_sdk::host::MemoryHostGenerationPinStore;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -38,6 +40,8 @@ pub struct EnvFactory {
     m3_fresh_install: bool,
     /// Gateway process Host authority, when this process runs a Host main/context.
     host_authority: Option<Arc<crate::core::host_authority::HostAuthority>>,
+    /// Process-lifetime Host generation pins for chain-owner currentness rollback resistance.
+    host_generation_pins: Arc<MemoryHostGenerationPinStore>,
 }
 
 impl EnvFactory {
@@ -231,6 +235,7 @@ impl EnvFactory {
             anchor_client: None,
             m3_fresh_install: false,
             host_authority: None,
+            host_generation_pins: Arc::new(MemoryHostGenerationPinStore::new()),
         }
     }
 
@@ -284,6 +289,11 @@ impl EnvFactory {
     #[must_use]
     pub fn host_authority(&self) -> Option<Arc<crate::core::host_authority::HostAuthority>> {
         self.host_authority.clone()
+    }
+
+    /// Process-lifetime Host generation pins (chain-owner currentness anti-rollback).
+    pub fn host_generation_pins(&self) -> Arc<MemoryHostGenerationPinStore> {
+        self.host_generation_pins.clone()
     }
 
     /// Access the board registry (RCPT substantive check).

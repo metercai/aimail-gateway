@@ -292,7 +292,7 @@ pub async fn send_email_core(
                         }),
                     )
                 })?;
-            let pins = chain_sdk::did_sdk::host::MemoryHostGenerationPinStore::new();
+            let pins = env_factory.host_generation_pins();
             let status = chain_sdk::did_sdk::host::verify_current_active_host_identity(
                 &attested,
                 &nonce,
@@ -300,7 +300,7 @@ pub async fn send_email_core(
                 "chain-owner",
                 &trust,
                 u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
-                &pins,
+                pins.as_ref(),
             )
             .map_err(|error| {
                 (
