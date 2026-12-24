@@ -68,6 +68,10 @@ pub struct HostIdentityConfig {
     /// Development default is false; production should enable it.
     #[serde(default)]
     pub require_address_host_binding: bool,
+    /// Optional persistent chain-owner Host generation pin file. When empty and
+    /// `[host].enabled`, defaults to `<home>/host-generation-pins.json`.
+    #[serde(default)]
+    pub generation_pin_path: PathBuf,
 }
 
 /// M3 fresh-install policy.

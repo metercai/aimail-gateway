@@ -196,6 +196,20 @@ impl Server {
         if let Some(authority) = host_authority {
             factories = factories.with_host_authority(authority);
         }
+        let generation_pin_path = if config.host.generation_pin_path.as_os_str().is_empty() {
+            if config.host.enabled {
+                config.host.home.join("host-generation-pins.json")
+            } else {
+                std::path::PathBuf::new()
+            }
+        } else {
+            config.host.generation_pin_path.clone()
+        };
+        if !generation_pin_path.as_os_str().is_empty() {
+            factories = factories.with_host_generation_pins(Arc::new(
+                chain_sdk::did_sdk::host::FileHostGenerationPinStore::new(generation_pin_path),
+            ));
+        }
         factories = factories.with_fresh_install(config.m3.fresh_install);
         let extensions = Arc::new(aimail_base::core::strategy::ExtensionProviders::base());
         let http_state = aimail_base::core::api::types::HttpState {
