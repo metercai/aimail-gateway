@@ -9138,4 +9138,74 @@ mod workspace_binding_enforcement_tests {
             .await
             .is_err());
     }
+    #[tokio::test]
+    async fn address_host_binding_currentness_rejects_untrusted_chain_owner_status() {
+        use crate::core::api::address_host_binding::verify_address_host_binding_current;
+        let (db, mut state, _rx, _dir) = probe_fixture("address-hostbinding-chainowner").await;
+        let (authority, _authority_home) =
+            crate::core::host_authority::test_support::host_authority().await;
+        state.factories = state.factories.with_host_authority(authority.clone());
+        let host = authority.host_context();
+        let hkb = host.current_host_key_binding();
+        let email = "chainowner@x.test";
+        let claims_json = serde_json::to_string(&HostBindingClaims {
+            issuer: VALID_DID_KEY.into(),
+            subject_kind: "address".into(),
+            subject_id: email.into(),
+            host_id: hkb.host_id.clone(),
+            role: None,
+            scope: None,
+            workspace: None,
+            valid_from: 100,
+            valid_until: None,
+            binding_state: HostBindingState::Active,
+            initial_host_key_binding_hash: hkb.binding_hash(),
+            initial_hkb_generation: hkb.generation,
+            issuer_host: HostRef {
+                host_id: hkb.host_id.clone(),
+                host_did: hkb.host_did.clone(),
+                host_key_binding_hash: hkb.binding_hash(),
+                generation: hkb.generation,
+            },
+        })
+        .unwrap();
+        db.commit_address_workspace_binding(
+            "as-chainowner",
+            email,
+            "sys-chainowner",
+            &hkb.host_id,
+            &"b".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        db.commit_address_host_binding(
+            &format!("blake2b:{}", "c".repeat(64)),
+            email,
+            &hkb.host_id,
+            VALID_DID_KEY,
+            &claims_json,
+            None,
+        )
+        .await
+        .unwrap();
+        let record = db
+            .get_active_address_host_binding(email, chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        state.config.chain_anchor.enabled = true;
+        state.config.chain_anchor.attestation_trust_root = Some(VALID_DID_KEY.to_string());
+        let source = Arc::new(HostIdentityProxySource {
+            registration: host_identity_anchor_registration("anchor:host", "write-nonce"),
+            status: attested_host_identity_status(&hkb.host_id, "stub-nonce"),
+            seen_anchor: std::sync::Mutex::new(None),
+            seen_status: std::sync::Mutex::new(None),
+        });
+        state.anchor_client = Some(source);
+        assert!(verify_address_host_binding_current(&state, &record)
+            .await
+            .is_err());
+    }
 }
