@@ -23,6 +23,143 @@ use crate::core::storage::{
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
+/// Verify that an active Address HostBinding is current for this Gateway Host:
+/// its initial HKB hash/generation must match the local HostKeyBinding, and when a
+/// chain anchor is configured its chain-owner HostIdentityStatus must be Active/current.
+pub(crate) async fn verify_address_host_binding_current(
+    state: &HttpState,
+    record: &AddressHostBindingRecord,
+) -> Result<(), ApiError> {
+    let claims: HostBindingClaims = serde_json::from_str(&record.claims_json).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "address_host_binding_invalid".to_string(),
+                detail: Some(error.to_string()),
+            }),
+        )
+    })?;
+    let Some(authority) = state.factories.email.env_factory.host_authority() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "host_authority_unavailable".to_string(),
+                detail: Some("Gateway Host identity is not configured".to_string()),
+            }),
+        ));
+    };
+    let host = authority.host_context();
+    let hkb = host.current_host_key_binding();
+    if claims.host_id != hkb.host_id
+        || claims.initial_host_key_binding_hash != hkb.binding_hash()
+        || claims.initial_hkb_generation != hkb.generation
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "address_host_binding_host_not_current".to_string(),
+                detail: Some(
+                    "Address HostBinding is not current for this Gateway Host key; re-enroll the address binding after a HostDID rotation"
+                        .to_string(),
+                ),
+            }),
+        ));
+    }
+    if state.config.chain_anchor.enabled {
+        let Some(client) = state.anchor_client.as_ref() else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "anchor_source_unavailable".to_string(),
+                    detail: Some(
+                        "Address HostBinding Host currentness requires a chain anchor source"
+                            .to_string(),
+                    ),
+                }),
+            ));
+        };
+        let Some(trust_root) = state
+            .config
+            .chain_anchor
+            .attestation_trust_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "chain_owner_attestation_unavailable".to_string(),
+                    detail: Some(
+                        "chain_anchor.attestation_trust_root must pin the chain-owner attestation signer"
+                            .to_string(),
+                    ),
+                }),
+            ));
+        };
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let attested = client
+            .get_host_identity_status(host.host_id(), &nonce)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: "host_identity_currentness_unavailable".to_string(),
+                        detail: Some(error.to_string()),
+                    }),
+                )
+            })?;
+        let mut trust = chain_sdk::did_sdk::anchor::TrustAnchorStore::new();
+        trust
+            .insert_signer("chain-owner", trust_root)
+            .map_err(|error| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: "chain_owner_attestation_invalid".to_string(),
+                        detail: Some(error.to_string()),
+                    }),
+                )
+            })?;
+        let pins = state.factories.email.env_factory.host_generation_pins();
+        let status = chain_sdk::did_sdk::host::verify_current_active_host_identity(
+            &attested,
+            &nonce,
+            host.host_id(),
+            "chain-owner",
+            &trust,
+            u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
+            pins.as_ref(),
+        )
+        .map_err(|error| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "host_identity_not_current".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
+        if status.host_did != hkb.host_did
+            || status.host_key_binding_hash != hkb.binding_hash()
+            || status.generation != hkb.generation
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "host_identity_not_current".to_string(),
+                    detail: Some(
+                        "chain-owner Host identity current status does not match this Gateway Host key"
+                            .to_string(),
+                    ),
+                }),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Maximum accepted age of an Address HostBinding offer's `valid_from` at issuance.
 pub(crate) const ADDRESS_HOST_BINDING_OFFER_MAX_AGE_SECS: u64 = 600;
 

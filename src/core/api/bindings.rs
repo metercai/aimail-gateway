@@ -7,6 +7,7 @@
 use axum::{extract::State, http::StatusCode, Json};
 use serde_json::Value;
 
+use crate::core::api::address_host_binding::verify_address_host_binding_current;
 use crate::core::api::types::{ErrorResponse, HttpState};
 
 fn binding_error(
@@ -204,6 +205,7 @@ pub async fn enroll_did_binding(
             "host-grounded Address anchors require an active AddressHostBinding",
         ));
     };
+    verify_address_host_binding_current(&state, &host_binding).await?;
     let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
@@ -432,6 +434,7 @@ pub async fn renew_binding(
             "host-grounded Address anchors require an active AddressHostBinding",
         ));
     };
+    verify_address_host_binding_current(&state, &host_binding).await?;
     let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)

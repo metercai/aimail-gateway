@@ -1,6 +1,7 @@
 //! Read-only anchor proxy (M2.5). The SDK decides everything; this endpoint only serves the
 //! record the gateway anchored at issuance. No hashes are computed here.
 
+use crate::core::api::address_host_binding::verify_address_host_binding_current;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -401,6 +402,7 @@ pub async fn publish_key_encryption(
             "host-grounded Address anchors require an active AddressHostBinding",
         ));
     };
+    verify_address_host_binding_current(&state, &host_binding).await?;
     let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
     let payload_hash = aimail_protocol::anchor::payload_hash(
