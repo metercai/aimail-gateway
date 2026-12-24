@@ -9037,4 +9037,105 @@ mod workspace_binding_enforcement_tests {
         drop(target_dir);
         drop(authority_dir);
     }
+    #[tokio::test]
+    async fn address_host_binding_currentness_checks_the_gateway_host_key() {
+        use crate::core::api::address_host_binding::verify_address_host_binding_current;
+        let (db, mut state, _rx, _dir) = probe_fixture("address-hostbinding-currentness").await;
+        let (authority, _authority_home) =
+            crate::core::host_authority::test_support::host_authority().await;
+        state.factories = state.factories.with_host_authority(authority.clone());
+        let host = authority.host_context();
+        let hkb = host.current_host_key_binding();
+        let email = "current@x.test";
+        let claims_json = serde_json::to_string(&HostBindingClaims {
+            issuer: VALID_DID_KEY.into(),
+            subject_kind: "address".into(),
+            subject_id: email.into(),
+            host_id: hkb.host_id.clone(),
+            role: None,
+            scope: None,
+            workspace: None,
+            valid_from: 100,
+            valid_until: None,
+            binding_state: HostBindingState::Active,
+            initial_host_key_binding_hash: hkb.binding_hash(),
+            initial_hkb_generation: hkb.generation,
+            issuer_host: HostRef {
+                host_id: hkb.host_id.clone(),
+                host_did: hkb.host_did.clone(),
+                host_key_binding_hash: hkb.binding_hash(),
+                generation: hkb.generation,
+            },
+        })
+        .unwrap();
+        db.commit_address_workspace_binding(
+            "as-current",
+            email,
+            "sys-current",
+            &hkb.host_id,
+            &"a".repeat(64),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        db.commit_address_host_binding(
+            &format!("blake2b:{}", "9".repeat(64)),
+            email,
+            &hkb.host_id,
+            VALID_DID_KEY,
+            &claims_json,
+            None,
+        )
+        .await
+        .unwrap();
+        let record = db
+            .get_active_address_host_binding(email, chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        verify_address_host_binding_current(&state, &record)
+            .await
+            .unwrap();
+
+        let mut stale = HostBindingClaims {
+            issuer: VALID_DID_KEY.into(),
+            subject_kind: "address".into(),
+            subject_id: email.into(),
+            host_id: hkb.host_id.clone(),
+            role: None,
+            scope: None,
+            workspace: None,
+            valid_from: 100,
+            valid_until: None,
+            binding_state: HostBindingState::Active,
+            initial_host_key_binding_hash: format!("blake2b:{}", "f".repeat(64)),
+            initial_hkb_generation: hkb.generation,
+            issuer_host: HostRef {
+                host_id: hkb.host_id.clone(),
+                host_did: hkb.host_did.clone(),
+                host_key_binding_hash: hkb.binding_hash(),
+                generation: hkb.generation,
+            },
+        };
+        stale.initial_host_key_binding_hash = format!("blake2b:{}", "f".repeat(64));
+        db.commit_address_host_binding(
+            &format!("blake2b:{}", "a".repeat(64)),
+            email,
+            &hkb.host_id,
+            VALID_DID_KEY,
+            &serde_json::to_string(&stale).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let record = db
+            .get_active_address_host_binding(email, chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(verify_address_host_binding_current(&state, &record)
+            .await
+            .is_err());
+    }
 }
