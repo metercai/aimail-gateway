@@ -153,6 +153,49 @@ pub async fn send_email_core(
         ));
     }
 
+    // ── 2.2 Address HostBinding (address Principal -> Host) action-entry gate ──
+    // The workspace/membership gate above is the delivery authorization; the Address
+    // HostBinding is the address Principal's Host-grounded authorization. Enable in production.
+    if state.config.host.require_address_host_binding {
+        let address_binding = env_factory
+            .db
+            .get_active_address_host_binding(api_key.email_address.as_str(), chrono::Utc::now())
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "Database error".to_string(),
+                        detail: Some(e.to_string()),
+                    }),
+                )
+            })?;
+        let Some(address_binding) = address_binding else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "address_host_binding_required".to_string(),
+                    detail: Some(format!(
+                        "'{}' has no active Address HostBinding; enroll the address Host binding before sending",
+                        api_key.email_address
+                    )),
+                }),
+            ));
+        };
+        if address_binding.host_id != binding.holder_host_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "address_host_binding_host_mismatch".to_string(),
+                    detail: Some(format!(
+                        "'{}' Address HostBinding is for host {}, but the current workspace Host is {}",
+                        api_key.email_address, address_binding.host_id, binding.holder_host_id
+                    )),
+                }),
+            ));
+        }
+    }
+
     // ── 2a. Resolve attachments from server-side metadata ──
     // The request may only name previously uploaded attachment ids. The
     // filename/content_type are display data from metadata; never trust the

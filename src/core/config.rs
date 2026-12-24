@@ -63,6 +63,11 @@ pub struct HostIdentityConfig {
     pub home: PathBuf,
     /// Explicit open/initialize mode.
     pub mode: HostMode,
+    /// Require an active Address HostBinding (the address Principal's Host-grounded
+    /// authorization) in addition to the workspace/membership gate at the send action entry.
+    /// Development default is false; production should enable it.
+    #[serde(default)]
+    pub require_address_host_binding: bool,
 }
 
 /// M3 fresh-install policy.
