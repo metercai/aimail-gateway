@@ -1,23 +1,25 @@
 //! Gateway anchor source (M3.0b): chain-owner through chain-sdk.
 //!
-//! The gateway no longer owns an anchor authority. Reads are proxied through chain-sdk; G8 proofs
-//! are passed through untouched and optionally verified against the configured trust root.
+//! The gateway no longer owns an anchor authority. Reads are proxied through chain-sdk; anchor
+//! evidence is verified locally with did-ddk's `AnchorVerifier` against the Gateway Host's signed
+//! `host-trust-roots` document.
 
 use std::sync::Arc;
 
 use crate::core::binding_vc::EmailBindingVcIssuer;
 use async_trait::async_trait;
 use chain_sdk::did_sdk::{
-    AnchorHostEvidenceClaims, DidSdkConfig, ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE,
-    ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE, DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE,
+    AnchorClaimContext, AnchorError, AnchorEvidence, AnchorHostEvidenceClaims, AnchorProofRoots,
+    AnchorProofV1Verifier, AnchorProofVerifier, AnchorVerifier, DidSdkConfig, Expectation,
+    ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE, ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
+    DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE,
 };
 use chain_sdk::{
-    build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
-    AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AttestedAnchor,
-    AttestedHostIdentityStatus, ChainSdk, ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig,
-    HostBindingClaims, HostContext, HostExecutionProof, HostIdentityAnchor,
-    HostIdentityAnchorRegistration, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
-    PrincipalHostBinding, SdkRole, VerifiableCredential,
+    build_centralized_chain_sdk_with_vault, build_key_vault, AnchorCreateOptions, AnchorRecord,
+    AnchorSummary, AnchorType, AttestedAnchor, AttestedHostIdentityStatus, ChainSdk,
+    ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig, HostBindingClaims, HostContext,
+    HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration, KeyVaultConfig,
+    KeyVaultKeys, ParticipantConfig, PrincipalHostBinding, SdkRole, VerifiableCredential,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -48,12 +50,23 @@ pub trait AnchorSource: Send + Sync {
     /// Read an anchor record.
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
 
-    /// Read an anchor with a chain-owner attestation bound to `nonce`.
+    /// Read raw chain-owner anchor evidence bound to `nonce`.
+    ///
+    /// The evidence is untrusted until checked with did-ddk's `AnchorVerifier` against
+    /// [`AnchorSource::anchor_proof_roots`]. The port intentionally verifies no claim itself:
+    /// claim context and lifecycle checks belong to the verifying entry point.
     async fn get_anchor_attested(
         &self,
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError>;
+
+    /// AnchorProof trust roots from the Gateway Host's signed host-trust-roots document.
+    ///
+    /// An empty set fails closed at Anchor verification time.
+    fn anchor_proof_roots(&self) -> AnchorProofRoots {
+        AnchorProofRoots::new()
+    }
 
     /// Revoke an anchor as the configured Issuer participant.
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError> {
@@ -143,7 +156,9 @@ pub trait AnchorSource: Send + Sync {
 /// Build the gateway anchor client from `[chain_anchor]` and the resolved ServiceID method.
 ///
 /// The node's runtime service verification method is passed in from `ServiceIdentity::load` so this
-/// function never opens a second identity manager and never blocks on keystore I/O.
+/// function never opens a second identity manager and never blocks on keystore I/O. `host_context`
+/// supplies the Gateway Host execution proofs and reads the signed `host-trust-roots` document,
+/// which is the single AnchorProof trust-root source.
 pub async fn from_config(
     config: &crate::core::config::ChainAnchorConfig,
     service_verification_method: Option<&str>,
@@ -168,6 +183,17 @@ pub async fn from_config(
         ))
     })?;
     let resolved_password = resolve_keystore_password(config)?;
+    let host_context = host_context.ok_or_else(|| {
+        crate::core::errors::AppError::Config(
+            "chain_anchor requires the Gateway Host context for the signed AnchorProof trust roots"
+                .into(),
+        )
+    })?;
+    let anchor_proof_roots = host_context.trust_roots().await.map_err(|error| {
+        crate::core::errors::AppError::Config(format!(
+            "read Gateway Host signed trust-roots document: {error}"
+        ))
+    })?;
     let key_vault = KeyVaultConfig {
         scheme: config.key_vault_scheme.clone(),
         path: config.key_vault_path.clone(),
@@ -191,7 +217,12 @@ pub async fn from_config(
             vc_storage_path: config.vc_storage_path.clone(),
         },
         centralized_endpoint: config.endpoint.clone(),
-        attestation_trust_root: config.attestation_trust_root.clone(),
+        capabilities: chain_sdk::Capabilities {
+            // Gateway verifies anchor evidence with did-ddk AnchorVerifier against the Host
+            // trust-roots document; it does not use chain-sdk's attested wallet reads.
+            vc_wallet: false,
+            ..Default::default()
+        },
         resolved_password: resolved_password.clone(),
         ..Default::default()
     };
@@ -229,15 +260,16 @@ pub async fn from_config(
         sdk.clone(),
         config.service_id.clone(),
         did_sdk_config,
-        host_context.cloned(),
+        anchor_proof_roots.clone(),
+        Some(host_context.clone()),
     );
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
-        config.attestation_trust_root.clone(),
+        anchor_proof_roots,
         config.service_id.clone(),
         Some(service_verification_method),
         vc_issuer,
-        host_context.cloned(),
+        Some(host_context.clone()),
     ))))
 }
 
@@ -272,7 +304,7 @@ fn resolve_keystore_password(
 /// Chain-sdk backed anchor source.
 pub struct ChainSdkAnchorClient {
     sdk: Arc<dyn ChainSdk>,
-    trust_root: Option<String>,
+    anchor_proof_roots: AnchorProofRoots,
     service_id: String,
     service_verification_method: Option<String>,
     vc_issuer: EmailBindingVcIssuer,
@@ -296,12 +328,11 @@ fn anchor_host_profile(anchor_type: &AnchorType) -> Option<(&'static str, &'stat
 }
 
 impl ChainSdkAnchorClient {
-    /// Build a source from a chain-sdk client. `trust_root` is the pinned attestation signer
-    /// (`did:key`); when present, every attestation is verified before leaving the gateway.
+    /// Build a source from a chain-sdk client and the Host's signed AnchorProof trust roots.
     #[must_use]
     pub fn new(
         sdk: Arc<dyn ChainSdk>,
-        trust_root: Option<String>,
+        anchor_proof_roots: AnchorProofRoots,
         service_id: String,
         service_verification_method: Option<String>,
         vc_issuer: EmailBindingVcIssuer,
@@ -309,7 +340,7 @@ impl ChainSdkAnchorClient {
     ) -> Self {
         Self {
             sdk,
-            trust_root,
+            anchor_proof_roots,
             service_id,
             service_verification_method,
             vc_issuer,
@@ -336,6 +367,10 @@ impl AnchorSource for ChainSdkAnchorClient {
 
     fn service_verification_method(&self) -> Option<&str> {
         self.service_verification_method.as_deref()
+    }
+
+    fn anchor_proof_roots(&self) -> AnchorProofRoots {
+        self.anchor_proof_roots.clone()
     }
 
     async fn create_anchor(
@@ -474,11 +509,264 @@ impl AnchorSource for ChainSdkAnchorClient {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError> {
-        let attested = self.sdk.get_anchor_attested(anchor_id, nonce).await?;
-        if let Some(trust_root) = &self.trust_root {
-            verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
-        }
+        let attested = self
+            .sdk
+            .get_anchor_attested_evidence(anchor_id, nonce)
+            .await?;
+        // The generic evidence proxy has no claim context; validate the AnchorProof v1 proof
+        // stage here and leave lifecycle/claim verification to the typed entry points.
+        let evidence = AnchorEvidence {
+            anchor_json: attested.anchor_json.clone(),
+            proof: attested.proof.clone(),
+        };
+        AnchorProofV1Verifier
+            .verify(
+                &evidence,
+                &Expectation::new(anchor_id, nonce),
+                &self.anchor_proof_roots,
+            )
+            .map_err(|error| ChainSdkError::AttestationInvalid(error.to_string()))?;
         Ok(attested)
+    }
+}
+
+/// Failure while verifying one anchor: evidence fetch, JSON decoding or did-ddk AnchorVerifier.
+#[derive(Debug)]
+pub enum AnchorVerifyError {
+    /// Chain-owner evidence could not be fetched.
+    Fetch(ChainSdkError),
+    /// The evidence's exact signed `anchor_json` is not an AnchorRecord.
+    InvalidEvidence(String),
+    /// The record's anchor type is not the type required by the caller.
+    TypeMismatch {
+        /// Expected anchor type.
+        expected: &'static str,
+        /// Actual anchor type.
+        actual: AnchorType,
+    },
+    /// Proof, lifecycle or claim verification failed.
+    Verify(AnchorError),
+}
+
+impl std::fmt::Display for AnchorVerifyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fetch(error) => write!(formatter, "anchor evidence fetch failed: {error}"),
+            Self::InvalidEvidence(error) => write!(formatter, "invalid anchor evidence: {error}"),
+            Self::TypeMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "anchor type mismatch: expected {expected}, got {actual:?}"
+                )
+            }
+            Self::Verify(error) => write!(formatter, "anchor verification failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AnchorVerifyError {}
+
+/// Build the did-ddk `TrustAnchorStore` used by the Host currentness verifier from the same Host
+/// trust-root set used for AnchorProof verification.
+pub fn trust_anchor_store(
+    roots: &AnchorProofRoots,
+) -> Result<
+    chain_sdk::did_sdk::anchor::TrustAnchorStore,
+    chain_sdk::did_sdk::anchor::AnchorVerificationError,
+> {
+    let mut trust = chain_sdk::did_sdk::anchor::TrustAnchorStore::new();
+    for root in roots.iter() {
+        trust.insert_signer("chain-owner", root)?;
+    }
+    Ok(trust)
+}
+
+/// Verify one anchor claim through did-ddk's `AnchorVerifier` in its fixed
+/// proof -> lifecycle -> claim order.
+///
+/// Fetches a fresh chain-owner attestation with a local nonce and verifies it against this
+/// source's Host trust-roots document.
+pub async fn verify_anchor_claim(
+    source: &dyn AnchorSource,
+    anchor_id: &str,
+    context: &AnchorClaimContext<'_>,
+    now: u64,
+) -> Result<AnchorRecord, AnchorVerifyError> {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let attested = source
+        .get_anchor_attested(anchor_id, &nonce)
+        .await
+        .map_err(AnchorVerifyError::Fetch)?;
+    verify_anchor_evidence(
+        &source.anchor_proof_roots(),
+        anchor_id,
+        &nonce,
+        &attested,
+        context,
+        now,
+    )
+}
+
+/// Verify already-fetched anchor evidence against `roots` and a claim context.
+pub fn verify_anchor_evidence(
+    roots: &AnchorProofRoots,
+    anchor_id: &str,
+    nonce: &str,
+    attested: &AttestedAnchor,
+    context: &AnchorClaimContext<'_>,
+    now: u64,
+) -> Result<AnchorRecord, AnchorVerifyError> {
+    let evidence = AnchorEvidence {
+        anchor_json: attested.anchor_json.clone(),
+        proof: attested.proof.clone(),
+    };
+    AnchorVerifier::new(roots.clone())
+        .verify(&evidence, &Expectation::new(anchor_id, nonce), context, now)
+        .map(|verified| verified.record().clone())
+        .map_err(AnchorVerifyError::Verify)
+}
+
+/// Verify an EmailBinding anchor v2 for `(did, email)` using the key agreement key from the
+/// untrusted `public_payload` as the claim context input (the verifier checks that payload).
+pub async fn verify_email_binding_anchor(
+    source: &dyn AnchorSource,
+    anchor_id: &str,
+    did: &str,
+    email: &str,
+    now: u64,
+) -> Result<AnchorRecord, AnchorVerifyError> {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let attested = source
+        .get_anchor_attested(anchor_id, &nonce)
+        .await
+        .map_err(AnchorVerifyError::Fetch)?;
+    let record: AnchorRecord = serde_json::from_str(&attested.anchor_json)
+        .map_err(|error| AnchorVerifyError::InvalidEvidence(format!("anchor_json: {error}")))?;
+    if record.anchor_type != AnchorType::EmailBinding {
+        return Err(AnchorVerifyError::TypeMismatch {
+            expected: "EmailBinding",
+            actual: record.anchor_type.clone(),
+        });
+    }
+    let key_agreement_public_key = record
+        .public_payload
+        .as_ref()
+        .and_then(|payload| payload.get("keyAgreementPublicKey"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let context = AnchorClaimContext::EmailBinding {
+        did,
+        email,
+        key_agreement_public_key,
+    };
+    verify_anchor_evidence(
+        &source.anchor_proof_roots(),
+        anchor_id,
+        &nonce,
+        &attested,
+        &context,
+        now,
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use chain_sdk::did_sdk::anchor_proof_v1_signing_input;
+    use chain_sdk::did_sdk::host::{HostExecutionProof, HostRef, HOST_EXECUTION_PROOF_PROFILE};
+
+    pub(crate) const TEST_HOST_ID: &str =
+        "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    pub(crate) const ANCHOR_PROOF_SEED: [u8; 32] = [0x5a; 32];
+    pub(crate) const HOST_SEED: [u8; 32] = [0x6b; 32];
+
+    fn did_from_seed(seed: &[u8; 32]) -> String {
+        let public = chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(seed);
+        chain_sdk::did_sdk::crypto::encode_did_key(&public)
+    }
+
+    pub(crate) fn proof_root_did() -> String {
+        did_from_seed(&ANCHOR_PROOF_SEED)
+    }
+
+    pub(crate) fn proof_roots() -> AnchorProofRoots {
+        AnchorProofRoots::from_dids([proof_root_did()]).unwrap()
+    }
+
+    /// Produce AnchorProof-v1 evidence signed by the test Host trust root.
+    pub(crate) fn attested(record: &AnchorRecord, nonce: &str) -> chain_sdk::AttestedAnchor {
+        let anchor_json = serde_json::to_string(record).unwrap();
+        let attested_at = 1_700_000_000u64;
+        let input = anchor_proof_v1_signing_input(nonce, attested_at, &anchor_json);
+        let signature =
+            chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(&ANCHOR_PROOF_SEED, &input);
+        chain_sdk::AttestedAnchor {
+            anchor_json,
+            proof: chain_sdk::AnchorProof {
+                version: 1,
+                nonce: nonce.to_string(),
+                attested_at,
+                signer: proof_root_did(),
+                signature: hex::encode(signature),
+            },
+        }
+    }
+
+    /// Attach a valid issuer-Host execution proof and the exact profile to a test record.
+    pub(crate) fn ground_record(record: &mut AnchorRecord, profile: &str, purpose: &str) {
+        if profile == EMAIL_BINDING_PROFILE && record.subject_host.is_none() {
+            record.subject_host = Some(TEST_HOST_ID.to_string());
+        }
+        record.profile = Some(profile.to_string());
+        let host_ref = HostRef {
+            host_id: record
+                .subject_host
+                .clone()
+                .unwrap_or_else(|| TEST_HOST_ID.to_string()),
+            host_did: did_from_seed(&HOST_SEED),
+            host_key_binding_hash: format!("blake2b:{}", "0".repeat(64)),
+            generation: 1,
+        };
+        record.issuer_host = Some(host_ref.clone());
+        let claims = AnchorHostEvidenceClaims::from_record(record).unwrap();
+        let input = claims.signing_input(profile).unwrap();
+        let mut proof = HostExecutionProof {
+            profile: HOST_EXECUTION_PROOF_PROFILE.into(),
+            purpose: purpose.into(),
+            payload_hash: aimail_protocol::anchor::payload_hash(&input),
+            host_id: host_ref.host_id,
+            host_did: host_ref.host_did,
+            host_key_binding_hash: host_ref.host_key_binding_hash,
+            generation: host_ref.generation,
+            issued_at: 1,
+            nonce: "0".repeat(64),
+            signature: vec![0u8; 64],
+        };
+        proof.signature =
+            chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(&HOST_SEED, &proof.signing_input());
+        record.issuer_host_proof = Some(proof);
+    }
+
+    /// Add the EmailBinding anchor v2 subject and Host evidence to a test record.
+    pub(crate) fn ground_email_binding(record: &mut AnchorRecord, email: &str) {
+        record.subject = Some(chain_sdk::AnchorSubject::Email(email.to_string()));
+        ground_record(
+            record,
+            EMAIL_BINDING_PROFILE,
+            ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
+        );
+    }
+
+    /// Add the DomainControl subject and Host evidence to a test record.
+    pub(crate) fn ground_domain_control(record: &mut AnchorRecord, domain: &str) {
+        record.subject = Some(chain_sdk::AnchorSubject::Domain(domain.to_string()));
+        ground_record(
+            record,
+            DOMAIN_CONTROL_PROFILE,
+            ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE,
+        );
     }
 }
 

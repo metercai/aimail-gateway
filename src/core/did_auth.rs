@@ -11,9 +11,7 @@ use aimail_protocol::mail::{
 };
 use aimail_protocol::recipient_hash;
 use aimail_protocol::sealed::{sealed_outer_content_v1, SealedEnvelope};
-use chain_sdk::did_sdk::anchor_claim::{
-    verify_anchor_type_claim, AnchorClaimContext, AnchorClaimError,
-};
+use chain_sdk::did_sdk::{AnchorClaimError, AnchorError, AnchorVerificationError};
 use chain_sdk::ChainSdkError;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -155,82 +153,53 @@ pub async fn evaluate_payload_with_evidence(
             None,
         ));
     };
-    let anchor = match source.get_anchor(anchor_id).await {
+    let _anchor = match crate::core::anchor::verify_email_binding_anchor(
+        source,
+        anchor_id,
+        &signature.did,
+        &from,
+        now_unix(),
+    )
+    .await
+    {
         Ok(anchor) => anchor,
-        Err(ChainSdkError::AnchorNotFound(_)) => {
+        Err(error) => {
             return Some(compose(
                 mode,
-                AddressOutcome::Failed("anchor_not_found"),
-                integrity,
-                None,
-            ));
-        }
-        Err(ChainSdkError::ChainUnavailable(_)) | Err(ChainSdkError::NetworkError(_)) => {
-            return Some(compose(
-                mode,
-                AddressOutcome::Unknown("chain_unavailable"),
-                integrity,
-                None,
-            ));
-        }
-        Err(_) => {
-            return Some(compose(
-                mode,
-                AddressOutcome::Failed("not_verifiable"),
+                address_outcome_for_anchor_error(&error),
                 integrity,
                 None,
             ))
         }
     };
-    if anchor.revoked {
-        return Some(compose(
-            mode,
-            AddressOutcome::Failed("anchor_revoked"),
-            integrity,
-            None,
-        ));
-    }
-    if anchor.valid_until != 0 && now_unix() > anchor.valid_until {
-        return Some(compose(
-            mode,
-            AddressOutcome::Failed("anchor_expired"),
-            integrity,
-            None,
-        ));
-    }
-    let key_agreement_public_key = anchor
-        .public_payload
-        .as_ref()
-        .and_then(|payload| payload.get("keyAgreementPublicKey"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match verify_anchor_type_claim(
-        &anchor,
-        &AnchorClaimContext::EmailBinding {
-            did: &signature.did,
-            email: &from,
-            key_agreement_public_key,
-        },
-    ) {
-        Ok(()) => Some(compose(mode, AddressOutcome::Verified, integrity, None)),
-        Err(AnchorClaimError::TypeMismatch { .. }) => Some(compose(
-            mode,
-            AddressOutcome::Failed("anchor_type_mismatch"),
-            integrity,
-            None,
-        )),
-        Err(AnchorClaimError::PayloadHashMismatch { .. }) => Some(compose(
-            mode,
-            AddressOutcome::Failed("anchor_hash_mismatch"),
-            integrity,
-            None,
-        )),
-        Err(_) => Some(compose(
-            mode,
-            AddressOutcome::Failed("not_verifiable"),
-            integrity,
-            None,
-        )),
+    Some(compose(mode, AddressOutcome::Verified, integrity, None))
+}
+
+fn address_outcome_for_anchor_error(
+    error: &crate::core::anchor::AnchorVerifyError,
+) -> AddressOutcome {
+    use crate::core::anchor::AnchorVerifyError as Error;
+    match error {
+        Error::Fetch(ChainSdkError::AnchorNotFound(_)) => {
+            AddressOutcome::Failed("anchor_not_found")
+        }
+        Error::Fetch(ChainSdkError::ChainUnavailable(_) | ChainSdkError::NetworkError(_)) => {
+            AddressOutcome::Unknown("chain_unavailable")
+        }
+        Error::TypeMismatch { .. } => AddressOutcome::Failed("anchor_type_mismatch"),
+        Error::Verify(AnchorError::Lifecycle(AnchorVerificationError::AnchorRevoked(_))) => {
+            AddressOutcome::Failed("anchor_revoked")
+        }
+        Error::Verify(AnchorError::Lifecycle(AnchorVerificationError::AnchorExpired(_))) => {
+            AddressOutcome::Failed("anchor_expired")
+        }
+        Error::Verify(AnchorError::Claim(AnchorClaimError::TypeMismatch { .. })) => {
+            AddressOutcome::Failed("anchor_type_mismatch")
+        }
+        Error::Verify(AnchorError::Claim(AnchorClaimError::PayloadHashMismatch { .. })) => {
+            AddressOutcome::Failed("anchor_hash_mismatch")
+        }
+        _ => AddressOutcome::Failed("not_verifiable"),
     }
 }
 
@@ -461,9 +430,13 @@ mod tests {
         async fn get_anchor_attested(
             &self,
             _anchor_id: &str,
-            _nonce: &str,
+            nonce: &str,
         ) -> Result<chain_sdk::AttestedAnchor, ChainSdkError> {
-            unimplemented!()
+            Ok(crate::core::anchor::test_support::attested(&self.0, nonce))
+        }
+
+        fn anchor_proof_roots(&self) -> chain_sdk::did_sdk::AnchorProofRoots {
+            crate::core::anchor::test_support::proof_roots()
         }
     }
 
@@ -502,7 +475,7 @@ mod tests {
             s: base64url_encode(&signature),
             ..header
         };
-        let record = chain_sdk::AnchorRecord {
+        let mut record = chain_sdk::AnchorRecord {
             anchor_id: "anchor:test".into(),
             anchor_type: AnchorType::EmailBinding,
             submitter_id: 1,
@@ -523,6 +496,7 @@ mod tests {
             issuer_host_proof: None,
             subject_host: None,
         };
+        crate::core::anchor::test_support::ground_email_binding(&mut record, &from);
         (
             serde_json::json!({
                 "from": from,
@@ -559,6 +533,7 @@ mod tests {
     async fn changed_anchor_hash_is_reported() {
         let (payload, mut source) = signed_payload();
         source.0.payload_hash = "blake2b:aa".into();
+        crate::core::anchor::test_support::ground_email_binding(&mut source.0, "alice@example.com");
         let results = evaluate_payload(&payload, &source, DidMode::Verified)
             .await
             .unwrap();
@@ -611,7 +586,7 @@ mod tests {
             "did": {"signature": message.outer_signature_header}
         });
         let binding = email_binding_preimage(&did, &from, &issuer, KEY_AGREEMENT).unwrap();
-        let record = chain_sdk::AnchorRecord {
+        let mut record = chain_sdk::AnchorRecord {
             anchor_id: "anchor:test".into(),
             anchor_type: AnchorType::EmailBinding,
             submitter_id: 1,
@@ -632,6 +607,7 @@ mod tests {
             issuer_host_proof: None,
             subject_host: None,
         };
+        crate::core::anchor::test_support::ground_email_binding(&mut record, &from);
         let source = Source(record);
         let envelope = String::from_utf8(message.envelope_bytes.clone()).unwrap();
         let digest = AttachmentDigest::from_bytes("q3.pdf", &message.bundles[0]);
@@ -721,7 +697,7 @@ mod tests {
             "from": from,
             "did": {"signature": render_header(&header).unwrap()}
         });
-        let record = chain_sdk::AnchorRecord {
+        let mut record = chain_sdk::AnchorRecord {
             anchor_id: "anchor:test".into(),
             anchor_type: AnchorType::EmailBinding,
             submitter_id: 1,
@@ -742,6 +718,7 @@ mod tests {
             issuer_host_proof: None,
             subject_host: None,
         };
+        crate::core::anchor::test_support::ground_email_binding(&mut record, &from);
         let source = Source(record);
         let evidence = IntegrityEvidence {
             subject,

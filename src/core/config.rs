@@ -168,7 +168,9 @@ pub struct ChainAnchorConfig {
     pub service_did_key: String,
     /// chain-sdk did-ddk unified store root (also used by the issue-only EmailBindingVC did-sdk).
     pub vc_storage_path: PathBuf,
-    /// Pinned chain-owner attestation signer (`did:key`).
+    /// Optional pinned chain-owner Service HostBinding authority signer (`did:key`) used by
+    /// Gateway Host enrollment's non-anchor authority proof. AnchorProof verification and Host
+    /// currentness use the Gateway Host's signed trust-roots document.
     pub attestation_trust_root: Option<String>,
 }
 
@@ -703,19 +705,6 @@ impl Config {
                         "chain_anchor.{field} is required when [chain_anchor].enabled = true"
                     ));
                 }
-            }
-            if self
-                .chain_anchor
-                .attestation_trust_root
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-            {
-                errors.push(
-                    "chain_anchor.attestation_trust_root is required when [chain_anchor].enabled = true"
-                        .to_string(),
-                );
             }
         }
         if self.smtp.max_connections == 0 {
@@ -1352,7 +1341,6 @@ mod tests {
         config.chain_anchor.participant_did_key = "issuer-did/test".into();
         config.chain_anchor.service_id = "did:web:gateway.example.com".into();
         config.chain_anchor.service_did_key = "service-did/test".into();
-        config.chain_anchor.attestation_trust_root = Some("did:key:test".into());
         if let Err(error) = config.validate() {
             panic!("unexpected config error: {error}");
         }

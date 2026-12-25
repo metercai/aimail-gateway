@@ -14,15 +14,16 @@ use chain_sdk::did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, SignatureRequest, SignatureResponse,
     VcIssueRequest, VpRequest, VpResponse,
 };
-use chain_sdk::did_sdk::verify_hosted_anchor_claim;
 use chain_sdk::did_sdk::{
-    build_did_sdk_with_vault, CredentialIssuer, DidSdkConfig, DidSdkError,
-    EmailBindingVcIssueRequest, RequestHandler, Signature, VerifiableCredential,
-    EMAIL_BINDING_VC_PROFILE,
+    build_did_sdk_with_vault, AnchorProofRoots, AnchorVerificationError, CredentialIssuer,
+    DidSdkConfig, DidSdkError, EmailBindingVcIssueRequest, RequestHandler, Signature,
+    VerifiableCredential, EMAIL_BINDING_VC_PROFILE,
 };
 use chain_sdk::keyvault_core::MemoryKeystore;
 use chain_sdk::sd::rfc3339_utc;
-use chain_sdk::{AnchorSubject, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError};
+use chain_sdk::{
+    AnchorRecord, AnchorSubject, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError,
+};
 
 /// Issues one EmailBindingVC whose `credentialStatus.anchorId` points at an
 /// existing EmailBinding fact anchor.
@@ -32,6 +33,7 @@ pub struct EmailBindingVcIssuer {
     issuer_verification_method: String,
     service_id: String,
     did_sdk_config: DidSdkConfig,
+    anchor_proof_roots: AnchorProofRoots,
     issuer_host: Option<HostContext>,
 }
 
@@ -42,6 +44,7 @@ impl EmailBindingVcIssuer {
         sdk: Arc<dyn ChainSdk>,
         service_id: String,
         did_sdk_config: DidSdkConfig,
+        anchor_proof_roots: AnchorProofRoots,
         issuer_host: Option<HostContext>,
     ) -> Self {
         let issuer = sdk.participant_did().to_string();
@@ -56,6 +59,7 @@ impl EmailBindingVcIssuer {
             issuer_verification_method,
             service_id,
             did_sdk_config,
+            anchor_proof_roots,
             issuer_host,
         }
     }
@@ -74,12 +78,46 @@ impl EmailBindingVcIssuer {
         subject_host: &str,
     ) -> Result<VerifiableCredential, ChainSdkError> {
         let normalized_email = email.trim().to_ascii_lowercase();
-        let anchor = self.sdk.get_anchor_for_verification(anchor_id).await?;
-        if anchor.anchor_type != AnchorType::EmailBinding {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let attested = self
+            .sdk
+            .get_anchor_attested_evidence(anchor_id, &nonce)
+            .await?;
+        let untrusted: AnchorRecord = serde_json::from_str(&attested.anchor_json)
+            .map_err(|error| ChainSdkError::AttestationInvalid(format!("anchor_json: {error}")))?;
+        if untrusted.anchor_type != AnchorType::EmailBinding {
             return Err(ChainSdkError::InvalidArgument(format!(
                 "anchor {anchor_id} is not an EmailBinding anchor"
             )));
         }
+        let key_agreement_public_key = untrusted
+            .public_payload
+            .as_ref()
+            .and_then(|payload| payload.get("keyAgreementPublicKey"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                ChainSdkError::InvalidArgument(format!(
+                    "anchor {anchor_id} carries no EmailBinding v2 keyAgreementPublicKey"
+                ))
+            })?;
+        let context = AnchorClaimContext::EmailBinding {
+            did: subject_did,
+            email: &normalized_email,
+            key_agreement_public_key,
+        };
+        let anchor = crate::core::anchor::verify_anchor_evidence(
+            &self.anchor_proof_roots,
+            anchor_id,
+            &nonce,
+            &attested,
+            &context,
+            now,
+        )
+        .map_err(|error| map_anchor_verify_error(anchor_id, error))?;
         if anchor.issuer_did != self.issuer {
             return Err(ChainSdkError::InvalidArgument(format!(
                 "anchor {anchor_id} issuer {} does not match the gateway issuer {}",
@@ -103,44 +141,11 @@ impl EmailBindingVcIssuer {
                 "anchor {anchor_id} subject does not match {normalized_email}"
             )));
         }
-        if anchor.revoked {
-            return Err(ChainSdkError::AnchorRevoked(anchor_id.to_string()));
-        }
         if anchor.subject_host.as_deref() != Some(subject_host) {
             return Err(ChainSdkError::InvalidArgument(format!(
                 "anchor {anchor_id} subjectHost does not match the active AddressHostBinding"
             )));
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default();
-        if anchor.valid_until != 0 && now >= anchor.valid_until {
-            return Err(ChainSdkError::AnchorExpired(anchor_id.to_string()));
-        }
-        let key_agreement_public_key = anchor
-            .public_payload
-            .as_ref()
-            .and_then(|payload| payload.get("keyAgreementPublicKey"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                ChainSdkError::InvalidArgument(format!(
-                    "anchor {anchor_id} carries no EmailBinding v2 keyAgreementPublicKey"
-                ))
-            })?;
-        verify_hosted_anchor_claim(
-            &anchor,
-            &AnchorClaimContext::EmailBinding {
-                did: subject_did,
-                email: &normalized_email,
-                key_agreement_public_key,
-            },
-        )
-        .map_err(|error| {
-            ChainSdkError::InvalidArgument(format!(
-                "anchor {anchor_id} EmailBinding claim is invalid: {error}"
-            ))
-        })?;
 
         let issuer_host = self.issuer_host.as_ref().ok_or_else(|| {
             ChainSdkError::SigningFailed(
@@ -318,6 +323,25 @@ impl RequestHandler for ExpectedEmailBindingIssue {
             reason: (!approved)
                 .then(|| "VC issuance request does not match the gateway operation".into()),
         })
+    }
+}
+
+fn map_anchor_verify_error(
+    anchor_id: &str,
+    error: crate::core::anchor::AnchorVerifyError,
+) -> ChainSdkError {
+    use crate::core::anchor::AnchorVerifyError;
+    match error {
+        AnchorVerifyError::Fetch(error) => error,
+        AnchorVerifyError::Verify(chain_sdk::did_sdk::AnchorError::Lifecycle(
+            AnchorVerificationError::AnchorRevoked(_),
+        )) => ChainSdkError::AnchorRevoked(anchor_id.to_string()),
+        AnchorVerifyError::Verify(chain_sdk::did_sdk::AnchorError::Lifecycle(
+            AnchorVerificationError::AnchorExpired(_),
+        )) => ChainSdkError::AnchorExpired(anchor_id.to_string()),
+        other => ChainSdkError::InvalidArgument(format!(
+            "anchor {anchor_id} EmailBinding claim is invalid: {other}"
+        )),
     }
 }
 

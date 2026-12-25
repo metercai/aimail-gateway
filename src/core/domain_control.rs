@@ -7,9 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::anchor_claim::{
-    verify_anchor_type_claim, AnchorClaimContext, AnchorClaimError,
-};
+use chain_sdk::did_sdk::{AnchorClaimContext, AnchorClaimError, AnchorError};
 use hickory_resolver::{Name, TokioAsyncResolver};
 
 use crate::core::anchor::AnchorSource;
@@ -138,14 +136,16 @@ pub async fn require_domain_control(
         return Err("domain_control_txt_mismatch".to_string());
     }
     let source = source.ok_or_else(|| "domain_control_anchor_unavailable".to_string())?;
-    let anchor = source
-        .get_anchor(&row.anchor_id)
+    let now = unix_now();
+    let context = AnchorClaimContext::DomainControl {
+        domain,
+        txt_records: &txt_records,
+    };
+    let anchor = crate::core::anchor::verify_anchor_claim(source, &row.anchor_id, &context, now)
         .await
-        .map_err(|error| format!("domain_control_anchor_lookup: {error}"))?;
+        .map_err(map_domain_control_verify_error)?;
     if anchor.anchor_type != AnchorType::DomainControl
         || anchor.issuer_did != source.participant_did()
-        || anchor.revoked
-        || (anchor.valid_until != 0 && anchor.valid_until <= unix_now())
     {
         return Err("domain_control_anchor_invalid".to_string());
     }
@@ -156,29 +156,41 @@ pub async fn require_domain_control(
     if !subject_ok {
         return Err("domain_control_anchor_subject_mismatch".to_string());
     }
-    if let Err(error) = verify_anchor_type_claim(
-        &anchor,
-        &AnchorClaimContext::DomainControl {
-            domain,
-            txt_records: &txt_records,
-        },
-    ) {
-        return Err(match error {
-            AnchorClaimError::PayloadHashMismatch { .. } => {
-                "domain_control_anchor_hash_mismatch".to_string()
-            }
-            AnchorClaimError::DomainControlTxtMissing
-            | AnchorClaimError::DomainControlTxtMismatch { .. } => {
-                "domain_control_txt_mismatch".to_string()
-            }
-            AnchorClaimError::TypeMismatch { .. } => "domain_control_anchor_invalid".to_string(),
-            AnchorClaimError::InvalidField {
-                field: "subject", ..
-            } => "domain_control_anchor_subject_mismatch".to_string(),
-            _ => "domain_control_anchor_invalid".to_string(),
-        });
-    }
     Ok(())
+}
+
+fn map_domain_control_verify_error(error: crate::core::anchor::AnchorVerifyError) -> String {
+    use crate::core::anchor::AnchorVerifyError as Error;
+    match error {
+        Error::Fetch(error) => format!("domain_control_anchor_lookup: {error}"),
+        Error::TypeMismatch { .. } => "domain_control_anchor_invalid".to_string(),
+        Error::Verify(AnchorError::Claim(AnchorClaimError::PayloadHashMismatch { .. })) => {
+            "domain_control_anchor_hash_mismatch".to_string()
+        }
+        Error::Verify(AnchorError::Claim(AnchorClaimError::DomainControlTxtMissing))
+        | Error::Verify(AnchorError::Claim(AnchorClaimError::DomainControlTxtMismatch {
+            ..
+        })) => "domain_control_txt_mismatch".to_string(),
+        Error::Verify(AnchorError::Claim(AnchorClaimError::InvalidField {
+            field: "subject",
+            ..
+        })) => "domain_control_anchor_subject_mismatch".to_string(),
+        Error::Verify(error) => {
+            // DomainControlClaimVerifier wraps hosted-claim failures in HostEvidence strings,
+            // so the nested claim reason is preserved only in the rendered message.
+            let rendered = error.to_string();
+            if rendered.contains("anchor payload hash mismatch") {
+                "domain_control_anchor_hash_mismatch".to_string()
+            } else if rendered.contains("TXT") {
+                "domain_control_txt_mismatch".to_string()
+            } else if rendered.contains("anchor subject does not match") {
+                "domain_control_anchor_subject_mismatch".to_string()
+            } else {
+                "domain_control_anchor_invalid".to_string()
+            }
+        }
+        _ => "domain_control_anchor_invalid".to_string(),
+    }
 }
 
 fn unix_now() -> u64 {
@@ -294,9 +306,13 @@ mod tests {
         async fn get_anchor_attested(
             &self,
             _anchor_id: &str,
-            _nonce: &str,
+            nonce: &str,
         ) -> Result<chain_sdk::AttestedAnchor, chain_sdk::ChainSdkError> {
-            Err(chain_sdk::ChainSdkError::InvalidArgument("unused".into()))
+            Ok(crate::core::anchor::test_support::attested(&self.0, nonce))
+        }
+
+        fn anchor_proof_roots(&self) -> chain_sdk::did_sdk::AnchorProofRoots {
+            crate::core::anchor::test_support::proof_roots()
         }
     }
 
@@ -315,7 +331,7 @@ mod tests {
         let preimage =
             aimail_protocol::anchor::domain_control_preimage("example.com", "did:web:gw.example")
                 .unwrap();
-        let anchor = chain_sdk::AnchorRecord {
+        let mut anchor = chain_sdk::AnchorRecord {
             anchor_id: "anchor-domain".into(),
             anchor_type: chain_sdk::AnchorType::DomainControl,
             submitter_id: 1,
@@ -333,6 +349,7 @@ mod tests {
             issuer_host_proof: None,
             subject_host: None,
         };
+        crate::core::anchor::test_support::ground_domain_control(&mut anchor, "example.com");
         let resolver = Fake(vec!["ev-anchor=chain:anchor-domain".into()]);
         db.upsert_domain_control(
             "example.com",
@@ -349,6 +366,7 @@ mod tests {
             .unwrap();
         let mut bad_hash = anchor.clone();
         bad_hash.payload_hash = "blake2b:aa".into();
+        crate::core::anchor::test_support::ground_domain_control(&mut bad_hash, "example.com");
         let source = StaticAnchorSource(bad_hash);
         let error = require_domain_control(&db, &resolver, Some(&source), "example.com")
             .await

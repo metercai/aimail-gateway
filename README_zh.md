@@ -243,9 +243,11 @@ ServiceID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin �
 chain-owner 另行记录它们的 role/scope binding。Gateway 不再保存本地服务/issuer DID
 身份状态：它引用显式配置的 `service_did_key` 或 KeyVault 中唯一的 `service-did/` 密钥，
 不再读取已退役的 self-identity 文件。开启 `[chain_anchor]` 时，`controller_did`、
-`operator_key`、`participant_did_key`、`service_id`、`service_did_key` 与
-`attestation_trust_root` 均为必填；交付 EmailBindingVC 还必须启用 `[host]`，以便 VC
-携带 issuer Host proof。未显式配置 chain-anchor KeyVault 时，回退 KeyVault 位于
+`operator_key`、`participant_did_key`、`service_id` 与 `service_did_key` 均为必填；
+交付 EmailBindingVC 还必须启用 `[host]`，以便 VC 携带 issuer Host proof；chain-anchor
+操作同样要求启用 `[host]`，因为 HostDID 签名的 trust-roots document 是 AnchorProof roots
+的唯一来源。`attestation_trust_root` 是可选项，仅用于平台管理员 Gateway Service
+HostBinding 注册的非 anchor authority proof。未显式配置 chain-anchor KeyVault 时，回退 KeyVault 位于
 `<storage>/service-identity-keys/`。生产环境所有身份、密码、store 与数据库路径都应使用
 绝对路径或持久卷。
 
@@ -256,9 +258,10 @@ Host-scope store 的 `<host.home>/store`，store 密码来自 `DID_SDK_STORE_PAS
 AnchorProof signer `did:key` 的 JSON 数组。显式指定后只使用该文件（读取/解析/校验/空列表/
 写入失败均不回退）；初始化成功后只读取 Host store 中 HostDID 签名的 `host-trust-roots`
 document，`mode = "open"` 不再读取该文件。未指定时 did-sdk 使用编译期 bundle，生产构建
-为空并 fail closed。在 Gateway 的 anchor 校验切换到 did-ddk AnchorVerifier 之前，
-该 Host trust-root 集合必须包含 `[chain_anchor].attestation_trust_root` 固定的 chain-owner
-AnchorProof signer。
+为空并 fail closed。该 HostDID 签名的 trust-roots document 是 AnchorProof trust roots 的
+唯一来源：anchor claim 通过 did-ddk `AnchorVerifier`（proof、lifecycle、claim）验证，
+Host currentness 也用同一集合构造 did-ddk trust store。通用 attested-anchor 代理只校验
+AnchorProof-v1 proof 阶段；chain-sdk 的 participant/service 非 anchor attestation 路径与此无关。
 
 当 Gateway 配置了 Address HostBinding authority（`[host]` 及 `issuer-did/` Service issuer
 key）时，激活还会创建 Address HostBinding。Host 先以激活码、`host_id`、当前 HostKeyBinding

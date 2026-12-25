@@ -262,10 +262,12 @@ keys; chain-owner records their role/scope bindings separately. There is no loca
 service or issuer DID identity state: the gateway references the configured
 `service_did_key` or the sole `service-did/` KeyVault key and never reads the
 retired self-identity files. With `[chain_anchor]` enabled, all of `controller_did`,
-`operator_key`, `participant_did_key`, `service_id`, `service_did_key` and
-`attestation_trust_root` are required; EmailBindingVC delivery additionally requires
-`[host]` enabled so the VC can carry its issuer Host proof. Without an explicit
-chain-anchor vault the fallback keystore lives at
+`operator_key`, `participant_did_key`, `service_id` and `service_did_key` are required;
+EmailBindingVC delivery additionally requires `[host]` enabled so the VC can carry its
+issuer Host proof. `[host]` is also required for chain-anchor operation because the signed
+Host trust-roots document supplies AnchorProof roots. `attestation_trust_root` is optional
+and only used by the platform-admin Gateway Service HostBinding enrollment path. Without an
+explicit chain-anchor vault the fallback keystore lives at
 `<storage>/service-identity-keys/`. Use absolute, persistent paths or volumes for
 all identity, password, store and database paths.
 
@@ -279,9 +281,11 @@ First initialization (`[host].mode = "initialize"`) must name a
 successful initialization only the Host-signed `host-trust-roots` document in
 the Host store is read; `mode = "open"` does not read the file. An omitted file
 uses did-sdk's compiled bundle, which is empty and fails closed in production.
-Until anchor verification is switched to did-ddk's AnchorVerifier, the chain-owner
-AnchorProof signer pinned by `[chain_anchor].attestation_trust_root` must be in
-this Host trust-root set.
+This signed Host trust-roots document is the single source of AnchorProof trust roots:
+anchor claims are verified through did-ddk's `AnchorVerifier` (proof, lifecycle, claim)
+and Host currentness builds its did-ddk trust store from the same set. The generic
+attested-anchor proxy validates the AnchorProof-v1 proof stage; the chain-sdk
+participant/service non-anchor attestation path is unrelated.
 
 Activation also creates the Address HostBinding when the Gateway has an Address
 HostBinding authority (`[host]` plus the `issuer-did/` Service issuer key). The

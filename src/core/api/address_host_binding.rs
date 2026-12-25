@@ -78,25 +78,26 @@ pub(crate) async fn verify_address_host_binding_current(
                 }),
             ));
         };
-        let Some(trust_root) = state
-            .config
-            .chain_anchor
-            .attestation_trust_root
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return Err((
+        let trust_roots = host.trust_roots().await.map_err(|error| {
+            (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorResponse {
-                    error: "chain_owner_attestation_unavailable".to_string(),
-                    detail: Some(
-                        "chain_anchor.attestation_trust_root must pin the chain-owner attestation signer"
-                            .to_string(),
-                    ),
+                    error: "chain_owner_trust_roots_unavailable".to_string(),
+                    detail: Some(format!(
+                        "read the Gateway Host signed trust-roots document: {error}"
+                    )),
                 }),
-            ));
-        };
+            )
+        })?;
+        let trust = crate::core::anchor::trust_anchor_store(&trust_roots).map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "chain_owner_trust_roots_invalid".to_string(),
+                    detail: Some(error.to_string()),
+                }),
+            )
+        })?;
         let nonce = uuid::Uuid::new_v4().to_string();
         let attested = client
             .get_host_identity_status(host.host_id(), &nonce)
@@ -106,18 +107,6 @@ pub(crate) async fn verify_address_host_binding_current(
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: "host_identity_currentness_unavailable".to_string(),
-                        detail: Some(error.to_string()),
-                    }),
-                )
-            })?;
-        let mut trust = chain_sdk::did_sdk::anchor::TrustAnchorStore::new();
-        trust
-            .insert_signer("chain-owner", trust_root)
-            .map_err(|error| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(ErrorResponse {
-                        error: "chain_owner_attestation_invalid".to_string(),
                         detail: Some(error.to_string()),
                     }),
                 )

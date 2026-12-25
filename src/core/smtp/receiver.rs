@@ -2429,9 +2429,13 @@ mod trusted_tests {
         async fn get_anchor_attested(
             &self,
             _anchor_id: &str,
-            _nonce: &str,
+            nonce: &str,
         ) -> Result<AttestedAnchor, ChainSdkError> {
-            Err(ChainSdkError::InvalidArgument("unused".into()))
+            Ok(crate::core::anchor::test_support::attested(&self.0, nonce))
+        }
+
+        fn anchor_proof_roots(&self) -> chain_sdk::did_sdk::AnchorProofRoots {
+            crate::core::anchor::test_support::proof_roots()
         }
     }
 
@@ -2478,7 +2482,7 @@ mod trusted_tests {
         let raw = format!(
             "{headers}{did_header}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{actual_body}"
         );
-        let record = AnchorRecord {
+        let mut record = AnchorRecord {
             anchor_id: "anchor:test".into(),
             anchor_type: AnchorType::EmailBinding,
             submitter_id: 1,
@@ -2499,6 +2503,7 @@ mod trusted_tests {
             issuer_host_proof: None,
             subject_host: None,
         };
+        crate::core::anchor::test_support::ground_email_binding(&mut record, from);
         (raw.into_bytes(), record)
     }
 

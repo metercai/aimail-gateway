@@ -126,9 +126,11 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # gateway creates a local KeyVault under <storage>/service-identity-keys.
 # Chain-owner connectivity is only required when `enabled = true`.
 #
-# When enabled, every identity field below (including service_did_key and
-# attestation_trust_root) is mandatory. Use absolute, persistent paths in
-# production. Run one active gateway instance per service KeyVault.
+# When enabled, every identity field below (including service_did_key) is
+# mandatory and [host] must be enabled/initialized: the signed Host
+# host-trust-roots document is the single AnchorProof trust-root source.
+# Use absolute, persistent paths in production. Run one active gateway
+# instance per service KeyVault.
 # enabled = false                          # true makes chain-owner the anchor authority (M3)
 # endpoint = "http://127.0.0.1:18080"     # chain-owner centralized endpoint
 # participant_id = 0                      # gateway Issuer participant id in chain-owner
@@ -143,7 +145,11 @@ path = "/data"                            # data directory. DB → {path}/aimail
 service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web ServiceID
 # service_did_key = "service-did/..."     # #service verification-method key; required when enabled
 # vc_storage_path = "/data/gateway-chain-vc" # chain-sdk did-sdk unified store root (gateway does not store the VC body)
-# attestation_trust_root = "did:key:..."  # REQUIRED pinned chain-owner attestation signer
+# attestation_trust_root = "did:key:..."  # optional: chain-owner Service HostBinding authority
+#                                         # signer used only by platform-admin Gateway Service
+#                                         # Host enrollment (non-anchor authority proof).
+#                                         # AnchorProof verification and Host currentness use the
+#                                         # Host signed host-trust-roots document instead.
 #
 # EmailBindingVC delivery: activation and mail-signing binding/renewal responses
 # include `email_binding_vc` inline. The VC carries credential.email-binding-vc/v1,
@@ -166,9 +172,9 @@ service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web Servi
 # mode = "open"                           # open | initialize
 # trust_roots_file = "/etc/aimail-gateway/host-trust-roots.json"
 #                                         # JSON array of chain-owner AnchorProof signer
-#                                         # did:key DIDs for FIRST initialization only; must
-#                                         # include the signer pinned by
-#                                         # [chain_anchor].attestation_trust_root for now.
+#                                         # did:key DIDs for FIRST initialization only. This
+#                                         # signed document is the single source of AnchorProof
+#                                         # trust roots for anchor and currentness verification.
 #                                         # If set it is used exclusively (read/parse/invalid/
 #                                         # empty/write failure fails init, no fallback); if
 #                                         # empty did-sdk uses its compiled bundle (empty in

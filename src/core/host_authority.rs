@@ -137,16 +137,14 @@ impl HostAuthority {
                 } else {
                     TrustRootSource::File(config.trust_roots_file.clone())
                 };
-                HostRuntime::initialize_main_with_store_and_trust_roots(
-                    &home, &store, trust_roots,
-                )
-                .await
-                .map_err(|error| {
-                    AppError::Config(format!(
-                        "initialize Gateway Host identity at {}: {error}",
-                        home.display()
-                    ))
-                })?
+                HostRuntime::initialize_main_with_store_and_trust_roots(&home, &store, trust_roots)
+                    .await
+                    .map_err(|error| {
+                        AppError::Config(format!(
+                            "initialize Gateway Host identity at {}: {error}",
+                            home.display()
+                        ))
+                    })?
             }
         };
         Ok(Some(Arc::new(Self::new(

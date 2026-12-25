@@ -235,9 +235,10 @@ verification method) in chain-owner for HostIdentityAnchor initial-authority val
   for the client Host's HostIdentityAnchor or its AddressWorkspaceBinding.
 - Currentness of the Gateway Host still follows the same HostIdentityAnchor/currentness model; no
   special exemption is created by running an authority endpoint.
-- GatewayService enrollment verifies the chain-owner authority proof with the pinned
-  `attestation_trust_root`; it does not independently check chain-owner Host currentness beyond
-  the proof envelopes.
+- GatewayService enrollment verifies the chain-owner Service HostBinding authority proof with
+  the optional `attestation_trust_root` (a non-anchor authority path); it does not independently
+  check chain-owner Host currentness beyond the proof envelopes. AnchorProof verification and
+  Host currentness use the signed Host trust-roots document, not this config value.
 
 ## Current limits
 
