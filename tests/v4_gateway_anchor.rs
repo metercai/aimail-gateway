@@ -31,7 +31,8 @@ use chain_sdk::{
     did_sdk::{
         build_did_sdk_with_vault,
         keyvault_core::{crypto::encode_did_key, MemoryKeystore},
-        DidSdkConfig, SigningContext, StoreScope,
+        AnchorEvidence, AnchorProofV1Verifier, AnchorProofVerifier, DidSdkConfig, Expectation,
+        SigningContext, StoreScope,
     },
     AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, HostContext,
     HostRuntime, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
@@ -441,15 +442,20 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .await
         .unwrap();
     assert_eq!(attested.proof.nonce, "bm9uY2U");
+    let evidence = AnchorEvidence {
+        anchor_json: attested.anchor_json.clone(),
+        proof: attested.proof.clone(),
+    };
+    let host_trust_roots = host_runtime.trust_roots().await.unwrap();
     assert_eq!(
-        chain_sdk::verify_attested_anchor(
-            &attested,
-            &anchor_id,
-            "bm9uY2U",
-            &gateway_config.attestation_trust_root.clone().unwrap(),
-        )
-        .unwrap()
-        .anchor_id,
+        AnchorProofV1Verifier
+            .verify(
+                &evidence,
+                &Expectation::new(&anchor_id, "bm9uY2U"),
+                &host_trust_roots,
+            )
+            .unwrap()
+            .anchor_id,
         anchor_id
     );
 

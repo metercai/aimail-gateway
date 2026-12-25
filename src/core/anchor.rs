@@ -566,21 +566,6 @@ impl std::fmt::Display for AnchorVerifyError {
 
 impl std::error::Error for AnchorVerifyError {}
 
-/// Build the did-ddk `TrustAnchorStore` used by the Host currentness verifier from the same Host
-/// trust-root set used for AnchorProof verification.
-pub fn trust_anchor_store(
-    roots: &AnchorProofRoots,
-) -> Result<
-    chain_sdk::did_sdk::anchor::TrustAnchorStore,
-    chain_sdk::did_sdk::anchor::AnchorVerificationError,
-> {
-    let mut trust = chain_sdk::did_sdk::anchor::TrustAnchorStore::new();
-    for root in roots.iter() {
-        trust.insert_signer("chain-owner", root)?;
-    }
-    Ok(trust)
-}
-
 /// Verify one anchor claim through did-ddk's `AnchorVerifier` in its fixed
 /// proof -> lifecycle -> claim order.
 ///

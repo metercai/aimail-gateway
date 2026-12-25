@@ -89,15 +89,6 @@ pub(crate) async fn verify_address_host_binding_current(
                 }),
             )
         })?;
-        let trust = crate::core::anchor::trust_anchor_store(&trust_roots).map_err(|error| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: "chain_owner_trust_roots_invalid".to_string(),
-                    detail: Some(error.to_string()),
-                }),
-            )
-        })?;
         let nonce = uuid::Uuid::new_v4().to_string();
         let attested = client
             .get_host_identity_status(host.host_id(), &nonce)
@@ -116,8 +107,7 @@ pub(crate) async fn verify_address_host_binding_current(
             &attested,
             &nonce,
             host.host_id(),
-            "chain-owner",
-            &trust,
+            &trust_roots,
             u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
             pins.as_ref(),
         )
