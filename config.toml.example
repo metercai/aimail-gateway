@@ -121,14 +121,15 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # did:web ServiceID (for example did:web:gateway.example.com). Its #service and
 # #issuer-mail verification methods are the service and mail-issuer keys;
 # chain-owner records their role/scope bindings. There is no local service DID
-# state file: a configured service_did_key is referenced directly, otherwise
-# the sole service-did/ KeyVault key is used. Without an explicit identity the
-# gateway creates a local KeyVault under <storage>/service-identity-keys.
-# Chain-owner connectivity is only required when `enabled = true`.
+# state file: the sole service-did/ KeyVault key is the #service key and the
+# sole issuer-did/ KeyVault key is the #issuer-mail key. Without an explicit
+# identity the gateway creates a local KeyVault under
+# <storage>/service-identity-keys. Chain-owner connectivity is only required
+# when `enabled = true`.
 #
-# When enabled, every identity field below (including service_did_key) is
-# mandatory and [host] must be enabled/initialized: the signed Host
-# host-trust-roots document is the single AnchorProof trust-root source.
+# When enabled, controller_did, operator_key and service_id are mandatory and
+# [host] must be enabled/initialized: the signed Host host-trust-roots document
+# is the single chain-owner trust-root source.
 # Use absolute, persistent paths in production. Run one active gateway
 # instance per service KeyVault.
 # enabled = false                          # true makes chain-owner the anchor authority (M3)
@@ -141,9 +142,7 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # password_file = "/data/gateway-chain-keyvault.password"
 # allow_auto_generate_password = false    # production: manage the 0600 password file explicitly
 # operator_key = "chain-account/..."      # chain-account sr25519 key id
-# participant_did_key = "issuer-did/..."    # issuer-did/ is required for the Gateway Address HostBinding authority
 service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web ServiceID
-# service_did_key = "service-did/..."     # #service verification-method key; required when enabled
 # vc_storage_path = "/data/gateway-chain-vc" # chain-sdk did-sdk unified store root (gateway does not store the VC body)
 #                                         # signer used only by platform-admin Gateway Service
 #                                         # Host enrollment (non-anchor authority proof).

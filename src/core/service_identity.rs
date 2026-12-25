@@ -104,9 +104,9 @@ pub struct ServiceIdentity {
 impl ServiceIdentity {
     /// Load/initialize the ServiceID key (and optional issuer/operator keys).
     ///
-    /// There is no local active/inactive ServiceID state and no state file. A configured
-    /// `service_did_key` must already exist; without one the sole `service-did/` key is used and
-    /// a new one is generated only when generation is allowed.
+    /// There is no local active/inactive ServiceID state and no state file. The ServiceID
+    /// method uses the sole `service-did/` key and a new one is generated only when generation
+    /// is allowed. The issuer method uses the sole `issuer-did/` key.
     pub async fn load(
         config: &Config,
         allow_generate_service_did: bool,
@@ -126,27 +126,13 @@ impl ServiceIdentity {
                 "chain_anchor.service_id must be a canonical bare did:web ServiceID: {error}"
             ))
         })?;
-        let service_key = load_service_key(
-            &vault,
-            anchor.service_did_key.trim(),
-            allow_generate_service_did,
-        )
-        .await?;
+        let service_key = load_service_key(&vault, allow_generate_service_did).await?;
         let service_verification_method = format!("{stable_service_id}#service");
 
         // Issuer verification method of the mail business scope. A generic participant-did/
         // key may still be used for chain-sdk writes, but it is not silently promoted to the
         // ServiceID issuer method.
-        let (issuer_key, issuer_did) = if anchor
-            .participant_did_key
-            .trim()
-            .starts_with("issuer-did/")
-        {
-            load_optional_ed25519_did(&vault, &anchor.participant_did_key, KeyNamespace::IssuerDid)
-                .await?
-        } else {
-            (None, None)
-        };
+        let (issuer_key, issuer_did) = load_unique_issuer_key(&vault).await?;
         let issuer_verification_method = issuer_key
             .as_ref()
             .map(|_| format!("{stable_service_id}#issuer-mail"));
@@ -240,8 +226,7 @@ impl ServiceIdentity {
     pub async fn sign_issuer(&self, payload: &[u8]) -> AppResult<Vec<u8>> {
         let key = self.issuer_key.as_ref().ok_or_else(|| {
             AppError::Config(
-                "chain_anchor.participant_did_key must be an issuer-did/ key to sign with the \
-                 ServiceID issuer verification method"
+                "an issuer-did/ key is required to sign with the ServiceID issuer verification method"
                     .into(),
             )
         })?;
@@ -256,57 +241,28 @@ impl ServiceIdentity {
     }
 }
 
-/// Use the configured ServiceID key, or the sole existing `service-did/` key.
-async fn load_service_key(
-    vault: &Arc<dyn KeyVault>,
-    configured: &str,
-    allow_generate: bool,
-) -> AppResult<KeyId> {
-    let key = if !configured.is_empty() {
-        let key = KeyId(configured.to_string());
-        if key.namespace() != Some(KeyNamespace::ServiceDid) {
-            return Err(AppError::Config(format!(
-                "service_did_key {configured} must use the service-did/ namespace"
-            )));
+/// Load the sole existing `service-did/` key, generating one only when allowed.
+async fn load_service_key(vault: &Arc<dyn KeyVault>, allow_generate: bool) -> AppResult<KeyId> {
+    let keys = vault
+        .list_keys(Some(KeyNamespace::ServiceDid))
+        .await
+        .map_err(|error| AppError::Config(format!("inspect ServiceID KeyVault: {error}")))?;
+    let key = match keys.len() {
+        0 if !allow_generate => {
+            return Err(AppError::Config(
+                "no ServiceID key found and generation is disabled".into(),
+            ))
         }
-        match vault.public_key(&key).await {
-            Ok(PublicKey::Ed25519(_)) => key,
-            Ok(_) => {
-                return Err(AppError::Config(format!(
-                    "service_did_key {configured} must be an Ed25519 key"
-                )))
-            }
-            Err(error) => {
-                return Err(AppError::Config(format!(
-                    "service_did_key {configured} is not present in the ServiceID KeyVault: {error}"
-                )))
-            }
-        }
-    } else {
-        let keys = vault
-            .list_keys(Some(KeyNamespace::ServiceDid))
+        0 => vault
+            .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
             .await
-            .map_err(|error| AppError::Config(format!("inspect ServiceID KeyVault: {error}")))?;
-        match keys.len() {
-            0 if !allow_generate => {
-                return Err(AppError::Config(
-                    "no ServiceID key found and generation is disabled; configure \
-                     [chain_anchor].service_did_key or initialize the service key first"
-                        .into(),
-                ))
-            }
-            0 => vault
-                .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
-                .await
-                .map_err(|error| AppError::Internal(format!("generate ServiceID key: {error}")))?,
-            1 => keys.into_iter().next().expect("one key"),
-            _ => {
-                return Err(AppError::Config(
-                    "multiple service-did/ keys exist; configure [chain_anchor].service_did_key \
-                     explicitly"
-                        .into(),
-                ))
-            }
+            .map_err(|error| AppError::Internal(format!("generate ServiceID key: {error}")))?,
+        1 => keys.into_iter().next().expect("one key"),
+        _ => {
+            return Err(AppError::Config(
+                "multiple service-did/ keys exist; keep exactly one #service key in the KeyVault"
+                    .into(),
+            ))
         }
     };
     let public = vault
@@ -320,6 +276,26 @@ async fn load_service_key(
         )));
     };
     Ok(key)
+}
+
+/// Load the sole `issuer-did/` Ed25519 key used for the `#issuer-mail` method.
+async fn load_unique_issuer_key(
+    vault: &Arc<dyn KeyVault>,
+) -> AppResult<(Option<KeyId>, Option<String>)> {
+    let keys = vault
+        .list_keys(Some(KeyNamespace::IssuerDid))
+        .await
+        .map_err(|error| AppError::Config(format!("inspect ServiceID issuer keys: {error}")))?;
+    if keys.is_empty() {
+        return Ok((None, None));
+    }
+    if keys.len() > 1 {
+        return Err(AppError::Config(
+            "multiple issuer-did/ keys exist; one KeyVault must expose exactly one #issuer-mail method"
+                .into(),
+        ));
+    }
+    load_optional_ed25519_did(vault, &keys[0].0, KeyNamespace::IssuerDid).await
 }
 
 /// Build the KeyVault described by the shared `[chain_anchor]` identity
@@ -375,8 +351,6 @@ fn key_vault_config(
 ) -> KeyVaultConfig {
     let default_path = PathBuf::from("./aimail-gateway-chain-keys");
     let use_anchor = anchor.enabled
-        || !anchor.service_did_key.trim().is_empty()
-        || !anchor.participant_did_key.trim().is_empty()
         || anchor.key_vault_scheme == "memory-keystore"
         || anchor.key_vault_path != default_path;
 
@@ -393,11 +367,7 @@ fn key_vault_config(
                 } else {
                     anchor.operator_key.clone()
                 },
-                participant_did: if anchor.participant_did_key.trim().is_empty() {
-                    "participant-did/issuer".into()
-                } else {
-                    anchor.participant_did_key.clone()
-                },
+                participant_did: "issuer-did/issuer-mail".into(),
             },
         }
     } else {
@@ -551,26 +521,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configure_service_key_explicitly() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let base = file_config(temp.path());
-        let first = ServiceIdentity::load(&base, true, RootDomain::Gateway)
-            .await
-            .expect("first ServiceID");
-        let key_id = first.service_key.0.clone();
-
-        let mut explicit = base.clone();
-        explicit.chain_anchor.service_did_key = key_id.clone();
-        explicit.chain_anchor.key_vault_path = temp.path().join("service-identity-keys");
-        explicit.chain_anchor.password_file =
-            temp.path().join("service-identity-keyvault.password");
-        let second = ServiceIdentity::load(&explicit, true, RootDomain::Gateway)
-            .await
-            .expect("configured ServiceID key");
-        assert_eq!(second.service_key.0, key_id);
-    }
-
-    #[tokio::test]
     async fn empty_service_id_cannot_open_a_service_identity() {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut config = file_config(temp.path());
@@ -617,35 +567,9 @@ mod tests {
             .err()
             .expect("ambiguity must fail closed");
         assert!(
-            error.to_string().contains("service_did_key"),
+            error.to_string().contains("multiple service-did"),
             "unexpected error: {error}"
         );
-    }
-
-    #[tokio::test]
-    async fn configured_missing_service_key_does_not_generate() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let key_vault_path = temp.path().join("keys");
-        let mut explicit = Config::default();
-        explicit.storage.path = temp.path().to_path_buf();
-        explicit.chain_anchor.service_id = SERVICE_ID.into();
-        explicit.chain_anchor.service_did_key = "service-did/missing".into();
-        explicit.chain_anchor.key_vault_path = key_vault_path;
-        explicit.chain_anchor.password_file = temp.path().join("password");
-        let error = ServiceIdentity::load(&explicit, true, RootDomain::Gateway)
-            .await
-            .err()
-            .expect("missing configured key must fail");
-        assert!(
-            error.to_string().contains("is not present"),
-            "unexpected error: {error}"
-        );
-        let vault = load_key_vault(&explicit, RootDomain::Gateway).expect("vault");
-        let keys = vault
-            .list_keys(Some(KeyNamespace::ServiceDid))
-            .await
-            .expect("list service keys");
-        assert!(keys.is_empty(), "no ServiceID key may be generated");
     }
 
     #[tokio::test]
@@ -660,7 +584,6 @@ mod tests {
             .generate(KeyNamespace::IssuerDid, KeyAlgorithm::Ed25519)
             .await
             .expect("issuer key");
-        config.chain_anchor.participant_did_key = issuer_key.0.clone();
         config.chain_anchor.key_vault_path = temp.path().join("service-identity-keys");
         config.chain_anchor.password_file = temp.path().join("service-identity-keyvault.password");
         let identity = ServiceIdentity::load(&config, true, RootDomain::Gateway)

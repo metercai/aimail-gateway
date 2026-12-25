@@ -236,7 +236,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         panic!("expected ed25519");
     };
     let issuer_did = encode_did_key(&public);
-    let service_did_key = futures_executor::block_on(
+    let service_key_id = futures_executor::block_on(
         keystore.generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519),
     )
     .unwrap();
@@ -338,8 +338,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         password_file,
         allow_auto_generate_password: false,
         operator_key: operator.0.clone(),
-        participant_did_key: issuer_key.0.clone(),
-        service_did_key: service_did_key.0.clone(),
         vc_storage_path: dir.path().join("gateway-vc"),
     };
     let host_home = dir.path().join("gateway-host");
@@ -486,7 +484,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     );
     let gateway_service_identity = Arc::new(GatewayServiceIdentity {
         vault: identity_keystore,
-        service_key: service_did_key.clone(),
+        service_key: service_key_id.clone(),
         service_id: SERVICE_ID.into(),
         service_verification_method: format!("{SERVICE_ID}#service"),
         issuer_verification_method: Some(format!("{SERVICE_ID}#issuer-mail")),

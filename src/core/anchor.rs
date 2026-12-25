@@ -174,12 +174,10 @@ pub async fn from_config(
     }
     if config.controller_did.trim().is_empty()
         || config.operator_key.trim().is_empty()
-        || config.participant_did_key.trim().is_empty()
         || config.service_id.trim().is_empty()
-        || config.service_did_key.trim().is_empty()
     {
         return Err(crate::core::errors::AppError::Config(
-            "chain_anchor requires controller_did, operator_key, participant_did_key, service_id and service_did_key".into(),
+            "chain_anchor requires controller_did, operator_key and service_id".into(),
         ));
     }
     chain_sdk::validate_service_id(&config.service_id).map_err(|error| {
@@ -207,10 +205,10 @@ pub async fn from_config(
         allow_auto_generate_password: config.allow_auto_generate_password,
         keys: KeyVaultKeys {
             operator: config.operator_key.clone(),
-            participant_did: config.participant_did_key.clone(),
+            participant_did: "participant-did/autoselect".into(),
         },
     };
-    let sdk_config = ChainSdkConfig {
+    let mut sdk_config = ChainSdkConfig {
         mode: ChainSdkMode::Centralized,
         role: SdkRole::Issuer,
         participant_id: config.participant_id,
@@ -233,6 +231,8 @@ pub async fn from_config(
     };
     let vault = build_key_vault(&sdk_config)
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
+    let participant_key = select_participant_signing_key(&vault).await?;
+    sdk_config.key_vault.keys.participant_did = participant_key;
     let sdk = build_centralized_chain_sdk_with_vault(&sdk_config, vault.clone())
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
     let service_verification_method = service_verification_method
@@ -278,6 +278,30 @@ pub async fn from_config(
         vc_issuer,
         Some(host_context.clone()),
     ))))
+}
+
+/// Pick the ChainSdk request-signing key from the ServiceID KeyVault.
+///
+/// The old per-key config fields were retired with v8 ServiceSigner. Prefer the issuer method
+/// key; fall back to the participant-method key when an issuer method is not configured.
+async fn select_participant_signing_key(
+    vault: &Arc<dyn chain_sdk::keyvault_core::KeyVault>,
+) -> Result<String, crate::core::errors::AppError> {
+    use chain_sdk::keyvault_core::KeyNamespace;
+    for namespace in [KeyNamespace::IssuerDid, KeyNamespace::ParticipantDid] {
+        let keys = vault
+            .list_keys(Some(namespace))
+            .await
+            .map_err(|error| crate::core::errors::AppError::Config(format!(
+                "list {namespace:?} signing keys: {error}"
+            )))?;
+        if let Some(key) = keys.into_iter().next() {
+            return Ok(key.0);
+        }
+    }
+    Err(crate::core::errors::AppError::Config(
+        "chain_anchor needs an issuer-did/ or participant-did/ Ed25519 signing key in the ServiceID KeyVault".into(),
+    ))
 }
 
 fn resolve_keystore_password(

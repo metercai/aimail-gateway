@@ -241,9 +241,9 @@ ServiceID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin �
 `did:web:gateway.example.com`）。同一 ServiceID 的 `#service`（authentication）与
 `#issuer-mail`（assertionMethod）verification method 分别是服务与邮件 issuer 密钥；
 chain-owner 另行记录它们的 role/scope binding。Gateway 不再保存本地服务/issuer DID
-身份状态：它引用显式配置的 `service_did_key` 或 KeyVault 中唯一的 `service-did/` 密钥，
-不再读取已退役的 self-identity 文件。开启 `[chain_anchor]` 时，`controller_did`、
-`operator_key`、`participant_did_key`、`service_id` 与 `service_did_key` 均为必填；
+身份状态：`#service` 使用 KeyVault 中唯一的 `service-did/` 密钥，`#issuer-mail` 使用唯一的
+`issuer-did/` 密钥（存在时），不再读取已退役的 self-identity 文件。开启 `[chain_anchor]` 时，
+`controller_did`、`operator_key`、`service_id` 与 `endpoint` 均为必填；
 交付 EmailBindingVC 还必须启用 `[host]`，以便 VC 携带 issuer Host proof；chain-anchor
 操作同样要求启用 `[host]`，因为 HostDID 签名的 trust-roots document 是 AnchorProof roots
 的唯一来源，也用于平台管理员 Gateway Service HostBinding 注册的 authority proof。未显式配置 chain-anchor KeyVault 时，回退 KeyVault 位于

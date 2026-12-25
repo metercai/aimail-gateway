@@ -158,10 +158,6 @@ pub struct ChainAnchorConfig {
     pub allow_auto_generate_password: bool,
     /// `chain-account/` operating key id.
     pub operator_key: String,
-    /// Participant assertion Ed25519 key id (`participant-did/` or `issuer-did/`).
-    pub participant_did_key: String,
-    /// Optional `service-did/` Ed25519 key id for the ServiceID `#service` verification method.
-    pub service_did_key: String,
     /// chain-sdk did-ddk unified store root (also used by the issue-only EmailBindingVC did-sdk).
     pub vc_storage_path: PathBuf,
 }
@@ -180,8 +176,6 @@ impl Default for ChainAnchorConfig {
             password_file: PathBuf::from("./aimail-gateway-chain-keyvault.password"),
             allow_auto_generate_password: true,
             operator_key: String::new(),
-            participant_did_key: String::new(),
-            service_did_key: String::new(),
             vc_storage_path: PathBuf::from("./aimail-gateway-chain-vc"),
         }
     }
@@ -680,15 +674,7 @@ impl Config {
             for (field, value) in [
                 ("controller_did", self.chain_anchor.controller_did.as_str()),
                 ("operator_key", self.chain_anchor.operator_key.as_str()),
-                (
-                    "participant_did_key",
-                    self.chain_anchor.participant_did_key.as_str(),
-                ),
                 ("service_id", self.chain_anchor.service_id.as_str()),
-                (
-                    "service_did_key",
-                    self.chain_anchor.service_did_key.as_str(),
-                ),
                 ("endpoint", self.chain_anchor.endpoint.as_str()),
             ] {
                 if value.trim().is_empty() {
@@ -1329,9 +1315,7 @@ mod tests {
         config.chain_anchor.endpoint = "http://127.0.0.1:18080".into();
         config.chain_anchor.controller_did = "did:key:test".into();
         config.chain_anchor.operator_key = "chain-account/test".into();
-        config.chain_anchor.participant_did_key = "issuer-did/test".into();
         config.chain_anchor.service_id = "did:web:gateway.example.com".into();
-        config.chain_anchor.service_did_key = "service-did/test".into();
         if let Err(error) = config.validate() {
             panic!("unexpected config error: {error}");
         }

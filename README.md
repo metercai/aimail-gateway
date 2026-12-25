@@ -259,10 +259,10 @@ must be a canonical bare `did:web` ServiceID (for example
 `did:web:gateway.example.com`). Its `#service` (authentication) and `#issuer-mail`
 (assertionMethod) verification methods are the ServiceID's service and mail-issuer
 keys; chain-owner records their role/scope bindings separately. There is no local
-service or issuer DID identity state: the gateway references the configured
-`service_did_key` or the sole `service-did/` KeyVault key and never reads the
-retired self-identity files. With `[chain_anchor]` enabled, all of `controller_did`,
-`operator_key`, `participant_did_key`, `service_id` and `service_did_key` are required;
+service or issuer DID identity state: the gateway uses the sole `service-did/` KeyVault key
+for `#service` and the sole `issuer-did/` key (when present) for `#issuer-mail`; it never reads
+the retired self-identity files. With `[chain_anchor]` enabled, `controller_did`,
+`operator_key`, `service_id` and `endpoint` are required.
 EmailBindingVC delivery additionally requires `[host]` enabled so the VC can carry its
 issuer Host proof. `[host]` is also required for chain-anchor operation because the signed
 Host trust-roots document is the single chain-owner trust-root source for AnchorProof and
