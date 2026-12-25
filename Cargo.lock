@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "aimail-gateway"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "aimail-protocol",
@@ -536,8 +536,8 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.6.0"
-source = "git+https://github.com/metercai/chain-owner?branch=main#5eb88b0e531580869dbb99220c2b4fbe473ea566"
+version = "0.7.0"
+source = "git+https://github.com/metercai/chain-owner?branch=main#5e88b5cf8cc76d3900b033b04655d8bd375bc413"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -607,8 +607,8 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.6.0"
-source = "git+https://github.com/metercai/chain-owner?branch=main#5eb88b0e531580869dbb99220c2b4fbe473ea566"
+version = "0.7.0"
+source = "git+https://github.com/metercai/chain-owner?branch=main#5e88b5cf8cc76d3900b033b04655d8bd375bc413"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -626,8 +626,8 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.6.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#22b24c2d1ded933e0960dc8af2514f3b86389e73"
+version = "0.7.0"
+source = "git+https://github.com/metercai/chain-sdk?branch=main#4bd92053c82ed1efa13b817b056ac948e84aea0d"
 dependencies = [
  "async-lock",
  "async-trait",
