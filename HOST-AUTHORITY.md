@@ -17,12 +17,19 @@ true`:
 enabled = true
 home = "/var/lib/aimail-gateway/host"
 mode = "open"        # or "initialize" for the explicit first boot
+trust_roots_file = "/etc/aimail-gateway/host-trust-roots.json"
 ```
 
 - `home` is an explicit existing directory. It is never inferred or auto-created.
 - `mode = "initialize"` creates a new Host only when the Host home has no state/seed. It fails if
   state or a seed already exists. After a successful first boot, switch the configured mode to
   `"open"`.
+- First initialization also writes the signed Host `host-trust-roots` document into the Host
+  store. `trust_roots_file` is a JSON array of chain-owner AnchorProof signer `did:key`s used only
+  for that first write: an explicit file is used exclusively, and any read/parse/validation/empty/
+  write failure fails init without falling back to did-sdk's compiled bundle. `mode = "open"` reads
+  only the store document. Omitting the file uses the compiled bundle, which is empty in
+  production builds and fails closed.
 - `mode = "open"` opens the existing Host state. Missing or corrupt state fails closed and never
   silently re-keys or creates a replacement Host.
 - The runtime uses did-sdk's production provider chain. Raw hardware UUIDs/serials are never

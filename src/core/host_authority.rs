@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::did_sdk::host::{HostBindingAuthoritySigner, HostRef};
-use chain_sdk::did_sdk::{DidSdkConfig, DidSdkError, DidStore, StoreScope};
+use chain_sdk::did_sdk::{DidSdkConfig, DidSdkError, DidStore, StoreScope, TrustRootSource};
 use chain_sdk::{HostContext, HostRuntime};
 use serde::Serialize;
 
@@ -104,14 +104,12 @@ impl HostAuthority {
                 "host.home is required when [host].enabled = true".into(),
             ));
         }
-        let canonical_home =
-            chain_sdk::did_sdk::canonical_host_home(&config.home).map_err(|error| {
-                AppError::Config(format!(
-                    "canonicalize Gateway Host home {}: {error}",
-                    config.home.display()
-                ))
-            })?;
-        let home = std::path::PathBuf::from(canonical_home);
+        let home = std::fs::canonicalize(&config.home).map_err(|error| {
+            AppError::Config(format!(
+                "canonicalize Gateway Host home {}: {error}",
+                config.home.display()
+            ))
+        })?;
         let store_scope = StoreScope::for_host_home(&home)
             .map_err(|error| AppError::Config(format!("Gateway Host store scope: {error}")))?;
         let store_config = DidSdkConfig {
@@ -133,14 +131,23 @@ impl HostAuthority {
                         home.display()
                     ))
                 })?,
-            HostMode::Initialize => HostRuntime::initialize_main_with_store(&home, &store)
+            HostMode::Initialize => {
+                let trust_roots = if config.trust_roots_file.as_os_str().is_empty() {
+                    TrustRootSource::Compiled
+                } else {
+                    TrustRootSource::File(config.trust_roots_file.clone())
+                };
+                HostRuntime::initialize_main_with_store_and_trust_roots(
+                    &home, &store, trust_roots,
+                )
                 .await
                 .map_err(|error| {
                     AppError::Config(format!(
                         "initialize Gateway Host identity at {}: {error}",
                         home.display()
                     ))
-                })?,
+                })?
+            }
         };
         Ok(Some(Arc::new(Self::new(
             runtime.context(),
@@ -218,10 +225,15 @@ pub(crate) mod test_support {
             ..Default::default()
         };
         let store = store_config.open_store().unwrap();
-        let runtime = HostRuntime::initialize_main_with_providers(
+        let trust_roots_file = dir.path().join("trust-roots.json");
+        let root_public = chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(&[0x62; 32]);
+        let root_did = chain_sdk::keyvault_core::crypto::encode_did_key(&root_public);
+        std::fs::write(&trust_roots_file, serde_json::json!([root_did]).to_string()).unwrap();
+        let runtime = HostRuntime::initialize_main_with_providers_and_trust_roots(
             &home,
             vec![Arc::new(FixedProvider)],
             &store,
+            TrustRootSource::File(trust_roots_file),
         )
         .await
         .unwrap();

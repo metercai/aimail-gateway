@@ -72,6 +72,15 @@ pub struct HostIdentityConfig {
     /// `[host].enabled`, defaults to `<home>/host-generation-pins.json`.
     #[serde(default)]
     pub generation_pin_path: PathBuf,
+    /// Dedicated JSON array of chain-owner AnchorProof trust-root signer `did:key`s
+    /// for the Host's first initialization (`mode = "initialize"`). When set, did-sdk
+    /// reads exactly this file and never falls back to its compiled bundle; a read,
+    /// parse, validation, empty-list or write failure fails initialization. After a
+    /// successful write only the signed `host-trust-roots` document in the Host store
+    /// is used; `mode = "open"` never reads this file. When empty, did-sdk uses its
+    /// compiled bundle (which fails closed when empty).
+    #[serde(default)]
+    pub trust_roots_file: PathBuf,
 }
 
 /// M3 fresh-install policy.
@@ -1365,10 +1374,15 @@ mod tests {
 enabled = true
 home = "/tmp/gateway-host-home"
 mode = "open"
+trust_roots_file = "/tmp/gateway-host-trust-roots.json"
 "#,
         )
         .expect("parse [host]");
         assert!(parsed.host.enabled);
         assert_eq!(parsed.host.mode, HostMode::Open);
+        assert_eq!(
+            parsed.host.trust_roots_file,
+            PathBuf::from("/tmp/gateway-host-trust-roots.json")
+        );
     }
 }

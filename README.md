@@ -273,6 +273,15 @@ The Gateway Host uses the did-ddk supported host main/home. Its HostState,
 HostSeed, trust state and other documents live in the Host-scope store at
 `<host.home>/store` (store password from `DID_SDK_STORE_PASSWORD` or
 `<host.home>/store.password`); `.did_host/` only holds the lock and sessions.
+First initialization (`[host].mode = "initialize"`) must name a
+`[host].trust_roots_file`: a JSON array of chain-owner AnchorProof signer
+`did:key`s. That file is used exclusively (failures never fall back), and after
+successful initialization only the Host-signed `host-trust-roots` document in
+the Host store is read; `mode = "open"` does not read the file. An omitted file
+uses did-sdk's compiled bundle, which is empty and fails closed in production.
+Until anchor verification is switched to did-ddk's AnchorVerifier, the chain-owner
+AnchorProof signer pinned by `[chain_anchor].attestation_trust_root` must be in
+this Host trust-root set.
 
 Activation also creates the Address HostBinding when the Gateway has an Address
 HostBinding authority (`[host]` plus the `issuer-did/` Service issuer key). The

@@ -251,7 +251,14 @@ chain-owner 另行记录它们的 role/scope binding。Gateway 不再保存本�
 
 Gateway Host 使用 did-ddk 的 Host main/home：HostState、HostSeed 与身份文档保存在
 Host-scope store 的 `<host.home>/store`，store 密码来自 `DID_SDK_STORE_PASSWORD` 或
-`<host.home>/store.password`；`.did_host/` 只保留锁与 sessions。
+`<host.home>/store.password`；`.did_host/` 只保留锁与 sessions。首次初始化
+（`[host].mode = "initialize"`）必须指定 `[host].trust_roots_file`：内容是 chain-owner
+AnchorProof signer `did:key` 的 JSON 数组。显式指定后只使用该文件（读取/解析/校验/空列表/
+写入失败均不回退）；初始化成功后只读取 Host store 中 HostDID 签名的 `host-trust-roots`
+document，`mode = "open"` 不再读取该文件。未指定时 did-sdk 使用编译期 bundle，生产构建
+为空并 fail closed。在 Gateway 的 anchor 校验切换到 did-ddk AnchorVerifier 之前，
+该 Host trust-root 集合必须包含 `[chain_anchor].attestation_trust_root` 固定的 chain-owner
+AnchorProof signer。
 
 当 Gateway 配置了 Address HostBinding authority（`[host]` 及 `issuer-did/` Service issuer
 key）时，激活还会创建 Address HostBinding。Host 先以激活码、`host_id`、当前 HostKeyBinding

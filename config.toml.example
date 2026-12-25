@@ -164,6 +164,16 @@ service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web Servi
 # enabled = false
 # home = "/var/lib/aimail-gateway/host"
 # mode = "open"                           # open | initialize
+# trust_roots_file = "/etc/aimail-gateway/host-trust-roots.json"
+#                                         # JSON array of chain-owner AnchorProof signer
+#                                         # did:key DIDs for FIRST initialization only; must
+#                                         # include the signer pinned by
+#                                         # [chain_anchor].attestation_trust_root for now.
+#                                         # If set it is used exclusively (read/parse/invalid/
+#                                         # empty/write failure fails init, no fallback); if
+#                                         # empty did-sdk uses its compiled bundle (empty in
+#                                         # production builds => fail closed). Open mode reads
+#                                         # only the signed host-trust-roots store document.
 #
 # Gateway-created EmailBinding anchor v2 / DomainControl anchors and the
 # chain-anchor EmailBindingVC issuer Host proof also use this Host context;

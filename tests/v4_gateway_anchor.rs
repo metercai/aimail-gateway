@@ -341,7 +341,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         participant_did_key: issuer_key.0.clone(),
         service_did_key: service_did_key.0.clone(),
         vc_storage_path: dir.path().join("gateway-vc"),
-        attestation_trust_root: Some(trust_root),
+        attestation_trust_root: Some(trust_root.clone()),
     };
     let host_home = dir.path().join("gateway-host");
     std::fs::create_dir_all(&host_home).unwrap();
@@ -352,10 +352,17 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         ..Default::default()
     };
     let host_store = host_store_config.open_store().unwrap();
-    let host_runtime = HostRuntime::initialize_main_with_providers(
+    let host_trust_roots_file = dir.path().join("gateway-host-trust-roots.json");
+    std::fs::write(
+        &host_trust_roots_file,
+        serde_json::json!([trust_root]).to_string(),
+    )
+    .unwrap();
+    let host_runtime = HostRuntime::initialize_main_with_providers_and_trust_roots(
         &host_home,
         vec![Arc::new(GatewayHostFixedProvider)],
         &host_store,
+        chain_sdk::did_sdk::TrustRootSource::File(host_trust_roots_file),
     )
     .await
     .unwrap();
