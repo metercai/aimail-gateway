@@ -8,9 +8,8 @@ use std::sync::Arc;
 use crate::core::binding_vc::EmailBindingVcIssuer;
 use async_trait::async_trait;
 use chain_sdk::did_sdk::{
-    AnchorHostEvidenceClaims, ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE,
-    ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE, ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE,
-    DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE, KEY_ENCRYPTION_PROFILE,
+    AnchorHostEvidenceClaims, DidSdkConfig, ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE,
+    ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE, DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE,
 };
 use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, verify_attested_anchor,
@@ -32,8 +31,8 @@ pub trait AnchorSource: Send + Sync {
         None
     }
 
-    /// Optional ServiceDID context (instance identity).
-    fn service_did(&self) -> Option<&str> {
+    /// Optional ServiceID `#service` verification method.
+    fn service_verification_method(&self) -> Option<&str> {
         None
     }
 
@@ -141,13 +140,13 @@ pub trait AnchorSource: Send + Sync {
     }
 }
 
-/// Build the gateway anchor client from `[chain_anchor]` and the resolved ServiceDID.
+/// Build the gateway anchor client from `[chain_anchor]` and the resolved ServiceID method.
 ///
-/// The node's runtime ServiceDID is passed in from `ServiceIdentity::load` so this
+/// The node's runtime service verification method is passed in from `ServiceIdentity::load` so this
 /// function never opens a second identity manager and never blocks on keystore I/O.
 pub async fn from_config(
     config: &crate::core::config::ChainAnchorConfig,
-    service_did: Option<&str>,
+    service_verification_method: Option<&str>,
     host_context: Option<&HostContext>,
 ) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
     if !config.enabled {
@@ -163,6 +162,11 @@ pub async fn from_config(
             "chain_anchor requires controller_did, operator_key, participant_did_key, service_id and service_did_key".into(),
         ));
     }
+    chain_sdk::validate_service_id(&config.service_id).map_err(|error| {
+        crate::core::errors::AppError::Config(format!(
+            "chain_anchor.service_id must be a canonical bare did:web ServiceID: {error}"
+        ))
+    })?;
     let resolved_password = resolve_keystore_password(config)?;
     let key_vault = KeyVaultConfig {
         scheme: config.key_vault_scheme.clone(),
@@ -188,20 +192,20 @@ pub async fn from_config(
         },
         centralized_endpoint: config.endpoint.clone(),
         attestation_trust_root: config.attestation_trust_root.clone(),
-        resolved_password,
+        resolved_password: resolved_password.clone(),
         ..Default::default()
     };
     let vault = build_key_vault(&sdk_config)
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
     let sdk = build_centralized_chain_sdk_with_vault(&sdk_config, vault.clone())
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
-    let service_did = service_did
+    let service_verification_method = service_verification_method
         .map(str::trim)
         .filter(|did| !did.is_empty())
         .map(str::to_string)
         .ok_or_else(|| {
             crate::core::errors::AppError::Config(
-                "chain_anchor requires the resolved ServiceDID from the runtime identity bootstrap"
+                "chain_anchor requires the resolved ServiceID verification method from the runtime identity bootstrap"
                     .into(),
             )
         })?;
@@ -216,17 +220,22 @@ pub async fn from_config(
              did:web issuer proofs need a host DID resolver"
         );
     }
+    let did_sdk_config = DidSdkConfig {
+        store_root: config.vc_storage_path.clone(),
+        resolved_password: resolved_password.clone(),
+        ..Default::default()
+    };
     let vc_issuer = EmailBindingVcIssuer::new(
         sdk.clone(),
         config.service_id.clone(),
-        config.vc_storage_path.clone(),
+        did_sdk_config,
         host_context.cloned(),
     );
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
         config.attestation_trust_root.clone(),
         config.service_id.clone(),
-        Some(service_did),
+        Some(service_verification_method),
         vc_issuer,
         host_context.cloned(),
     ))))
@@ -265,7 +274,7 @@ pub struct ChainSdkAnchorClient {
     sdk: Arc<dyn ChainSdk>,
     trust_root: Option<String>,
     service_id: String,
-    service_did: Option<String>,
+    service_verification_method: Option<String>,
     vc_issuer: EmailBindingVcIssuer,
     host_context: Option<HostContext>,
 }
@@ -275,11 +284,6 @@ fn anchor_host_profile(anchor_type: &AnchorType) -> Option<(&'static str, &'stat
         AnchorType::EmailBinding => Some((
             EMAIL_BINDING_PROFILE,
             ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
-            true,
-        )),
-        AnchorType::KeyEncryption => Some((
-            KEY_ENCRYPTION_PROFILE,
-            ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE,
             true,
         )),
         AnchorType::DomainControl => Some((
@@ -299,7 +303,7 @@ impl ChainSdkAnchorClient {
         sdk: Arc<dyn ChainSdk>,
         trust_root: Option<String>,
         service_id: String,
-        service_did: Option<String>,
+        service_verification_method: Option<String>,
         vc_issuer: EmailBindingVcIssuer,
         host_context: Option<HostContext>,
     ) -> Self {
@@ -307,7 +311,7 @@ impl ChainSdkAnchorClient {
             sdk,
             trust_root,
             service_id,
-            service_did,
+            service_verification_method,
             vc_issuer,
             host_context,
         }
@@ -330,8 +334,8 @@ impl AnchorSource for ChainSdkAnchorClient {
         (!self.service_id.trim().is_empty()).then_some(self.service_id.as_str())
     }
 
-    fn service_did(&self) -> Option<&str> {
-        self.service_did.as_deref()
+    fn service_verification_method(&self) -> Option<&str> {
+        self.service_verification_method.as_deref()
     }
 
     async fn create_anchor(

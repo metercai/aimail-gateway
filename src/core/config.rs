@@ -120,12 +120,12 @@ pub struct DidConfig {
     pub recipient_binding: RecipientBinding,
 }
 
-/// `[chain_anchor]` — chain-owner anchor client (M3.0b) and shared ServiceDID
-/// identity configuration.
+/// `[chain_anchor]` — chain-owner anchor client (M3.0b) and shared ServiceID
+/// configuration.
 ///
 /// When this section's identity is not configured, the gateway creates a local
-/// KeyVault under the storage directory and uses its ServiceDID as the runtime
-/// key root. The same identity is the anchor's ServiceDID context when
+/// KeyVault under the storage directory and uses its ServiceID `#service` key as
+/// the runtime key root. The same ServiceID is the anchor's service context when
 /// chain-owner anchoring is enabled.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
@@ -136,10 +136,10 @@ pub struct ChainAnchorConfig {
     pub endpoint: String,
     /// Gateway Issuer participant id registered in chain-owner.
     pub participant_id: u32,
-    /// Stable ServiceID used for service-scoped anchors (M3 Self Identity supplement).
+    /// Stable canonical bare did:web ServiceID used for service-scoped anchors.
     pub service_id: String,
-    /// Gateway participant controller DID. AIMail service participants use an IssuerDID
-    /// (`did:key`) or a generic `did:web` (M3 Self Identity supplement D5).
+    /// Gateway participant controller DID (the semantic anchor issuer). AIMail service
+    /// participants use an IssuerDID (`did:key`) or a generic `did:web`.
     pub controller_did: String,
     /// KeyVault scheme (`file-keystore` / `memory-keystore`).
     pub key_vault_scheme: String,
@@ -155,9 +155,9 @@ pub struct ChainAnchorConfig {
     pub operator_key: String,
     /// Participant assertion Ed25519 key id (`participant-did/` or `issuer-did/`).
     pub participant_did_key: String,
-    /// Optional `service-did/` Ed25519 key id for the ServiceDID context.
+    /// Optional `service-did/` Ed25519 key id for the ServiceID `#service` verification method.
     pub service_did_key: String,
-    /// chain-sdk VC wallet storage.
+    /// chain-sdk did-ddk unified store root (also used by the issue-only EmailBindingVC did-sdk).
     pub vc_storage_path: PathBuf,
     /// Pinned chain-owner attestation signer (`did:key`).
     pub attestation_trust_root: Option<String>,
@@ -376,17 +376,17 @@ pub struct StorageConfig {
     pub pool_size: u32,
     #[serde(default = "default_encryption_enabled")]
     pub encryption: bool,
-    /// Platform admin API-key file location (a ServiceDID-derived Bearer leaf).
+    /// Platform admin API-key file location (a ServiceID-derived Bearer leaf).
     ///
     /// In production point it **outside** the DB directory (e.g. `/etc/aimail/admin.key`, 0600 root): it is the administrative Bearer leaf
-    /// (derived from the ServiceDID, never a root); sharing the DB directory means any directory-level backup leaks that administrative credential.
+    /// (derived from the ServiceID, never a root); sharing the DB directory means any directory-level backup leaks that administrative credential.
     /// When unset, the historical location `<db_path>.admin_key` is kept (tests/CI only).
     #[serde(default)]
     pub admin_key_file: Option<PathBuf>,
     /// Agent-side integration key file (2026-09-26).
     ///
     /// Separate from `admin_key_file` by design: the bootstrap admin key stays on the gateway
-    /// side (a ServiceDID-derived Bearer leaf, not the deployment root), while this SYSTEM-scoped
+    /// side (a ServiceID-derived Bearer leaf, not the deployment root), while this SYSTEM-scoped
     /// key is what an agent host uses to integrate
     /// (`aimail install -k`). Same hardening advice as the admin key: keep it out of the DB
     /// directory (0600). Unset ⇒ `<storage dir>/<bootstrap system id>.system.key`.
@@ -665,6 +665,14 @@ impl Config {
         }
         if self.host.enabled && self.host.home.as_os_str().is_empty() {
             errors.push("host.home is required when [host].enabled = true".to_string());
+        }
+        if !self.chain_anchor.service_id.trim().is_empty() {
+            if let Err(error) = chain_sdk::validate_service_id(self.chain_anchor.service_id.trim())
+            {
+                errors.push(format!(
+                    "chain_anchor.service_id must be a canonical bare did:web ServiceID: {error}"
+                ));
+            }
         }
         if self.chain_anchor.enabled {
             for (field, value) in [
@@ -1333,7 +1341,7 @@ mod tests {
         config.chain_anchor.controller_did = "did:key:test".into();
         config.chain_anchor.operator_key = "chain-account/test".into();
         config.chain_anchor.participant_did_key = "issuer-did/test".into();
-        config.chain_anchor.service_id = "service:test".into();
+        config.chain_anchor.service_id = "did:web:gateway.example.com".into();
         config.chain_anchor.service_did_key = "service-did/test".into();
         config.chain_anchor.attestation_trust_root = Some("did:key:test".into());
         if let Err(error) = config.validate() {

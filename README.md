@@ -167,7 +167,7 @@ curl -sf http://127.0.0.1:8080/health
 | `max_attempts` | `[retry]` | Max delivery retry attempts |
 | `manager_default` | `[admin]` | Default manager (safety officer) for agent address registration when neither the request nor the system provides one; empty by default |
 | `domains` | `[admin]` | Bootstrap **bare domain** list (e.g. `["mail.example.com"]`). Each entry is seeded into `system_domains` at startup when absent; create/update/deactivate and every other attribute (webhook, ownership) go through the domain API. Removing an entry never deletes a row |
-| `encryption` | `[storage]` | SQLCipher page-level encryption, default `false`. Requires a binary built with `--features sqlcipher` (the default build has none and refuses `true`). The DB key is derived from the ServiceDID, so no admin-key file is required. |
+| `encryption` | `[storage]` | SQLCipher page-level encryption, default `false`. Requires a binary built with `--features sqlcipher` (the default build has none and refuses `true`). The DB key is derived from the ServiceID, so no admin-key file is required. |
 
 ### Example config.toml
 
@@ -215,9 +215,9 @@ hostname = "mail.example.com"           # Required: EHLO/PTR name, must match th
 [storage]
 path = "/data"
 # pool_size = 25
-# encryption = false                    # SQLCipher page encryption; DB key derived from ServiceDID
-# admin_key_file = "/etc/aimail/admin.key"   # ServiceDID-derived admin Bearer leaf
-# system_key_file = "/etc/aimail/system.key" # ServiceDID-derived agent system key
+# encryption = false                    # SQLCipher page encryption; DB key derived from ServiceID
+# admin_key_file = "/etc/aimail/admin.key"   # ServiceID-derived admin Bearer leaf
+# system_key_file = "/etc/aimail/system.key" # ServiceID-derived agent system key
 # attachment_max_size = 20971520
 # attachment_lifetime_hours = 720
 # attachment_max_attachments = 5
@@ -250,25 +250,29 @@ admin/system keys, self-rotation (`POST /api/v1/key/rotate`) and `/whoami`;
 the management API-key CRUD is served by the advanced edition. The full
 actor/target permission matrix is in [PERMISSIONS.md](./PERMISSIONS.md).
 
-### ServiceDID and EmailBindingVC
+### ServiceID and EmailBindingVC
 
-The ServiceDID is the sole runtime root: the DB, seal, activation-code, admin and
-system keys are all derived from it. A non-empty `[chain_anchor].service_id` is
-required to open the managed ServiceDID even when `[chain_anchor]` is disabled:
-it is the stable `self_id` of the local SelfIdentity and is never inferred from
-the DID. With `[chain_anchor]` enabled, all of `controller_did`, `operator_key`,
-`participant_did_key`, `service_id`, `service_did_key` and
+The ServiceID is the sole runtime root: the DB, seal, activation-code, admin and
+system keys are all derived from its `#service` verification-method key. A non-empty
+`[chain_anchor].service_id` is required even when `[chain_anchor]` is disabled and
+must be a canonical bare `did:web` ServiceID (for example
+`did:web:gateway.example.com`). Its `#service` (authentication) and `#issuer-mail`
+(assertionMethod) verification methods are the ServiceID's service and mail-issuer
+keys; chain-owner records their role/scope bindings separately. There is no local
+service or issuer DID identity state: the gateway references the configured
+`service_did_key` or the sole `service-did/` KeyVault key and never reads the
+retired self-identity files. With `[chain_anchor]` enabled, all of `controller_did`,
+`operator_key`, `participant_did_key`, `service_id`, `service_did_key` and
 `attestation_trust_root` are required; EmailBindingVC delivery additionally requires
-`[host]` enabled so the VC can carry its issuer Host proof. The managed identity
-state is written to `<key_vault_path>/gateway-service.self-identity.json` (the
-`advanced-` prefix is used by Advanced); without an explicit chain-anchor vault
-it lives under `<storage>` with the fallback keystore at
-`<storage>/service-identity-keys/`. These state files are 0600 metadata, while
-the keystore remains the trust root. If the state is lost while key material is
-still present the gateway fails closed and does not mint a replacement identity.
-Run one active gateway instance per ServiceDID/state directory and use absolute,
-persistent paths or volumes for all identity, password, VC-wallet and database
-paths.
+`[host]` enabled so the VC can carry its issuer Host proof. Without an explicit
+chain-anchor vault the fallback keystore lives at
+`<storage>/service-identity-keys/`. Use absolute, persistent paths or volumes for
+all identity, password, store and database paths.
+
+The Gateway Host uses the did-ddk supported host main/home. Its HostState,
+HostSeed, trust state and other documents live in the Host-scope store at
+`<host.home>/store` (store password from `DID_SDK_STORE_PASSWORD` or
+`<host.home>/store.password`); `.did_host/` only holds the lock and sessions.
 
 Activation also creates the Address HostBinding when the Gateway has an Address
 HostBinding authority (`[host]` plus the `issuer-did/` Service issuer key). The
@@ -279,33 +283,45 @@ code, `host_id`, current HostKeyBinding hash and generation; the response carrie
 `/api/v1/activate-address-code`. The Gateway commits the AddressHostBinding and
 AddressWorkspaceBinding atomically with the same validity window.
 
+Activation binds one address Ed25519 DID for mail signing and HTTP API auth. Its
+DID proof fields are `did`, `proof_ts` and `proof_signature`; the same request
+carries `key_agreement_public_key`, the X25519 child public key the KeyVault
+derives from that address key. There is no second HTTP-auth DID: the same
+address DID authenticates mail and API requests.
+
 The gateway issues an `EmailBindingVC` for each new mail-signing EmailBinding
 fact anchor and returns it inline as `email_binding_vc` in the activation
 response and in mail-signing `/api/v1/did/bindings` and
-`/api/v1/did/bindings/renew` responses. The VC now carries the
+`/api/v1/did/bindings/renew` responses. The VC carries the
 `credential.email-binding-vc/v1` profile, `issuer_host`, `subject_host`, and a
 separate top-level Host proof; the `[host]` identity must be enabled to issue it.
 The VC's `subject_host` comes from the active AddressHostBinding record.
-The VC's `credentialStatus.anchorId` references the chain-owner anchor;
-chain-owner stores only that anchor. AIMail
-saves the VC in its local credential store and uses it for R2, checking the
-anchor through the gateway's attested anchor endpoint. Use a `did:key`
-IssuerDID as `controller_did` for AIMail delivery: AIMail's did-sdk has no
-host `did:web` resolver.
+The VC's `credentialStatus.anchorId` is the same anchor id as `did_anchor_id`;
+chain-owner stores only that anchor. AIMail saves the VC in its local credential
+store and uses it for R2, checking the anchor through the gateway's attested
+anchor endpoint. Use a `did:key` IssuerDID as `controller_did` for AIMail
+delivery while AIMail lacks a host `did:web` resolver.
 
-Gateway-created EmailBinding, KeyEncryption and DomainControl anchors now carry their
-host-grounded Anchor profile plus `issuer_host`/`issuer_host_proof`; address anchors
-also carry `subject_host` from the active AddressHostBinding. EmailBindingVC issuance
-verifies that host evidence and rejects hostless anchors.
+Gateway-created EmailBinding anchors are anchor v2: their `public_payload` is
+exactly `{"did": "<address did:key>", "keyAgreementPublicKey": "<base64url>"}`,
+and the key agreement public key is included in the EmailBinding-v2 preimage and
+payload hash. The X25519 child key is derived inside the did-sdk KeyVault from
+the address key; no Gateway code derives it or publishes a separate proof.
+DomainControl anchors carry their host-grounded profile plus
+`issuer_host`/`issuer_host_proof`; EmailBinding anchors also carry
+`subject_host` from the active AddressHostBinding. EmailBindingVC issuance
+verifies that host evidence and rejects hostless anchors. Separate encryption-key anchors,
+their publish/revoke routes and the second HTTP-auth DID are removed.
 
-The public key-encryption discovery route (`GET /api/v1/did/keys/:address?purpose=key-encryption`)
-returns each current KeyEncryption anchor's host-evidence fields so clients can verify the
-host-grounded anchor before using the recipient key.
+Recipients are resolved by `GET /api/v1/did/anchor/email/{email}?nonce=...`. The
+gateway proxies the newest active EmailBinding anchor for the normalized email as
+a chain-owner `AttestedAnchor`; the caller verifies its AnchorProof, lifecycle
+and v2 claim before using the published `keyAgreementPublicKey`.
 
 ### Address workspace binding and manager transfer
 
-HostID is the stable `SelfIdentity.self_id`, while the HostDID stays the
-self-certifying `did:key`. Address activation now uses
+HostID is the stable HostID from the HostRuntime HostKeyBinding, while the
+HostDID stays the self-certifying `did:key`. Address activation now uses
 `AIMail-ClientJoin-v2` with `host_id` and `workspace_binding`; the
 `address_workspace_binding` table is the sole authority for active/unbound
 mappings and the pull header `X-Aimail-Anchor` carries the new workspace

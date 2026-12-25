@@ -2402,6 +2402,8 @@ mod trusted_tests {
     use chain_sdk::{AnchorRecord, AnchorType, AttestedAnchor, ChainSdkError};
     use std::sync::Arc;
 
+    const KEY_AGREEMENT: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
     struct Source(AnchorRecord);
 
     #[async_trait]
@@ -2441,7 +2443,7 @@ mod trusted_tests {
         let from = "alice@test.local";
         let to = "bob@test.local";
         let issuer = "did:web:gw.example";
-        let binding = email_binding_preimage(&did, from, issuer).unwrap();
+        let binding = email_binding_preimage(&did, from, issuer, KEY_AGREEMENT).unwrap();
         let headers = format!("From: {from}\r\nTo: {to}\r\nSubject: hi\r\n");
         let rh = aimail_protocol::recipient_hash([to], std::iter::empty());
         let bh = content_v1_hash(&ContentProjection {
@@ -2487,7 +2489,10 @@ mod trusted_tests {
             created_at: 1,
             valid_until: 0,
             subject: None,
-            public_payload: None,
+            public_payload: Some(crate::core::did::email_binding_public_payload(
+                &did,
+                KEY_AGREEMENT,
+            )),
             service_id: None,
             profile: None,
             issuer_host: None,

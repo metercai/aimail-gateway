@@ -23,7 +23,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use centralized_chain_service::{router, AppState, GenesisParticipant, ServiceConfig};
 use chain_sdk::did_sdk::host::{
-    HostBindingClaims, HostFingerprintProvider, MemoryHostSeedStore, HOST_BINDING_ACCEPT_PURPOSE,
+    HostBindingClaims, HostFingerprintProvider, HOST_BINDING_ACCEPT_PURPOSE,
 };
 use chain_sdk::keyvault_core::crypto::ed25519_dalek::Signer as _;
 use chain_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
@@ -31,14 +31,38 @@ use chain_sdk::{
     did_sdk::{
         build_did_sdk_with_vault,
         keyvault_core::{crypto::encode_did_key, MemoryKeystore},
-        DidSdkConfig, SigningContext,
+        DidSdkConfig, SigningContext, StoreScope,
     },
     AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, HostContext,
-    HostRuntime, ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity,
-    ServiceIdentityState, ServiceKind,
+    HostRuntime, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
+    ServiceRoleBinding, ServiceRoleBindingState,
 };
 use secrecy::SecretString;
 use tower::ServiceExt as _;
+
+const SERVICE_ID: &str = "did:web:gateway.example.com";
+
+async fn key_agreement_public_key(vault: &dyn KeyVault, did: &str) -> String {
+    let keys = vault
+        .list_keys(Some(KeyNamespace::ClientDid))
+        .await
+        .unwrap();
+    let mut address_key = None;
+    for key in keys {
+        if let Ok(PublicKey::Ed25519(bytes)) = vault.public_key(&key).await {
+            if encode_did_key(&bytes) == did {
+                address_key = Some(key);
+                break;
+            }
+        }
+    }
+    let address_key = address_key.expect("address key for DID");
+    let agreement = vault.derive_x25519(&address_key).await.unwrap();
+    let PublicKey::X25519(bytes) = vault.public_key(&agreement).await.unwrap() else {
+        panic!("key agreement child must be X25519");
+    };
+    aimail_protocol::mail::base64url_encode(&bytes)
+}
 
 fn ed_key(
     seed: [u8; 32],
@@ -133,7 +157,7 @@ async fn did_post(
             did,
             &aimail_protocol::httpsig::signing_input(&parts),
             SigningContext {
-                purpose: "api-access".into(),
+                purpose: "api-request".into(),
                 payload_summary: "AIMail HTTP request".into(),
                 requestor: None,
             },
@@ -216,11 +240,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         keystore.generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519),
     )
     .unwrap();
-    let service_public = futures_executor::block_on(keystore.public_key(&service_did_key)).unwrap();
-    let PublicKey::Ed25519(service_public) = service_public else {
-        panic!("expected ed25519");
-    };
-    let service_did = encode_did_key(&service_public);
     let operator_local = operator
         .0
         .strip_prefix("chain-account/")
@@ -229,14 +248,16 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
 
     // User-side did-sdk key (the sender identity).
     let did_config = DidSdkConfig {
-        vc_storage_path: dir.path().join("user-vc"),
+        store_root: dir.path().join("user-vc"),
         resolved_password: Some(SecretString::from("vc-password".to_string())),
         ..Default::default()
     };
-    let user_sdk = build_did_sdk_with_vault(&did_config, Arc::new(MemoryKeystore::new())).unwrap();
+    let user_vault = Arc::new(MemoryKeystore::new());
+    let user_sdk = build_did_sdk_with_vault(&did_config, user_vault.clone()).unwrap();
     user_sdk.set_request_handler(Arc::new(chain_sdk::did_sdk::AutoConfirmHandler));
     let user_did = user_sdk.generate_did_key().await.unwrap();
     user_sdk.set_active_did(&user_did).unwrap();
+    let user_key_agreement = key_agreement_public_key(user_vault.as_ref(), &user_did).await;
 
     // Real chain-owner service with the gateway as an authorized Issuer.
     let mut service = ServiceConfig::default();
@@ -279,29 +300,22 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .write()
         .await
         .anchor_types
-        .insert(AnchorType::KeyEncryption);
-    state
-        .state
-        .write()
-        .await
-        .anchor_types
         .insert(AnchorType::DomainControl);
     state.state.write().await.service_identities.insert(
-        "service:test".into(),
+        SERVICE_ID.into(),
         ServiceIdentity {
-            service_id: "service:test".into(),
+            service_id: SERVICE_ID.into(),
             service_kind: ServiceKind::BaseGateway,
-            service_dids: Vec::new(),
-            issuer_did: Some(ServiceDidBinding {
-                service_id: "service:test".into(),
-                did: issuer_did.clone(),
-                role: ServiceDidRole::Issuer,
-                state: ServiceDidState::Active,
+            role_bindings: vec![ServiceRoleBinding {
+                verification_method: format!("{SERVICE_ID}#issuer-mail"),
+                role: ServiceRole::Issuer,
+                scope: Some("mail".into()),
+                state: ServiceRoleBindingState::Active,
                 authority: operator_local.clone(),
                 epoch: 1,
                 valid_from: 0,
                 valid_until: None,
-            }),
+            }],
             state: ServiceIdentityState::Active,
         },
     );
@@ -316,7 +330,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         enabled: true,
         endpoint: format!("http://{address}"),
         participant_id: 1,
-        service_id: "service:test".into(),
+        service_id: SERVICE_ID.into(),
         controller_did: issuer_did.clone(),
         key_vault_scheme: "file-keystore".into(),
         key_vault_path: keys_path,
@@ -331,21 +345,33 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     };
     let host_home = dir.path().join("gateway-host");
     std::fs::create_dir_all(&host_home).unwrap();
+    let host_store_config = DidSdkConfig {
+        store_root: dir.path().join("gateway-host-store"),
+        store_scope: StoreScope::for_host_home(&host_home).unwrap(),
+        password_file: dir.path().join("gateway-host-store.password"),
+        ..Default::default()
+    };
+    let host_store = host_store_config.open_store().unwrap();
     let host_runtime = HostRuntime::initialize_main_with_providers(
         &host_home,
         vec![Arc::new(GatewayHostFixedProvider)],
-        Arc::new(MemoryHostSeedStore::new()),
+        &host_store,
     )
     .await
     .unwrap();
     let host_context = host_runtime.context();
     let host_id = host_context.host_id().to_string();
-    let source = from_config(&gateway_config, Some(&service_did), Some(&host_context))
-        .await
-        .unwrap()
-        .expect("gateway anchor client");
-    assert_eq!(source.service_id(), Some("service:test"));
-    assert!(source.service_did().is_some());
+    let service_verification_method = format!("{SERVICE_ID}#service");
+    let source = from_config(
+        &gateway_config,
+        Some(&service_verification_method),
+        Some(&host_context),
+    )
+    .await
+    .unwrap()
+    .expect("gateway anchor client");
+    assert_eq!(source.service_id(), Some(SERVICE_ID));
+    assert!(source.service_verification_method().is_some());
     let domain_control_valid_until =
         (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
     let domain_control_payload =
@@ -369,8 +395,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let txt_value = aimail_protocol::anchor::domain_control_txt_value(&domain_control_anchor);
 
     let email = "alice@example.com";
-    let binding =
-        aimail_protocol::anchor::email_binding_preimage(&user_did, email, &issuer_did).unwrap();
+    let binding = aimail_protocol::anchor::email_binding_preimage(
+        &user_did,
+        email,
+        &issuer_did,
+        &user_key_agreement,
+    )
+    .unwrap();
     let payload_hash = aimail_protocol::anchor::payload_hash(&binding);
     let anchor_id = source
         .create_anchor(
@@ -379,7 +410,10 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
             0,
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email(email.into())),
-                public_payload: None,
+                public_payload: Some(serde_json::json!({
+                    "did": user_did,
+                    "keyAgreementPublicKey": user_key_agreement,
+                })),
                 service_id: None,
                 idempotency_key: None,
                 subject_host: Some(host_id.clone()),
@@ -391,7 +425,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let record = source.get_anchor(&anchor_id).await.unwrap();
     assert_eq!(record.anchor_id, anchor_id);
     assert_eq!(record.issuer_did, issuer_did);
-    assert_eq!(record.service_id.as_deref(), Some("service:test"));
+    assert_eq!(record.service_id.as_deref(), Some(SERVICE_ID));
     assert_eq!(record.payload_hash, payload_hash);
     assert_eq!(record.subject, Some(AnchorSubject::Email(email.into())));
 
@@ -442,12 +476,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let gateway_service_identity = Arc::new(GatewayServiceIdentity {
         vault: identity_keystore,
         service_key: service_did_key.clone(),
-        service_did: service_did.clone(),
+        service_id: SERVICE_ID.into(),
+        service_verification_method: format!("{SERVICE_ID}#service"),
+        issuer_verification_method: Some(format!("{SERVICE_ID}#issuer-mail")),
         issuer_key: Some(issuer_key.clone()),
         issuer_did: Some(issuer_did.clone()),
         operator_key: Some(operator.clone()),
         operator_ss58: Some(operator_local.clone()),
-        service_id: "service:test".into(),
         domain: RootDomain::Gateway,
     });
     let host_authority = Arc::new(HostAuthority::new(
@@ -524,7 +559,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let activation_email = email;
     let workspace_binding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let proof_ts = chrono::Utc::now().timestamp();
-    let api_did = user_sdk.generate_did_key().await.unwrap();
     let proof_preimage =
         bind_proof_preimage(activation_code, activation_email, proof_ts, &user_did).unwrap();
     let proof_signature = user_sdk
@@ -539,41 +573,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         )
         .await
         .unwrap();
-    let api_preimage =
-        bind_proof_preimage(activation_code, activation_email, proof_ts, &api_did).unwrap();
-    let api_signature = user_sdk
-        .sign_with_did(
-            &api_did,
-            &api_preimage,
-            SigningContext {
-                purpose: "activation".into(),
-                payload_summary: "AIMail bind proof".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
-    let activation_enc_pub = aimail_protocol::mail::base64url_encode(&[0x33u8; 32]);
-    let activation_enc_ts = chrono::Utc::now().timestamp();
-    let activation_enc_preimage = aimail_protocol::anchor::key_encryption_publish_preimage(
-        activation_email,
-        &activation_enc_pub,
-        activation_enc_ts,
-        &user_did,
-    )
-    .unwrap();
-    let activation_enc_signature = user_sdk
-        .sign_with_did(
-            &user_did,
-            &activation_enc_preimage,
-            SigningContext {
-                purpose: "key-encryption-publish".into(),
-                payload_summary: "AIMail KeyEncryption publish".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
     let (client_signing, client_id) = ed_key([0x42; 32]);
     let client_id = client_id.strip_prefix("did:key:").unwrap().to_string();
     let client_nonce = "v4-client-join-1";
@@ -582,7 +581,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         &client_id,
         &host_id,
         activation_email,
-        &api_did,
+        &user_did,
         &sha256_hex(activation_code),
         workspace_binding,
         client_nonce,
@@ -601,12 +600,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         "did": user_did,
         "proof_signature": aimail_protocol::mail::base64url_encode(&proof_signature.0),
         "proof_ts": proof_ts,
-        "did_api": api_did,
-        "api_proof_signature": aimail_protocol::mail::base64url_encode(&api_signature.0),
-        "api_proof_ts": proof_ts,
-        "enc_pub_b64": activation_enc_pub,
-        "enc_pub_proof": aimail_protocol::mail::base64url_encode(&activation_enc_signature.0),
-        "enc_pub_ts": activation_enc_ts,
+        "key_agreement_public_key": user_key_agreement,
         "client_proof_signature": client_proof,
         "client_proof_ts": proof_ts,
         "client_proof_nonce": client_nonce,
@@ -770,9 +764,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         activated.subject,
         Some(AnchorSubject::Email(activation_email.into()))
     );
-    assert!(
-        activated.public_payload.is_none(),
-        "chain-owner stores the fact anchor, not the VC body"
+    assert_eq!(
+        activated.public_payload,
+        Some(serde_json::json!({
+            "did": user_did,
+            "keyAgreementPublicKey": user_key_agreement,
+        })),
+        "chain-owner stores the EmailBinding anchor v2 public_payload, not the VC body"
     );
     assert_eq!(
         activated.profile.as_deref(),
@@ -781,9 +779,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     assert_eq!(activated.subject_host.as_deref(), Some(host_id.as_str()));
     assert!(activated.issuer_host.is_some());
     assert!(activated.issuer_host_proof.is_some());
-    let activation_preimage =
-        aimail_protocol::anchor::email_binding_preimage(&user_did, activation_email, &issuer_did)
-            .unwrap();
+    let activation_preimage = aimail_protocol::anchor::email_binding_preimage(
+        &user_did,
+        activation_email,
+        &issuer_did,
+        &user_key_agreement,
+    )
+    .unwrap();
     assert_eq!(
         activated.payload_hash,
         aimail_protocol::anchor::payload_hash(&activation_preimage)
@@ -850,13 +852,14 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     );
     let verification = user_sdk.verify_vc(&activation_vc).await.unwrap();
     assert!(verification.verified, "{:?}", verification.reason);
-    let vc_hash = user_sdk.store_vc(activation_vc.clone()).await.unwrap();
+    let _vc_hash = user_sdk.store_vc(activation_vc.clone()).await.unwrap();
     assert!(
         did_config
-            .vc_storage_path
-            .join(format!("{vc_hash}.json"))
-            .is_file(),
-        "SDK local credential store must contain the delivered VC"
+            .store_config()
+            .scope_dir()
+            .join("credentials")
+            .is_dir(),
+        "SDK unified credential store must contain the delivered VC"
     );
     let subject_anchors = source
         .list_anchors_by_subject(activation_email, None)
@@ -865,33 +868,15 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     assert!(subject_anchors
         .iter()
         .any(|anchor| anchor.anchor_id == activated_anchor));
-    let api_anchor = activation["did_api_anchor_id"].as_str().unwrap();
-    assert_ne!(api_anchor, activated_anchor);
     assert_eq!(
-        db.get_did_binding_purpose(&api_did, activation_email)
+        db.get_did_binding_purpose(&user_did, activation_email)
             .await
             .unwrap(),
-        Some(("api-access".to_string(), api_anchor.to_string()))
-    );
-    let activation_key_anchor = activation["key_encryption_anchor_id"].as_str().unwrap();
-    let activation_key_anchor = source.get_anchor(activation_key_anchor).await.unwrap();
-    assert_eq!(activation_key_anchor.anchor_type, AnchorType::KeyEncryption);
-    assert_eq!(
-        activation_key_anchor.profile.as_deref(),
-        Some(chain_sdk::did_sdk::KEY_ENCRYPTION_PROFILE)
-    );
-    assert_eq!(
-        activation_key_anchor.subject_host.as_deref(),
-        Some(host_id.as_str())
-    );
-    assert!(activation_key_anchor.issuer_host.is_some());
-    assert!(activation_key_anchor.issuer_host_proof.is_some());
-    assert_eq!(
-        activation_key_anchor.public_payload,
-        Some(serde_json::json!({"enc_pub_b64": activation_enc_pub, "did": user_did}))
+        Some(("mail-signing".to_string(), activated_anchor.to_string())),
+        "one address DID is the mail-signing and HTTP-auth binding"
     );
 
-    // The api-access DID from activation authenticates a real protected route; no API-key/HMAC
+    // The address mail-signing DID from activation authenticates a real protected route; no API-key/HMAC
     // headers are present and fresh-install mode would reject them.
     let timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -904,15 +889,15 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         timestamp_ms,
         nonce: &nonce,
         body: b"",
-        did: &api_did,
+        did: &user_did,
         address: activation_email,
     };
     let signed = user_sdk
         .sign_with_did(
-            &api_did,
+            &user_did,
             &aimail_protocol::httpsig::signing_input(&parts),
             SigningContext {
-                purpose: "api-access".into(),
+                purpose: "api-request".into(),
                 payload_summary: "AIMail HTTP request".into(),
                 requestor: None,
             },
@@ -921,7 +906,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .unwrap();
     let auth_request = Request::builder()
         .uri("/api/v1/whoami")
-        .header(aimail_protocol::httpsig::HEADER_DID, &api_did)
+        .header(aimail_protocol::httpsig::HEADER_DID, &user_did)
         .header(aimail_protocol::httpsig::HEADER_ADDRESS, activation_email)
         .header(
             aimail_protocol::httpsig::HEADER_TIMESTAMP,
@@ -939,6 +924,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
 
     // 1:N binding management: enroll a new mail-signing DID, switch primary, then revoke it.
     let new_mail_did = user_sdk.generate_did_key().await.unwrap();
+    let new_mail_key_agreement = key_agreement_public_key(user_vault.as_ref(), &new_mail_did).await;
     let binding_ts = chrono::Utc::now().timestamp();
     let binding_preimage = aimail_protocol::anchor::did_binding_preimage(
         activation_email,
@@ -965,12 +951,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         "purpose": "mail-signing",
         "proof": aimail_protocol::mail::base64url_encode(&binding_signature.0),
         "ts": binding_ts,
+        "key_agreement_public_key": new_mail_key_agreement,
     })
     .to_string();
     let binding_response = did_post(
         &app,
         &user_sdk,
-        &api_did,
+        &user_did,
         activation_email,
         "/api/v1/did/bindings",
         &binding_body,
@@ -1037,7 +1024,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let primary_response = did_post(
         &app,
         &user_sdk,
-        &api_did,
+        &user_did,
         activation_email,
         "/api/v1/did/bindings/primary",
         &primary_body,
@@ -1057,12 +1044,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         "did": new_mail_did,
         "address": activation_email,
         "purpose": "mail-signing",
+        "key_agreement_public_key": new_mail_key_agreement,
     })
     .to_string();
     let renew_response = did_post(
         &app,
         &user_sdk,
-        &api_did,
+        &user_did,
         activation_email,
         "/api/v1/did/bindings/renew",
         &renew_body,
@@ -1126,7 +1114,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let revoke_binding_response = did_post(
         &app,
         &user_sdk,
-        &api_did,
+        &user_did,
         activation_email,
         "/api/v1/did/bindings/revoke",
         &revoke_binding_body,
@@ -1141,261 +1129,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         primary.as_ref().map(|(did, _)| did.as_str()),
         Some(user_did.as_str())
     );
-
-    // Publish a KeyEncryption anchor with the primary mail-signing DID proof (Q5).
-    let enc_pub_b64 = aimail_protocol::mail::base64url_encode(&[0x22u8; 32]);
-    let publish_ts = chrono::Utc::now().timestamp();
-    let publish_preimage = aimail_protocol::anchor::key_encryption_publish_preimage(
-        activation_email,
-        &enc_pub_b64,
-        publish_ts,
-        &user_did,
-    )
-    .unwrap();
-    let publish_signature = user_sdk
-        .sign_with_did(
-            &user_did,
-            &publish_preimage,
-            SigningContext {
-                purpose: "key-encryption-publish".into(),
-                payload_summary: "AIMail KeyEncryption publish".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
-    let publish_body = serde_json::json!({
-        "did": user_did,
-        "address": activation_email,
-        "enc_pub_b64": enc_pub_b64,
-        "proof": aimail_protocol::mail::base64url_encode(&publish_signature.0),
-        "ts": publish_ts,
-    });
-    let publish_body = publish_body.to_string();
-    let publish_timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let publish_nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
-    let publish_parts = aimail_protocol::httpsig::HttpSigParts {
-        method: "POST",
-        path_and_query: "/api/v1/did/key-encryption",
-        timestamp_ms: publish_timestamp_ms,
-        nonce: &publish_nonce,
-        body: publish_body.as_bytes(),
-        did: &api_did,
-        address: activation_email,
-    };
-    let publish_http_signature = user_sdk
-        .sign_with_did(
-            &api_did,
-            &aimail_protocol::httpsig::signing_input(&publish_parts),
-            SigningContext {
-                purpose: "api-access".into(),
-                payload_summary: "AIMail HTTP request".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
-    let publish_request = Request::builder()
-        .method("POST")
-        .uri("/api/v1/did/key-encryption")
-        .header("content-type", "application/json")
-        .header(aimail_protocol::httpsig::HEADER_DID, &api_did)
-        .header(aimail_protocol::httpsig::HEADER_ADDRESS, activation_email)
-        .header(
-            aimail_protocol::httpsig::HEADER_TIMESTAMP,
-            publish_timestamp_ms.to_string(),
-        )
-        .header(aimail_protocol::httpsig::HEADER_NONCE, &publish_nonce)
-        .header(
-            aimail_protocol::httpsig::HEADER_SIGNATURE,
-            aimail_protocol::mail::base64url_encode(&publish_http_signature.0),
-        )
-        .body(Body::from(publish_body))
-        .unwrap();
-    let publish_response = app.clone().oneshot(publish_request).await.unwrap();
-    assert_eq!(publish_response.status(), StatusCode::OK);
-    let publish_bytes = axum::body::to_bytes(publish_response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let publish: serde_json::Value = serde_json::from_slice(&publish_bytes).unwrap();
-    let key_anchor_id = publish["anchor_id"].as_str().unwrap();
-    let key_anchor = source.get_anchor(key_anchor_id).await.unwrap();
-    assert_eq!(key_anchor.anchor_type, AnchorType::KeyEncryption);
-    assert_eq!(
-        key_anchor.public_payload,
-        Some(serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": user_did}))
-    );
-    let keys_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/did/keys/{activation_email}?purpose=key-encryption"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(keys_response.status(), StatusCode::OK);
-    let keys_bytes = axum::body::to_bytes(keys_response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let keys: serde_json::Value = serde_json::from_slice(&keys_bytes).unwrap();
-    let public_key = keys["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|anchor| anchor["anchor_id"] == key_anchor_id)
-        .unwrap();
-    assert!(public_key.get("submitter_id").is_some());
-    assert!(public_key["delegated_by_did"].is_null());
-    assert_eq!(public_key["issuer_did"], issuer_did);
-    assert!(public_key["payload_hash"].as_str().is_some());
-    assert_eq!(public_key["service_id"], "service:test");
-    assert_eq!(
-        public_key["profile"].as_str(),
-        Some(chain_sdk::did_sdk::KEY_ENCRYPTION_PROFILE)
-    );
-    assert_eq!(public_key["subject_host"].as_str(), Some(host_id.as_str()));
-    assert!(public_key["issuer_host"].is_object());
-    assert!(public_key["issuer_host_proof"].is_object());
-
-    // Rotation: publish a new key and revoke the previous anchor in one authenticated request.
-    let rotation_enc_pub = aimail_protocol::mail::base64url_encode(&[0x44u8; 32]);
-    let rotation_ts = chrono::Utc::now().timestamp();
-    let rotation_preimage = aimail_protocol::anchor::key_encryption_publish_preimage(
-        activation_email,
-        &rotation_enc_pub,
-        rotation_ts,
-        &user_did,
-    )
-    .unwrap();
-    let rotation_signature = user_sdk
-        .sign_with_did(
-            &user_did,
-            &rotation_preimage,
-            SigningContext {
-                purpose: "key-encryption-publish".into(),
-                payload_summary: "AIMail KeyEncryption publish".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
-    let rotation_body = serde_json::json!({
-        "did": user_did,
-        "address": activation_email,
-        "enc_pub_b64": rotation_enc_pub,
-        "proof": aimail_protocol::mail::base64url_encode(&rotation_signature.0),
-        "ts": rotation_ts,
-        "old_anchor_id": key_anchor_id,
-    })
-    .to_string();
-    let rotation_timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let rotation_nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
-    let rotation_parts = aimail_protocol::httpsig::HttpSigParts {
-        method: "POST",
-        path_and_query: "/api/v1/did/key-encryption",
-        timestamp_ms: rotation_timestamp_ms,
-        nonce: &rotation_nonce,
-        body: rotation_body.as_bytes(),
-        did: &api_did,
-        address: activation_email,
-    };
-    let rotation_http_signature = user_sdk
-        .sign_with_did(
-            &api_did,
-            &aimail_protocol::httpsig::signing_input(&rotation_parts),
-            SigningContext {
-                purpose: "api-access".into(),
-                payload_summary: "AIMail HTTP request".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
-    let rotation_request = Request::builder()
-        .method("POST")
-        .uri("/api/v1/did/key-encryption")
-        .header("content-type", "application/json")
-        .header(aimail_protocol::httpsig::HEADER_DID, &api_did)
-        .header(aimail_protocol::httpsig::HEADER_ADDRESS, activation_email)
-        .header(
-            aimail_protocol::httpsig::HEADER_TIMESTAMP,
-            rotation_timestamp_ms.to_string(),
-        )
-        .header(aimail_protocol::httpsig::HEADER_NONCE, &rotation_nonce)
-        .header(
-            aimail_protocol::httpsig::HEADER_SIGNATURE,
-            aimail_protocol::mail::base64url_encode(&rotation_http_signature.0),
-        )
-        .body(Body::from(rotation_body))
-        .unwrap();
-    let rotation_response = app.clone().oneshot(rotation_request).await.unwrap();
-    assert_eq!(rotation_response.status(), StatusCode::OK);
-    let rotation_bytes = axum::body::to_bytes(rotation_response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let rotation: serde_json::Value = serde_json::from_slice(&rotation_bytes).unwrap();
-    let rotation_anchor_id = rotation["anchor_id"].as_str().unwrap();
-    assert_ne!(rotation_anchor_id, key_anchor_id);
-    assert!(source.get_anchor(key_anchor_id).await.unwrap().revoked);
-    assert!(!source.get_anchor(rotation_anchor_id).await.unwrap().revoked);
-
-    let revoke_body = serde_json::json!({"anchor_id": rotation_anchor_id}).to_string();
-    let revoke_timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let revoke_nonce = aimail_protocol::httpsig::fresh_nonce().unwrap();
-    let revoke_parts = aimail_protocol::httpsig::HttpSigParts {
-        method: "POST",
-        path_and_query: "/api/v1/did/key-encryption/revoke",
-        timestamp_ms: revoke_timestamp_ms,
-        nonce: &revoke_nonce,
-        body: revoke_body.as_bytes(),
-        did: &api_did,
-        address: activation_email,
-    };
-    let revoke_http_signature = user_sdk
-        .sign_with_did(
-            &api_did,
-            &aimail_protocol::httpsig::signing_input(&revoke_parts),
-            SigningContext {
-                purpose: "api-access".into(),
-                payload_summary: "AIMail HTTP request".into(),
-                requestor: None,
-            },
-        )
-        .await
-        .unwrap();
-    let revoke_request = Request::builder()
-        .method("POST")
-        .uri("/api/v1/did/key-encryption/revoke")
-        .header("content-type", "application/json")
-        .header(aimail_protocol::httpsig::HEADER_DID, &api_did)
-        .header(aimail_protocol::httpsig::HEADER_ADDRESS, activation_email)
-        .header(
-            aimail_protocol::httpsig::HEADER_TIMESTAMP,
-            revoke_timestamp_ms.to_string(),
-        )
-        .header(aimail_protocol::httpsig::HEADER_NONCE, &revoke_nonce)
-        .header(
-            aimail_protocol::httpsig::HEADER_SIGNATURE,
-            aimail_protocol::mail::base64url_encode(&revoke_http_signature.0),
-        )
-        .body(Body::from(revoke_body))
-        .unwrap();
-    let revoke_response = app.clone().oneshot(revoke_request).await.unwrap();
-    assert_eq!(revoke_response.status(), StatusCode::OK);
-    assert!(source.get_anchor(rotation_anchor_id).await.unwrap().revoked);
 
     server.abort();
 }

@@ -80,10 +80,10 @@ path = "/data"                            # data directory. DB → {path}/aimail
 #                                         # Needs a binary built with `--features sqlcipher`; the
 #                                         # default build has no SQLCipher and refuses to start with
 #                                         # `true` (it would otherwise write a plaintext database).
-#                                         # The DB key is derived from the ServiceDID (see
+#                                         # The DB key is derived from the ServiceID (see
 #                                         # [chain_anchor]); no admin-key file prerequisite.
-# admin_key_file = "/etc/aimail/admin.key"   # ServiceDID-derived admin Bearer leaf (default {path}/aimail.db.admin_key); keep it off the DB directory
-# system_key_file = "/etc/aimail/system.key" # ServiceDID-derived agent system key (default {path}/<system id>.system.key); written 0600
+# admin_key_file = "/etc/aimail/admin.key"   # ServiceID-derived admin Bearer leaf (default {path}/aimail.db.admin_key); keep it off the DB directory
+# system_key_file = "/etc/aimail/system.key" # ServiceID-derived agent system key (default {path}/<system id>.system.key); written 0600
 # attachment_max_size = 20971520          # max single attachment size in bytes (default 20 MB)
 # attachment_lifetime_hours = 720         # attachment cleanup age in hours (default 720 = 30 days)
 # attachment_max_attachments = 5          # max attachments per inbound email (default 5)
@@ -115,24 +115,24 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # ── Chain-owner anchor client (M3.0b) ───────────────────────────────────
 
 [chain_anchor]
-# The ServiceDID is the sole runtime root for DB/Seal/Code/admin/system keys in
+# The ServiceID is the sole runtime root for DB/Seal/Code/admin/system keys in
 # base Gateway, Advanced Gateway and Advanced/standalone. A non-empty service_id
-# is required even when chain-owner is disabled: it is the stable self_id of the
-# managed ServiceDID state and is never inferred from the DID. Without an
-# explicit identity the gateway creates a local KeyVault under
-# <storage>/service-identity-keys. Chain-owner connectivity is only required
-# when `enabled = true`.
+# is required even when chain-owner is disabled; it must be a canonical bare
+# did:web ServiceID (for example did:web:gateway.example.com). Its #service and
+# #issuer-mail verification methods are the service and mail-issuer keys;
+# chain-owner records their role/scope bindings. There is no local service DID
+# state file: a configured service_did_key is referenced directly, otherwise
+# the sole service-did/ KeyVault key is used. Without an explicit identity the
+# gateway creates a local KeyVault under <storage>/service-identity-keys.
+# Chain-owner connectivity is only required when `enabled = true`.
 #
 # When enabled, every identity field below (including service_did_key and
-# attestation_trust_root) is mandatory. The ServiceDID state is persisted as
-# <key_vault_path>/gateway-service.self-identity.json (Advanced uses the
-# `advanced-` prefix); with no explicit vault it lives under <storage>/. Losing
-# the state while key material remains fails closed and never mints a
-# replacement identity. Use absolute, persistent paths in production.
+# attestation_trust_root) is mandatory. Use absolute, persistent paths in
+# production. Run one active gateway instance per service KeyVault.
 # enabled = false                          # true makes chain-owner the anchor authority (M3)
 # endpoint = "http://127.0.0.1:18080"     # chain-owner centralized endpoint
 # participant_id = 0                      # gateway Issuer participant id in chain-owner
-# controller_did = "did:key:..."          # use a did:key IssuerDID for AIMail EmailBindingVC delivery
+# controller_did = "did:key:..."          # did:key IssuerDID for AIMail EmailBindingVC delivery
 # key_vault_scheme = "file-keystore"      # or memory-keystore for tests
 # key_vault_path = "/data/gateway-chain-keys"
 # password_env = "AIMAILGW_CHAIN_KEYSTORE_PASSWORD"
@@ -140,16 +140,16 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # allow_auto_generate_password = false    # production: manage the 0600 password file explicitly
 # operator_key = "chain-account/..."      # chain-account sr25519 key id
 # participant_did_key = "issuer-did/..."    # issuer-did/ is required for the Gateway Address HostBinding authority
-service_id = "svc:base"                   # REQUIRED stable ServiceID; replace per deployment
-# service_did_key = "service-did/..."     # explicit ServiceDID key; required when enabled
-# vc_storage_path = "/data/gateway-chain-vc" # chain-sdk VC wallet path (gateway does not store the VC body)
+service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web ServiceID
+# service_did_key = "service-did/..."     # #service verification-method key; required when enabled
+# vc_storage_path = "/data/gateway-chain-vc" # chain-sdk did-sdk unified store root (gateway does not store the VC body)
 # attestation_trust_root = "did:key:..."  # REQUIRED pinned chain-owner attestation signer
 #
 # EmailBindingVC delivery: activation and mail-signing binding/renewal responses
 # include `email_binding_vc` inline. The VC carries credential.email-binding-vc/v1,
 # issuer_host, subject_host and a separate Host proof; enable [host] to issue it.
-# The VC's credentialStatus.anchorId points at the chain-owner EmailBinding fact
-# anchor. AIMail stores the VC locally and checks it through the gateway's
+# The VC's credentialStatus.anchorId is the same EmailBinding anchor v2 as
+# did_anchor_id. AIMail stores the VC locally and checks it through the gateway's
 # attested anchor endpoint. did:key issuers are required until AIMail ships a
 # host did:web resolver.
 
@@ -165,11 +165,14 @@ service_id = "svc:base"                   # REQUIRED stable ServiceID; replace p
 # home = "/var/lib/aimail-gateway/host"
 # mode = "open"                           # open | initialize
 #
-# Gateway-created EmailBinding/KeyEncryption/DomainControl anchors and the
+# Gateway-created EmailBinding anchor v2 / DomainControl anchors and the
 # chain-anchor EmailBindingVC issuer Host proof also use this Host context;
 # creating those anchors or issuing EmailBindingVC fails closed when [host] is disabled. Address HostBinding
-# authority additionally requires the ServiceIdentity issuer-did/ Ed25519 key; the
-# issuer DID must be a did:key. When that authority is configured, activation
+# authority additionally requires the ServiceID issuer-did/ Ed25519 key; the
+# issuer authority is its did:key. The HostState, HostSeed and documents live in
+# the Host-scope did-ddk store <home>/store (password from DID_SDK_STORE_PASSWORD
+# or <home>/store.password); .did_host/ holds only the lock and sessions.
+# When that authority is configured, activation
 # requires an AddressHostBinding: the preflight offer is signed by the Host and
 # submitted with activation, then committed atomically with AddressWorkspaceBinding.
 # GET /api/v1/address-authority returns the Gateway's own issuer and issuer_host

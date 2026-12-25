@@ -29,8 +29,9 @@ use chain_sdk::{AnchorSubject, AnchorType, AssertionPurpose, ChainSdk, ChainSdkE
 pub struct EmailBindingVcIssuer {
     sdk: Arc<dyn ChainSdk>,
     issuer: String,
+    issuer_verification_method: String,
     service_id: String,
-    vc_storage_path: std::path::PathBuf,
+    did_sdk_config: DidSdkConfig,
     issuer_host: Option<HostContext>,
 }
 
@@ -40,15 +41,21 @@ impl EmailBindingVcIssuer {
     pub fn new(
         sdk: Arc<dyn ChainSdk>,
         service_id: String,
-        vc_storage_path: std::path::PathBuf,
+        did_sdk_config: DidSdkConfig,
         issuer_host: Option<HostContext>,
     ) -> Self {
         let issuer = sdk.participant_did().to_string();
+        let issuer_verification_method = if issuer.starts_with("did:web:") && issuer == service_id {
+            format!("{issuer}#issuer-mail")
+        } else {
+            format!("{issuer}#key-1")
+        };
         Self {
             sdk,
             issuer,
+            issuer_verification_method,
             service_id,
-            vc_storage_path,
+            did_sdk_config,
             issuer_host,
         }
     }
@@ -111,11 +118,22 @@ impl EmailBindingVcIssuer {
         if anchor.valid_until != 0 && now >= anchor.valid_until {
             return Err(ChainSdkError::AnchorExpired(anchor_id.to_string()));
         }
+        let key_agreement_public_key = anchor
+            .public_payload
+            .as_ref()
+            .and_then(|payload| payload.get("keyAgreementPublicKey"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                ChainSdkError::InvalidArgument(format!(
+                    "anchor {anchor_id} carries no EmailBinding v2 keyAgreementPublicKey"
+                ))
+            })?;
         verify_hosted_anchor_claim(
             &anchor,
             &AnchorClaimContext::EmailBinding {
                 did: subject_did,
                 email: &normalized_email,
+                key_agreement_public_key,
             },
         )
         .map_err(|error| {
@@ -144,10 +162,7 @@ impl EmailBindingVcIssuer {
             issuer_host: issuer_host.host_ref(),
             subject_host: subject_host.to_string(),
         };
-        let sdk_config = DidSdkConfig {
-            vc_storage_path: self.vc_storage_path.clone(),
-            ..Default::default()
-        };
+        let sdk_config = self.did_sdk_config.clone();
         // The issuance-only did-sdk needs no local DIDs. MemoryKeystore avoids a
         // second open of the gateway's participant key file; signing is delegated
         // to the chain-sdk actor below.
@@ -158,6 +173,7 @@ impl EmailBindingVcIssuer {
         let issuer = Arc::new(GatewayCredentialIssuer {
             sdk: self.sdk.clone(),
             issuer: self.issuer.clone(),
+            verification_method: self.issuer_verification_method.clone(),
         });
         let issued = did_sdk
             .issue_email_binding_vc(
@@ -193,12 +209,17 @@ impl EmailBindingVcIssuer {
 struct GatewayCredentialIssuer {
     sdk: Arc<dyn ChainSdk>,
     issuer: String,
+    verification_method: String,
 }
 
 #[async_trait]
 impl CredentialIssuer for GatewayCredentialIssuer {
     fn issuer_did(&self) -> &str {
         &self.issuer
+    }
+
+    fn verification_method(&self) -> String {
+        self.verification_method.clone()
     }
 
     async fn sign_credential(&self, signing_input: &[u8]) -> Result<Signature, DidSdkError> {

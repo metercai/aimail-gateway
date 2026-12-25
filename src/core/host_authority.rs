@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::did_sdk::host::{HostBindingAuthoritySigner, HostRef};
-use chain_sdk::did_sdk::DidSdkError;
+use chain_sdk::did_sdk::{DidSdkConfig, DidSdkError, DidStore, StoreScope};
 use chain_sdk::{HostContext, HostRuntime};
 use serde::Serialize;
 
@@ -104,25 +104,43 @@ impl HostAuthority {
                 "host.home is required when [host].enabled = true".into(),
             ));
         }
+        let canonical_home =
+            chain_sdk::did_sdk::canonical_host_home(&config.home).map_err(|error| {
+                AppError::Config(format!(
+                    "canonicalize Gateway Host home {}: {error}",
+                    config.home.display()
+                ))
+            })?;
+        let home = std::path::PathBuf::from(canonical_home);
+        let store_scope = StoreScope::for_host_home(&home)
+            .map_err(|error| AppError::Config(format!("Gateway Host store scope: {error}")))?;
+        let store_config = DidSdkConfig {
+            store_root: home.join("store"),
+            store_scope,
+            password_file: home.join("store.password"),
+            allow_auto_generate_password: true,
+            ..Default::default()
+        };
+        let store: DidStore = store_config
+            .open_store()
+            .map_err(|error| AppError::Config(format!("Gateway Host store: {error}")))?;
         let runtime = match config.mode {
-            HostMode::Open => HostRuntime::open_main(&config.home)
+            HostMode::Open => HostRuntime::open_main_with_store(&home, &store)
                 .await
                 .map_err(|error| {
                     AppError::Config(format!(
                         "open Gateway Host identity at {}: {error}",
-                        config.home.display()
+                        home.display()
                     ))
                 })?,
-            HostMode::Initialize => {
-                HostRuntime::initialize_main(&config.home)
-                    .await
-                    .map_err(|error| {
-                        AppError::Config(format!(
-                            "initialize Gateway Host identity at {}: {error}",
-                            config.home.display()
-                        ))
-                    })?
-            }
+            HostMode::Initialize => HostRuntime::initialize_main_with_store(&home, &store)
+                .await
+                .map_err(|error| {
+                    AppError::Config(format!(
+                        "initialize Gateway Host identity at {}: {error}",
+                        home.display()
+                    ))
+                })?,
         };
         Ok(Some(Arc::new(Self::new(
             runtime.context(),
@@ -172,7 +190,7 @@ pub(crate) mod test_support {
 
     use super::*;
     use crate::core::service_identity::RootDomain;
-    use chain_sdk::did_sdk::host::{HostFingerprintProvider, HostRuntime, MemoryHostSeedStore};
+    use chain_sdk::did_sdk::host::{HostFingerprintProvider, HostRuntime};
     use chain_sdk::keyvault_core::{
         KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
     };
@@ -191,10 +209,19 @@ pub(crate) mod test_support {
 
     async fn host_runtime() -> (HostRuntime, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("host");
+        std::fs::create_dir_all(&home).unwrap();
+        let store_config = DidSdkConfig {
+            store_root: dir.path().join("store"),
+            store_scope: StoreScope::for_host_home(&home).unwrap(),
+            password_file: dir.path().join("store.password"),
+            ..Default::default()
+        };
+        let store = store_config.open_store().unwrap();
         let runtime = HostRuntime::initialize_main_with_providers(
-            dir.path(),
+            &home,
             vec![Arc::new(FixedProvider)],
-            Arc::new(MemoryHostSeedStore::new()),
+            &store,
         )
         .await
         .unwrap();
@@ -220,17 +247,19 @@ pub(crate) mod test_support {
         let issuer_public = match vault.public_key(&issuer_key).await.unwrap() {
             PublicKey::Ed25519(bytes) => bytes,
             PublicKey::Sr25519(_) => panic!("issuer key must be Ed25519"),
+            PublicKey::X25519(_) => panic!("issuer key must be Ed25519"),
         };
         let issuer_did = chain_sdk::keyvault_core::crypto::encode_did_key(&issuer_public);
         let identity = Arc::new(ServiceIdentity {
             vault,
             service_key,
-            service_did: "did:key:service-test".into(),
+            service_id: "did:web:service.test".into(),
+            service_verification_method: "did:web:service.test#service".into(),
+            issuer_verification_method: Some("did:web:service.test#issuer-mail".into()),
             issuer_key: Some(issuer_key),
             issuer_did: Some(issuer_did),
             operator_key: None,
             operator_ss58: None,
-            service_id: "service:test".into(),
             domain: RootDomain::Gateway,
         });
         let authority = HostAuthority::new(runtime.context(), identity);
@@ -262,6 +291,7 @@ mod tests {
             let issuer_public = match vault.public_key(&issuer_key).await.unwrap() {
                 PublicKey::Ed25519(bytes) => bytes,
                 PublicKey::Sr25519(_) => panic!("issuer key must be Ed25519"),
+                PublicKey::X25519(_) => panic!("issuer key must be Ed25519"),
             };
             (
                 Some(issuer_key),
@@ -275,12 +305,15 @@ mod tests {
         Arc::new(ServiceIdentity {
             vault,
             service_key,
-            service_did: "did:key:service-test".into(),
+            service_id: "did:web:service.test".into(),
+            service_verification_method: "did:web:service.test#service".into(),
+            issuer_verification_method: issuer_did
+                .as_ref()
+                .map(|_| "did:web:service.test#issuer-mail".to_string()),
             issuer_key,
             issuer_did,
             operator_key: None,
             operator_ss58: None,
-            service_id: "service:test".into(),
             domain: RootDomain::Gateway,
         })
     }
@@ -299,12 +332,13 @@ mod tests {
         let web_identity = ServiceIdentity {
             vault: identity.vault.clone(),
             service_key: identity.service_key.clone(),
-            service_did: identity.service_did.clone(),
+            service_id: identity.service_id.clone(),
+            service_verification_method: identity.service_verification_method.clone(),
+            issuer_verification_method: identity.issuer_verification_method.clone(),
             issuer_key: identity.issuer_key.clone(),
             issuer_did: Some("did:web:mail.example.com".into()),
             operator_key: identity.operator_key.clone(),
             operator_ss58: identity.operator_ss58.clone(),
-            service_id: identity.service_id.clone(),
             domain: identity.domain,
         };
         assert!(AddressIssuerAuthority::from_service_identity(Arc::new(web_identity)).is_none());

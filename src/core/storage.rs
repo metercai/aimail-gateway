@@ -214,7 +214,7 @@ impl Database {
                     if format!("{}", e).contains("file is not a database") {
                         tracing::warn!(
                             "DB appears unencrypted — migrating to encrypted (one-time). \
-                             This happens on the first encrypted start after the ServiceDID root is available."
+                             This happens on the first encrypted start after the ServiceID root is available."
                         );
                         drop(conn);
                         drop(pool);
@@ -342,7 +342,7 @@ fn init_connection(conn: &Connection) -> AppResult<()> {
 
 /// Encrypt a plaintext database with SQLCipher.
 /// Encrypt an existing plaintext database in place (one-time, opt-in via
-/// `storage.encryption = true`; the key is derived from the ServiceDID).
+/// `storage.encryption = true`; the key is derived from the ServiceID).
 ///
 /// `PRAGMA rekey` cannot turn a plaintext database into an encrypted one — it only
 /// changes the key of a database that is already encrypted (SQLCipher 4 returns
@@ -1034,7 +1034,7 @@ pub struct DidBindingRow {
     pub did: String,
     /// Anchor id for this binding.
     pub anchor_id: String,
-    /// Purpose (`mail-signing` / `api-access`).
+    /// Purpose (the single address binding is `mail-signing`).
     pub purpose: String,
     /// Whether this is the primary binding for `(address, purpose)`.
     pub is_primary: bool,
@@ -4370,7 +4370,7 @@ impl Database {
         .await
     }
 
-    /// Count sealed credential rows (used by the startup fail-closed check: sealed material present but the ServiceDID seal leaf unavailable => refuse to start).
+    /// Count sealed credential rows (used by the startup fail-closed check: sealed material present but the ServiceID seal leaf unavailable => refuse to start).
     pub async fn count_sealed_api_keys(&self) -> AppResult<usize> {
         self.call_tx(|conn| {
             let n: i64 = conn.query_row(
@@ -7743,14 +7743,14 @@ mod workspace_binding_tests {
     #[tokio::test]
     async fn did_bindings_have_one_primary_and_soft_revocation() {
         let db = temp_db();
-        db.insert_did_binding("did:key:zA", "alice@example.com", "api-access", "a1")
+        db.insert_did_binding("did:key:zA", "alice@example.com", "mail-signing", "a1")
             .await
             .unwrap();
-        db.insert_did_binding("did:key:zB", "alice@example.com", "api-access", "a2")
+        db.insert_did_binding("did:key:zB", "alice@example.com", "mail-signing", "a2")
             .await
             .unwrap();
         let bindings = db
-            .list_did_bindings("alice@example.com", "api-access")
+            .list_did_bindings("alice@example.com", "mail-signing")
             .await
             .unwrap();
         assert_eq!(bindings.len(), 2);
@@ -7761,16 +7761,16 @@ mod workspace_binding_tests {
             .iter()
             .any(|b| b.did == "did:key:zB" && !b.is_primary));
         assert!(db
-            .set_primary_did_binding("alice@example.com", "api-access", "did:key:zB")
+            .set_primary_did_binding("alice@example.com", "mail-signing", "did:key:zB")
             .await
             .unwrap());
         let primary = db
-            .get_primary_did_binding("alice@example.com", "api-access")
+            .get_primary_did_binding("alice@example.com", "mail-signing")
             .await
             .unwrap();
         assert_eq!(primary, Some(("did:key:zB".to_string(), "a2".to_string())));
         assert!(db
-            .revoke_did_binding("did:key:zB", "alice@example.com", "api-access")
+            .revoke_did_binding("did:key:zB", "alice@example.com", "mail-signing")
             .await
             .unwrap());
         assert!(db
@@ -7779,7 +7779,7 @@ mod workspace_binding_tests {
             .unwrap()
             .is_none());
         let bindings = db
-            .list_did_bindings("alice@example.com", "api-access")
+            .list_did_bindings("alice@example.com", "mail-signing")
             .await
             .unwrap();
         assert!(bindings

@@ -29,7 +29,6 @@ use crate::core::api::auth::{
 use crate::core::api::bindings::{
     enroll_did_binding, renew_binding, revoke_binding, set_primary_binding,
 };
-use crate::core::api::did::publish_key_encryption;
 use crate::core::api::domain_control::{
     get_domain_control, reissue_domain_control, revoke_domain_control, verify_domain_control,
 };
@@ -102,11 +101,6 @@ pub fn create_router(
         .route("/api/v1/did/bindings/primary", post(set_primary_binding))
         .route("/api/v1/did/bindings/renew", post(renew_binding))
         .route("/api/v1/did/bindings/revoke", post(revoke_binding))
-        .route("/api/v1/did/key-encryption", post(publish_key_encryption))
-        .route(
-            "/api/v1/did/key-encryption/revoke",
-            post(crate::core::api::did::revoke_key_encryption),
-        )
         .route(
             "/api/v1/host-identity-anchors",
             post(register_host_identity_anchor),
@@ -258,8 +252,8 @@ pub fn create_router(
         )
         .route("/api/v1/address-authority", get(get_address_authority))
         .route(
-            "/api/v1/did/keys/:address",
-            get(crate::core::api::did::list_key_encryption_anchors),
+            "/api/v1/did/anchor/email/:email",
+            get(crate::core::api::did::get_email_binding_anchor),
         )
         .route(
             "/api/v1/domain-control/:domain/status",
@@ -6467,7 +6461,7 @@ mod tests {
             .verifying_key()
             .to_bytes();
         let did = chain_sdk::keyvault_core::crypto::encode_did_key(&public);
-        db.insert_did_binding(&did, "alice@x.com", "api-access", "anchor-agent")
+        db.insert_did_binding(&did, "alice@x.com", "mail-signing", "anchor-agent")
             .await
             .unwrap();
         let router = probe_router(&state);
@@ -8963,7 +8957,7 @@ mod workspace_binding_enforcement_tests {
             authority_host,
             authority_seed,
             authority_issuer_did: authority_issuer_did.clone(),
-            service_id: "service:gateway".into(),
+            service_id: "did:web:gateway.example.com".into(),
             registration: registration.clone(),
             seen_anchor: std::sync::Mutex::new(None),
         });
@@ -8971,7 +8965,7 @@ mod workspace_binding_enforcement_tests {
         state.factories = state.factories.with_host_authority(target_authority);
         state.anchor_client = Some(source.clone());
         state.config.chain_anchor.enabled = true;
-        state.config.chain_anchor.service_id = "service:gateway".into();
+        state.config.chain_anchor.service_id = "did:web:gateway.example.com".into();
         state.config.chain_anchor.attestation_trust_root = Some(authority_issuer_did);
 
         let platform_key = "gatewayenrollplat001";
@@ -9028,7 +9022,7 @@ mod workspace_binding_enforcement_tests {
         assert_eq!(anchor.claim.initial_authority_host_bindings.len(), 1);
         let binding = &anchor.claim.initial_authority_host_bindings[0];
         assert_eq!(binding.claims.subject_kind, "service");
-        assert_eq!(binding.claims.subject_id, "service:gateway");
+        assert_eq!(binding.claims.subject_id, "did:web:gateway.example.com");
         assert!(binding.host_acceptance_matches_initial_hkb());
         assert_eq!(source.seen_anchor.lock().unwrap().clone().unwrap(), anchor);
 

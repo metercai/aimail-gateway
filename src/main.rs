@@ -74,7 +74,7 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         "Starting"
     );
 
-    // The ServiceDID is the sole startup root for every deployment shape
+    // The ServiceID is the sole startup root for every deployment shape
     // (base Gateway, Advanced Gateway, Advanced/standalone). It must be loaded
     // before the database is opened: DB, Seal, Code, admin and system keys are
     // all derived from it.
@@ -88,9 +88,9 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
     );
     tracing::info!(
         operation = "service_identity_loaded",
-        service_did = %service_identity.service_did,
+        service_verification_method = %service_identity.service_verification_method,
         domain = "gateway",
-        "ServiceDID runtime root loaded"
+        "ServiceID runtime root loaded"
     );
     let root_keys = service_identity.derive_runtime_keys().await?;
     let host_authority = aimail_base::core::host_authority::HostAuthority::from_config(
@@ -108,7 +108,7 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
             "Gateway Host identity loaded"
         );
     }
-    // Seal is a ServiceDID leaf. Initialise it before provisioning credentials.
+    // Seal is a ServiceID leaf. Initialise it before provisioning credentials.
     aimail_base::core::api::seal::init_key(root_keys.seal_key);
 
     // Write PID and log
@@ -116,7 +116,7 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
 
     // Create server
     let db_path = config.storage.db_path();
-    // Platform admin API-key file (a ServiceDID-derived Bearer leaf, not a
+    // Platform admin API-key file (a ServiceID-derived Bearer leaf, not a
     // root): in production point it outside the DB directory (e.g.
     // /etc/aimail/admin.key, 0600 root); when unset, the historical location
     // <db>.admin_key is kept (tests/CI only).
@@ -132,7 +132,7 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         );
     }
 
-    // DB encryption uses the ServiceDID-derived DB leaf. The root is already
+    // DB encryption uses the ServiceID-derived DB leaf. The root is already
     // available before the database is opened, so there is no plaintext-window
     // fallback when encryption is enabled.
     let db_key: Option<String> = if config.storage.encryption {
@@ -151,12 +151,12 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         config,
         db_path,
         db_key.as_deref(),
-        Some(service_identity.service_did.clone()),
+        Some(service_identity.service_verification_method.clone()),
     )?
     .with_host_authority(host_authority);
     let _ = server.base_key.set(root_keys.code_key);
 
-    // Provision admin/system API Bearer leaves from the ServiceDID root.
+    // Provision admin/system API Bearer leaves from the ServiceID root.
     let keys = server
         .setup_admin_key_with_credentials(&root_keys.admin_key, &root_keys.system_key)
         .await?;
@@ -181,14 +181,14 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         print!("{banner}");
     }
 
-    // ── stored credential material sealing (ServiceDID seal leaf) ─────────────────────────────
+    // ── stored credential material sealing (ServiceID seal leaf) ─────────────────────────────
     if !aimail_base::core::api::seal::loaded() {
         tracing::warn!(
             operation = "seal_key_unavailable",
-            "ServiceDID seal key unavailable — credential material cannot be sealed or opened"
+            "ServiceID seal key unavailable — credential material cannot be sealed or opened"
         );
     }
-    // fail closed: the DB already holds sealed material but the ServiceDID key is unavailable => refuse to start
+    // fail closed: the DB already holds sealed material but the ServiceID key is unavailable => refuse to start
     let sealed_rows = server.count_sealed_credentials().await?;
     if let Err(e) = aimail_base::core::api::seal::ensure_loaded(sealed_rows > 0) {
         tracing::error!(operation = "seal_fail_closed", error = %e, "refusing to start");

@@ -47,14 +47,38 @@ fn scope_check(
 }
 
 fn purpose_check(purpose: &str) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if purpose != "mail-signing" && purpose != "api-access" {
+    if purpose != "mail-signing" {
         return Err(binding_error(
             StatusCode::BAD_REQUEST,
             "unsupported_binding_purpose",
-            "purpose must be mail-signing or api-access",
+            "purpose must be mail-signing; one address DID serves mail and HTTP auth",
         ));
     }
     Ok(())
+}
+
+fn key_agreement_from_body(body: &Value) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+    let value = body
+        .get("key_agreement_public_key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if value.is_empty() {
+        return Err(binding_error(
+            StatusCode::BAD_REQUEST,
+            "key_agreement_public_key_required",
+            "key_agreement_public_key is required for EmailBinding anchor v2",
+        ));
+    }
+    chain_sdk::did_sdk::decode_key_agreement_public_key(&value).map_err(|error| {
+        binding_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_key_agreement_public_key",
+            &error.to_string(),
+        )
+    })?;
+    Ok(value)
 }
 
 async fn require_binding_domain(
@@ -124,6 +148,7 @@ pub async fn enroll_did_binding(
         ));
     }
     purpose_check(&purpose)?;
+    let key_agreement_public_key = key_agreement_from_body(&body)?;
     scope_check(&principal, &address)?;
     require_binding_domain(&state, &address).await?;
     if crate::core::did::did_key_pubkey(&did).is_none() {
@@ -208,14 +233,19 @@ pub async fn enroll_did_binding(
     verify_address_host_binding_current(&state, &host_binding).await?;
     let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
-    let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
-        .map_err(|error| {
-            binding_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_binding_preimage",
-                &error.to_string(),
-            )
-        })?;
+    let payload = aimail_protocol::anchor::email_binding_preimage(
+        &did,
+        &address,
+        &issuer,
+        &key_agreement_public_key,
+    )
+    .map_err(|error| {
+        binding_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_binding_preimage",
+            &error.to_string(),
+        )
+    })?;
     let payload_hash = aimail_protocol::anchor::payload_hash(&payload);
     let valid_until = now_unix() + 365 * 24 * 60 * 60;
     let anchor_id = client
@@ -225,7 +255,10 @@ pub async fn enroll_did_binding(
             valid_until,
             chain_sdk::AnchorCreateOptions {
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
-                public_payload: None,
+                public_payload: Some(crate::core::did::email_binding_public_payload(
+                    &did,
+                    &key_agreement_public_key,
+                )),
                 service_id: None,
                 idempotency_key: None,
                 subject_host: Some(subject_host.clone()),
@@ -264,29 +297,25 @@ pub async fn enroll_did_binding(
         .find(|binding| binding.did == did)
         .map(|binding| binding.is_primary)
         .unwrap_or(false);
-    let email_binding_vc = if purpose == "mail-signing" {
-        client
-            .issue_email_binding_vc(&did, &address, &anchor_id, &subject_host)
-            .await
-            .map_err(|error| {
-                binding_error(
-                    StatusCode::BAD_GATEWAY,
-                    "email_binding_vc_failed",
-                    &error.to_string(),
-                )
-            })?
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| {
-                binding_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "email_binding_vc_serialization_failed",
-                    &error.to_string(),
-                )
-            })?
-    } else {
-        None
-    };
+    let email_binding_vc = client
+        .issue_email_binding_vc(&did, &address, &anchor_id, &subject_host)
+        .await
+        .map_err(|error| {
+            binding_error(
+                StatusCode::BAD_GATEWAY,
+                "email_binding_vc_failed",
+                &error.to_string(),
+            )
+        })?
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "email_binding_vc_serialization_failed",
+                &error.to_string(),
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,
@@ -388,6 +417,7 @@ pub async fn renew_binding(
         ));
     }
     purpose_check(&purpose)?;
+    let key_agreement_public_key = key_agreement_from_body(&body)?;
     scope_check(&principal, &address)?;
     require_binding_domain(&state, &address).await?;
     let db = &state.factories.email.env_factory.db;
@@ -437,14 +467,19 @@ pub async fn renew_binding(
     verify_address_host_binding_current(&state, &host_binding).await?;
     let subject_host = host_binding.host_id;
     let issuer = client.participant_did().to_string();
-    let payload = aimail_protocol::anchor::email_binding_preimage(&did, &address, &issuer)
-        .map_err(|error| {
-            binding_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_binding_preimage",
-                &error.to_string(),
-            )
-        })?;
+    let payload = aimail_protocol::anchor::email_binding_preimage(
+        &did,
+        &address,
+        &issuer,
+        &key_agreement_public_key,
+    )
+    .map_err(|error| {
+        binding_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_binding_preimage",
+            &error.to_string(),
+        )
+    })?;
     let valid_until = now_unix() + 365 * 24 * 60 * 60;
     let anchor_id = client
         .create_anchor(
@@ -453,7 +488,10 @@ pub async fn renew_binding(
             valid_until,
             chain_sdk::AnchorCreateOptions {
                 subject: Some(chain_sdk::AnchorSubject::Email(address.clone())),
-                public_payload: None,
+                public_payload: Some(crate::core::did::email_binding_public_payload(
+                    &did,
+                    &key_agreement_public_key,
+                )),
                 service_id: None,
                 idempotency_key: None,
                 subject_host: Some(subject_host.clone()),
@@ -500,29 +538,25 @@ pub async fn renew_binding(
             "no active binding for this DID",
         ));
     }
-    let email_binding_vc = if purpose == "mail-signing" {
-        client
-            .issue_email_binding_vc(&did, &address, &anchor_id, &subject_host)
-            .await
-            .map_err(|error| {
-                binding_error(
-                    StatusCode::BAD_GATEWAY,
-                    "email_binding_vc_failed",
-                    &error.to_string(),
-                )
-            })?
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| {
-                binding_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "email_binding_vc_serialization_failed",
-                    &error.to_string(),
-                )
-            })?
-    } else {
-        None
-    };
+    let email_binding_vc = client
+        .issue_email_binding_vc(&did, &address, &anchor_id, &subject_host)
+        .await
+        .map_err(|error| {
+            binding_error(
+                StatusCode::BAD_GATEWAY,
+                "email_binding_vc_failed",
+                &error.to_string(),
+            )
+        })?
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "email_binding_vc_serialization_failed",
+                &error.to_string(),
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,
@@ -618,4 +652,46 @@ pub async fn revoke_binding(
     Ok(Json(
         serde_json::json!({"did": did, "address": address, "purpose": purpose, "revoked": true}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn only_the_single_address_did_purpose_is_accepted() {
+        assert!(purpose_check("mail-signing").is_ok());
+        assert_eq!(
+            purpose_check("other-purpose").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn key_agreement_public_key_is_required_and_canonical() {
+        assert_eq!(
+            key_agreement_from_body(&serde_json::json!({}))
+                .unwrap_err()
+                .1
+                 .0
+                .error,
+            "key_agreement_public_key_required"
+        );
+        assert_eq!(
+            key_agreement_from_body(&serde_json::json!({"key_agreement_public_key": "AAAA"}))
+                .unwrap_err()
+                .1
+                 .0
+                .error,
+            "invalid_key_agreement_public_key"
+        );
+        let valid = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+        assert_eq!(
+            key_agreement_from_body(&serde_json::json!({"key_agreement_public_key": valid}))
+                .unwrap(),
+            valid
+        );
+    }
 }

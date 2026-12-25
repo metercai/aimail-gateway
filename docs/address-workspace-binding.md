@@ -39,10 +39,16 @@ canonical_workspace_path)` is computed by the client. Old
 Only `POST /api/v1/activate-address-code` exists; the old
 `/api/v1/activate-address` route and `AIMail-ClientJoin-v1` are gone.
 
-Request: existing code/email/DID/key-encryption fields plus:
+Request fields:
 
 ```json
 {
+  "code": "<one-time activation code>",
+  "email_address": "alice@example.com",
+  "did": "did:key:<address Ed25519 DID>",
+  "proof_ts": 1790000000,
+  "proof_signature": "<base64url>",
+  "key_agreement_public_key": "<base64url X25519 child public key>",
   "host_id": "host_<64 lowercase hex>",
   "workspace_binding": "<64 lowercase hex>",
   "client_proof_nonce": "...",
@@ -50,6 +56,11 @@ Request: existing code/email/DID/key-encryption fields plus:
   "client_proof_signature": "<base64url>"
 }
 ```
+
+`did` is the single address DID for mail signing and HTTP API auth; the
+separate HTTP-auth DID and its binding purpose are gone. `key_agreement_public_key` is the X25519
+child public key derived by the did-sdk KeyVault from that address key and is
+published in the EmailBinding anchor v2 `public_payload`.
 
 Header: `X-Aimail-Client-Id: <HostDID did:key>`.
 
@@ -61,7 +72,7 @@ AIMail-ClientJoin-v2
 <bare HostDID>
 <host_id>
 <lower(email)>
-<did_api>
+<normalized address DID>
 <sha256(code)>
 <workspace_binding>
 <nonce>
@@ -85,6 +96,19 @@ the EmailBinding anchor/VC work has succeeded. A lost race at commit fails
 without leaving an active binding. The response includes `host_id`,
 `workspace_binding`, `mapping_version`, `binding_state` and `kind`
 (`new | renewal | restored | remapped`) plus the existing fields.
+
+Activation creates (or reuses) the EmailBinding anchor v2 for `(did, email)` with
+`public_payload = {"did": "...", "keyAgreementPublicKey": "<base64url>"}` and
+returns `did_anchor_id`; the issued `EmailBindingVC`'s
+`credentialStatus.anchorId` equals that id. Binding enrollment
+(`POST /api/v1/did/bindings`) and renewal also require
+`key_agreement_public_key`, and only `purpose: "mail-signing"` is accepted.
+
+Recipient lookup is `GET /api/v1/did/anchor/email/{email}?nonce=...`: it returns
+the newest active EmailBinding anchor for the normalized email as a chain-owner
+`AttestedAnchor` (requiring a non-empty nonce). Callers verify the AnchorProof,
+lifecycle and v2 claim locally before using the published key agreement key.
+The former `GET /api/v1/did/keys/:address` discovery route is gone.
 
 ## 3. Pull, send and host delivery gates
 

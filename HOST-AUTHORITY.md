@@ -168,9 +168,10 @@ revoking an already-revoked record returns its existing status and `revoked_at`.
 `POST /api/v1/admin/host-identity/anchor` (platform-admin API key) enrolls the Gateway's own
 Host as its Gateway Service:
 
-1. Requires `[host]` loaded, `[chain_anchor].enabled` with a `service_id`, and
-   `[chain_anchor].attestation_trust_root` pinned to the chain-owner Service HostBinding authority
-   issuer. In the current build that issuer is chain-owner's G8 attestation signer key.
+1. Requires `[host]` loaded, `[chain_anchor].enabled` with a canonical bare `did:web`
+   `service_id`, and `[chain_anchor].attestation_trust_root` pinned to the chain-owner Service
+   HostBinding authority issuer. In the current build that issuer is chain-owner's G8
+   attestation signer key.
 2. chain-sdk requests a Service HostBinding offer for the Gateway ServiceID and the current
    HostKeyBinding pin.
 3. The Gateway validates the proposed claims (issuer, subject service/service_id, target HostID,
@@ -208,9 +209,8 @@ with the Host.
   yields no HostBinding expiry; revocation remains through the address lifecycle.
 
 The issue transaction re-checks the active AddressWorkspaceBinding and writes the authority record
-atomically, so an address release/remap racing with issuance fails closed. The Gateway Service
-issuer must be registered as an active service issuer in chain-owner for HostIdentityAnchor
-initial-authority validation.
+atomically, so an address release/remap racing with issuance fails closed. The Gateway ServiceID must have an active issuer role binding (its `#issuer-mail`
+verification method) in chain-owner for HostIdentityAnchor initial-authority validation.
 
 ## Trust boundary
 

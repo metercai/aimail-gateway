@@ -46,7 +46,7 @@
 - `platform_admin` 的管理目标为全局；只有 `platform` 类别主体可获得平台级操作。
   `platform_only` 不具备 system 级能力。
 - **API key 创建层级**：`platform > system > domain > agent_admin`；只能创建严格低于自身
-  层级的 key，同级/上级拒绝。`platform` 类别 key 只通过启动自举/ServiceDID 派生，不在普通
+  层级的 key，同级/上级拒绝。`platform` 类别 key 只通过启动自举/ServiceID 派生，不在普通
   HTTP CRUD 中铸造。`agent` 类别不再签发。
 - **category/scope 组合**在写入时验证；只允许上表组合。历史别名
   `admin` / `system_admin` / `tenant_admin` 仅读取兼容，新写入只写 canonical scope。

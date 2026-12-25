@@ -33,10 +33,34 @@ pub fn verify_bind_proof(code: &str, email: &str, ts: i64, did: &str, proof_b64:
     chain_sdk::verify_ed25519(&chain_sdk::Ed25519PublicKey(public), &preimage, &signature)
 }
 
-/// `EmailBinding-v1` preimage, delegated to the one wire implementation.
-pub fn email_binding_preimage(did: &str, email: &str, issuer_did: &str) -> Result<Vec<u8>, String> {
-    aimail_protocol::anchor::email_binding_preimage(did, email, issuer_did)
-        .map_err(|error| error.to_string())
+/// `EmailBinding-v2` preimage, delegated to the one wire implementation.
+///
+/// The key-agreement public key is part of the signed claim (and therefore of the payload hash).
+pub fn email_binding_preimage(
+    did: &str,
+    email: &str,
+    issuer_did: &str,
+    key_agreement_public_key: &str,
+) -> Result<Vec<u8>, String> {
+    aimail_protocol::anchor::email_binding_preimage(
+        did,
+        email,
+        issuer_did,
+        key_agreement_public_key,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// The `public_payload` every EmailBinding anchor v2 must carry.
+#[must_use]
+pub fn email_binding_public_payload(
+    did: &str,
+    key_agreement_public_key: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "did": did,
+        "keyAgreementPublicKey": key_agreement_public_key,
+    })
 }
 
 /// `blake2b:<64hex>` over the preimage, delegated to the one wire implementation.
@@ -88,12 +112,13 @@ mod tests {
     }
 
     #[test]
-    fn the_email_binding_preimage_is_four_lines_and_hashes_with_blake2b() {
+    fn the_email_binding_preimage_is_v2_and_hashes_with_blake2b() {
+        let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
         let bytes =
-            email_binding_preimage("did:key:x", " Alice@Test.Local ", "did:web:gw").unwrap();
+            email_binding_preimage("did:key:x", " Alice@Test.Local ", "did:web:gw", key).unwrap();
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            "EmailBinding-v1\ndid:key:x\nalice@test.local\ndid:web:gw\n"
+            format!("EmailBinding-v2\ndid:key:x\nalice@test.local\ndid:web:gw\n{key}\n")
         );
         let hash = payload_hash(&bytes);
         assert!(hash.starts_with("blake2b:"));

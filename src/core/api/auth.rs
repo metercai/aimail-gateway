@@ -441,7 +441,7 @@ async fn did_auth_layer(
         .get_did_binding_purpose(&pre.did, &pre.address)
         .await
     {
-        Ok(Some((purpose, _))) if purpose == "api-access" => {}
+        Ok(Some((purpose, _))) if purpose == "mail-signing" => {}
         Ok(Some(_)) => return unauthorized("did_unbound: wrong binding purpose"),
         Ok(None) => return unauthorized("did_unbound"),
         Err(_) => return unauthorized("Authentication error"),
@@ -483,7 +483,7 @@ async fn did_auth_layer(
         Ok(None) => return unauthorized("did_unbound"),
         Err(_) => return unauthorized("Authentication error"),
     };
-    if binding.0 != "api-access" {
+    if binding.0 != "mail-signing" {
         return unauthorized("did_unbound: wrong binding purpose");
     }
     let address_meta: Option<crate::core::storage::DomainAddrMetaRecord> = env_factory
@@ -1776,7 +1776,7 @@ mod tests {
         let seed = [7u8; 32];
         let public = chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(&seed);
         let did = chain_sdk::did_sdk::crypto::encode_did_key(&public);
-        db.insert_did_binding(&did, "agent@test.com", "api-access", "anchor-1")
+        db.insert_did_binding(&did, "agent@test.com", "mail-signing", "anchor-1")
             .await
             .unwrap();
         db.insert_api_key(ApiKeyParams::new(

@@ -22,9 +22,9 @@ pub struct Server {
     metrics: Arc<Metrics>,
     /// Activation code encryption key.
     pub base_key: std::sync::OnceLock<[u8; 32]>,
-    /// ServiceDID loaded before the database was opened. Passed to the anchor
+    /// ServiceID loaded before the database was opened. Passed to the anchor
     /// source so it does not have to reopen/bootstrap the identity.
-    service_did: Option<String>,
+    service_verification_method: Option<String>,
     /// Gateway process Host authority, when `[host].enabled` is configured.
     host_authority: Option<Arc<HostAuthority>>,
 }
@@ -35,13 +35,13 @@ impl Server {
         config: Config,
         db_path: PathBuf,
         db_key: Option<&str>,
-        service_did: Option<String>,
+        service_verification_method: Option<String>,
     ) -> AppResult<Self> {
         info!(db_path = ?db_path, "Opening database");
 
         if db_key.is_some() {
             info!(
-                "Database encryption enabled (SQLCipher AES-256-CBC, key derived from ServiceDID)"
+                "Database encryption enabled (SQLCipher AES-256-CBC, key derived from ServiceID)"
             );
         }
 
@@ -57,7 +57,7 @@ impl Server {
             db,
             metrics,
             base_key: std::sync::OnceLock::new(),
-            service_did,
+            service_verification_method,
             host_authority: None,
         })
     }
@@ -74,10 +74,10 @@ impl Server {
         &self.db
     }
 
-    /// Provision the startup API-key leaves from ServiceDID-derived credentials.
+    /// Provision the startup API-key leaves from ServiceID-derived credentials.
     ///
     /// Base Gateway uses this path so its `admin_key`/`system_key` are leaves of
-    /// the same ServiceDID root as the DB/Seal/Code keys.
+    /// the same ServiceID root as the DB/Seal/Code keys.
     pub async fn setup_admin_key_with_credentials(
         &self,
         admin_key: &str,
@@ -151,7 +151,7 @@ impl Server {
         let db = self.db;
         let metrics = self.metrics;
         let config = self.config;
-        let service_did = self.service_did;
+        let service_verification_method = self.service_verification_method;
         let host_authority = self.host_authority;
 
         let endpoint = aimail_base::core::server::api_endpoint_url(&config);
@@ -175,7 +175,7 @@ impl Server {
         let dns_resolver = aimail_base::core::server::create_dns_resolver(&config)?;
         let anchor_client = aimail_base::core::anchor::from_config(
             &config.chain_anchor,
-            service_did.as_deref(),
+            service_verification_method.as_deref(),
             host_authority
                 .as_ref()
                 .map(|authority| authority.host_context()),

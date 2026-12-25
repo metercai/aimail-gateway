@@ -153,7 +153,7 @@ curl -sf http://127.0.0.1:8080/health
 | `max_attempts` | `[retry]` | 投递失败最大重试次数 |
 | `manager_default` | `[admin]` | agent 地址注册时，请求与系统都没提供 manager 的兜底安全员地址；默认空 |
 | `domains` | `[admin]` | 启动时补齐的**裸域名**列表（如 `["mail.example.com"]`）。仅在 `system_domains` 中缺失时插入；新增/修改/停用及其他属性（webhook、归属）走域名 API。删除配置项不会删除数据库记录 |
-| `encryption` | `[storage]` | SQLCipher 页级加密，默认 `false`；需用 `--features sqlcipher` 构建（默认构建无 SQLCipher，会拒绝 `true`）。DB 密钥由 ServiceDID 派生，不再依赖 admin-key 文件 |
+| `encryption` | `[storage]` | SQLCipher 页级加密，默认 `false`；需用 `--features sqlcipher` 构建（默认构建无 SQLCipher，会拒绝 `true`）。DB 密钥由 ServiceID 派生，不再依赖 admin-key 文件 |
 
 ### config.toml 示例
 
@@ -201,9 +201,9 @@ hostname = "mail.example.com"           # 必填：EHLO/PTR 名，须与 VPS 的
 [storage]
 path = "/data"
 # pool_size = 25
-# encryption = false                    # SQLCipher 页级加密；DB 密钥由 ServiceDID 派生
-# admin_key_file = "/etc/aimail/admin.key"   # ServiceDID 派生的 admin Bearer 叶子
-# system_key_file = "/etc/aimail/system.key" # ServiceDID 派生的 agent system key
+# encryption = false                    # SQLCipher 页级加密；DB 密钥由 ServiceID 派生
+# admin_key_file = "/etc/aimail/admin.key"   # ServiceID 派生的 admin Bearer 叶子
+# system_key_file = "/etc/aimail/system.key" # ServiceID 派生的 agent system key
 # attachment_max_size = 20971520
 # attachment_lifetime_hours = 720
 # attachment_max_attachments = 5
@@ -233,19 +233,25 @@ HMAC-SHA256（方法/路径/时间戳/正文），明文 Key 不过网，旧的 
 base 只保留启动自举的 admin/system key、自身轮换（`POST /api/v1/key/rotate`）和 `/whoami`；
 管理面 API key CRUD 由 advanced 版提供。完整权限矩阵见 [PERMISSIONS.md](./PERMISSIONS.md)。
 
-### ServiceDID 与 EmailBindingVC
+### ServiceID 与 EmailBindingVC
 
-ServiceDID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 与 system key 都由它派生。
-即使 `[chain_anchor]` 未开启，托管 ServiceDID 也要求非空的 `[chain_anchor].service_id`；
-它是本地 SelfIdentity 的稳定 `self_id`，绝不会从 DID 反推。开启 `[chain_anchor]` 时，
-`controller_did`、`operator_key`、`participant_did_key`、`service_id`、`service_did_key`
-与 `attestation_trust_root` 均为必填；交付 EmailBindingVC 还必须启用 `[host]`，以便 VC
-携带 issuer Host proof。托管身份状态写入
-`<key_vault_path>/gateway-service.self-identity.json`（Advanced 使用 `advanced-` 前缀）；
-未显式配置 chain-anchor KeyVault 时，状态与回退 KeyVault 位于 `<storage>` 下的
-`service-identity-keys/`。state 文件是 0600 元数据，信任根仍是 KeyVault。状态丢失但
-密钥材料仍在时，网关失败关闭，不会自动生成替代身份。每个 ServiceDID/state 目录只应有一个
-活跃网关实例，生产环境所有身份、密码、VC 钱包与数据库路径都应配置为绝对路径或持久卷。
+ServiceID 是所有运行时密钥的唯一根：DB、Seal、激活码、admin 与 system key 都由它的
+`#service` verification method 密钥派生。即使 `[chain_anchor]` 未开启，也必须配置非空的
+`[chain_anchor].service_id`，且它必须是规范的裸 `did:web` ServiceID（例如
+`did:web:gateway.example.com`）。同一 ServiceID 的 `#service`（authentication）与
+`#issuer-mail`（assertionMethod）verification method 分别是服务与邮件 issuer 密钥；
+chain-owner 另行记录它们的 role/scope binding。Gateway 不再保存本地服务/issuer DID
+身份状态：它引用显式配置的 `service_did_key` 或 KeyVault 中唯一的 `service-did/` 密钥，
+不再读取已退役的 self-identity 文件。开启 `[chain_anchor]` 时，`controller_did`、
+`operator_key`、`participant_did_key`、`service_id`、`service_did_key` 与
+`attestation_trust_root` 均为必填；交付 EmailBindingVC 还必须启用 `[host]`，以便 VC
+携带 issuer Host proof。未显式配置 chain-anchor KeyVault 时，回退 KeyVault 位于
+`<storage>/service-identity-keys/`。生产环境所有身份、密码、store 与数据库路径都应使用
+绝对路径或持久卷。
+
+Gateway Host 使用 did-ddk 的 Host main/home：HostState、HostSeed 与身份文档保存在
+Host-scope store 的 `<host.home>/store`，store 密码来自 `DID_SDK_STORE_PASSWORD` 或
+`<host.home>/store.password`；`.did_host/` 只保留锁与 sessions。
 
 当 Gateway 配置了 Address HostBinding authority（`[host]` 及 `issuer-did/` Service issuer
 key）时，激活还会创建 Address HostBinding。Host 先以激活码、`host_id`、当前 HostKeyBinding
@@ -254,17 +260,31 @@ hash 与 generation 调用 `/api/v1/public/activation-code/preflight`，响应�
 `host_binding_acceptance` 随 `/api/v1/activate-address-code` 提交。Gateway 将 AddressHostBinding
 与 AddressWorkspaceBinding 以相同有效期原子提交。
 
+地址激活只绑定一个地址 Ed25519 DID，同时用于邮件签名与 HTTP API 认证。激活字段为
+`did`、`proof_ts`、`proof_signature`，并在同一请求中携带 `key_agreement_public_key`——
+KeyVault 从该地址 Ed25519 密钥域分离派生的 X25519 子公钥。不再有独立的 HTTP 认证 DID，
+也不再使用 `api-access` binding purpose。
+
 对于每个新建的 mail-signing EmailBinding 事实锚，网关签发一个 `EmailBindingVC`，并在激活、
 `/api/v1/did/bindings` 与 `/api/v1/did/bindings/renew` 的 mail-signing 响应中内联返回字段
 `email_binding_vc`。VC 携带 `credential.email-binding-vc/v1` profile、`issuer_host`、
 `subject_host` 及独立的顶层 Host proof；签发要求 `[host]` 身份已启用。VC 的 `subject_host`
-来自当前 active AddressHostBinding 记录。VC 的 `credentialStatus.anchorId` 指向 chain-owner
-中的事实锚；chain-owner 只保存该锚。AIMail 将 VC 保存到本地凭证库，用于 R2，并通过网关的
-attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key` IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前
-没有 host `did:web` resolver。
+来自当前 active AddressHostBinding 记录。VC 的 `credentialStatus.anchorId` 与
+`did_anchor_id` 指向同一个事实锚；chain-owner 只保存该锚。AIMail 将 VC 保存到本地凭证库，
+用于 R2，并通过网关的 attested anchor 接口校验锚状态。AIMail 交付请使用 `did:key`
+IssuerDID 作为 `controller_did`：AIMail 的 did-sdk 目前没有 host `did:web` resolver。
 
-Gateway 创建的 EmailBinding、KeyEncryption 与 DomainControl Anchor 现在携带各自的 host-grounded Anchor profile 以及 `issuer_host`/`issuer_host_proof`；地址类 Anchor 还携带来自 active AddressHostBinding 的 `subject_host`。EmailBindingVC 签发会校验这些 host evidence，并拒绝 hostless Anchor。公开的密钥加密发现接口（`GET /api/v1/did/keys/:address?purpose=key-encryption`）会为每个当前 KeyEncryption Anchor 返回 host-evidence 字段，客户端可以在使用收件人密钥前校验 host-grounded Anchor。
+Gateway 创建的 EmailBinding anchor 为 v2：`public_payload` 精确等于
+`{"did": "<address did:key>", "keyAgreementPublicKey": "<base64url>"}`，且该 key agreement
+公钥进入 EmailBinding-v2 preimage 与 payload hash。X25519 子钥在 did-sdk KeyVault 内从地址
+密钥派生；Gateway 不自行派生，也不发布独立证明。DomainControl Anchor 携带 host-grounded
+profile、`issuer_host`/`issuer_host_proof`；EmailBinding Anchor 还携带来自当前 active
+AddressHostBinding 的 `subject_host`。EmailBindingVC 签发会校验这些 host evidence 并拒绝
+hostless Anchor。独立的加密密钥 Anchor 及其发布/撤销路由、第二个 HTTP 认证 DID 均已删除。
 
+收件人按 `GET /api/v1/did/anchor/email/{email}?nonce=...` 解析：Gateway 将规范化 email 下
+最新的 active EmailBinding Anchor 以 chain-owner `AttestedAnchor` 形式代理返回；调用方必须
+校验 AnchorProof、生命周期以及 v2 claim 后才能使用其中的 `keyAgreementPublicKey`。
 
 ### 环境变量覆盖
 

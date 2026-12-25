@@ -241,7 +241,7 @@ pub fn spawn_retry_worker(
 ///
 /// Two distinct keys by design:
 ///   * `admin_key`  — gateway-side only, `category="platform"`, scopes `["platform","system"]`.
-///     It is a ServiceDID-derived Bearer leaf, not a deployment root; it must never be handed
+///     It is a ServiceID-derived Bearer leaf, not a deployment root; it must never be handed
 ///     to an agent host.
 ///   * `system_key` — agent-side integration key, `category="system"`, scopes `["system"]`,
 ///     same `system_id`: integrating an agent never requires platform authority.
@@ -250,9 +250,9 @@ pub fn spawn_retry_worker(
 /// was not requested (`provision_system_key == false` on multi-system cloud builds).
 #[derive(Clone, Debug, Default)]
 pub struct AdminKeys {
-    /// ServiceDID-derived gateway-side admin key (empty ⇒ already existed).
+    /// ServiceID-derived gateway-side admin key (empty ⇒ already existed).
     pub admin_key: String,
-    /// ServiceDID-derived agent-side system key (empty ⇒ already existed / not requested).
+    /// ServiceID-derived agent-side system key (empty ⇒ already existed / not requested).
     pub system_key: String,
     /// The instance's bootstrap system id (`<storage>/system.id`) — both keys carry it as
     /// their `system_id`, i.e. it is the identity a client must declare for them.
@@ -302,11 +302,11 @@ fn write_secret_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result
     }
 }
 
-/// Provision the API-key leaves from the caller-supplied ServiceDID-derived
+/// Provision the API-key leaves from the caller-supplied ServiceID-derived
 /// credentials.
 ///
 /// Base Gateway, Advanced Gateway and Advanced/standalone derive both leaves
-/// from their ServiceDID and use this path. There is no random bootstrap
+/// from their ServiceID and use this path. There is no random bootstrap
 /// fallback here: the admin key is an API Bearer leaf, not an independent
 /// deployment root.
 pub async fn setup_admin_key_with_credentials(
@@ -319,7 +319,7 @@ pub async fn setup_admin_key_with_credentials(
 ) -> crate::core::errors::AppResult<AdminKeys> {
     if admin_key.trim().is_empty() || (provision_system_key && system_key.trim().is_empty()) {
         return Err(AppError::Config(
-            "ServiceDID-derived admin/system credentials are required for bootstrap".into(),
+            "ServiceID-derived admin/system credentials are required for bootstrap".into(),
         ));
     }
     let db_arc = std::sync::Arc::new(db.clone());
@@ -346,7 +346,7 @@ pub async fn setup_admin_key_with_credentials(
     };
 
     // ── Gateway-side admin key (category=platform, scopes=[platform,system]) ──
-    // Stays on the gateway as an API Bearer leaf; the ServiceDID is the
+    // Stays on the gateway as an API Bearer leaf; the ServiceID is the
     // deployment root for DB encryption, sealing and the code key.
     let existing = factory
         .list_api_keys_by_system(&bootstrap_id, "platform")

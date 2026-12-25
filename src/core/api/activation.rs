@@ -748,35 +748,12 @@ pub async fn activate_address_code_compat_handler(
         .trim()
         .to_string();
     let proof_ts = body.get("proof_ts").and_then(|v| v.as_i64()).unwrap_or(0);
-    let did_api = body
-        .get("did_api")
+    let key_agreement_public_key = body
+        .get("key_agreement_public_key")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    let api_proof_signature = body
-        .get("api_proof_signature")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let api_proof_ts = body
-        .get("api_proof_ts")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let enc_pub_b64 = body
-        .get("enc_pub_b64")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let enc_pub_proof = body
-        .get("enc_pub_proof")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let enc_pub_ts = body.get("enc_pub_ts").and_then(|v| v.as_i64()).unwrap_or(0);
     if !did.is_empty() {
         if crate::core::did::did_key_pubkey(&did).is_none() {
             return Err(activation_error(
@@ -806,110 +783,28 @@ pub async fn activate_address_code_compat_handler(
                 None,
             ));
         }
-    }
-    if !did_api.is_empty() {
-        if did_api == did {
+        if key_agreement_public_key.is_empty() {
             return Err(activation_error(
                 StatusCode::BAD_REQUEST,
-                "did_api must be a separate api-access DID",
+                "key_agreement_public_key is required for EmailBinding anchor v2",
                 None,
             ));
         }
-        if crate::core::did::did_key_pubkey(&did_api).is_none() {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "did_api must be an Ed25519 did:key",
-                None,
-            ));
-        }
-        if api_proof_signature.is_empty() || api_proof_ts == 0 {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "did_api binding requires api_proof_signature and api_proof_ts",
-                None,
-            ));
-        }
-        if (chrono::Utc::now().timestamp() - api_proof_ts).abs() > 300 {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "did_api proof timestamp is outside the window",
-                None,
-            ));
-        }
-        if !crate::core::did::verify_bind_proof(
-            code,
-            &email,
-            api_proof_ts,
-            &did_api,
-            &api_proof_signature,
-        ) {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "did_api proof signature does not verify",
-                None,
-            ));
-        }
-    }
-    if !enc_pub_b64.is_empty() {
-        if crate::core::did::did_key_pubkey(&did).is_none() {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "enc_pub requires a mail-signing did",
-                None,
-            ));
-        }
-        let enc = aimail_protocol::mail::base64url_decode(&enc_pub_b64).ok_or_else(|| {
-            activation_error(StatusCode::BAD_REQUEST, "invalid enc_pub_b64", None)
-        })?;
-        if enc.len() != 32 {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "enc_pub_b64 must be a 32-byte X25519 public key",
-                None,
-            ));
-        }
-        if enc_pub_proof.is_empty() || enc_pub_ts == 0 {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "enc_pub requires enc_pub_proof and enc_pub_ts",
-                None,
-            ));
-        }
-        if (chrono::Utc::now().timestamp() - enc_pub_ts).abs() > 300 {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "enc_pub proof timestamp is outside the window",
-                None,
-            ));
-        }
-        let signature =
-            aimail_protocol::mail::base64url_decode(&enc_pub_proof).ok_or_else(|| {
+        chain_sdk::did_sdk::decode_key_agreement_public_key(&key_agreement_public_key).map_err(
+            |error| {
                 activation_error(
                     StatusCode::BAD_REQUEST,
-                    "enc_pub_proof is not base64url",
-                    None,
+                    "invalid key_agreement_public_key",
+                    Some(error.to_string()),
                 )
-            })?;
-        let preimage = aimail_protocol::anchor::key_encryption_publish_preimage(
-            &email,
-            &enc_pub_b64,
-            enc_pub_ts,
-            &did,
-        )
-        .map_err(|error| {
-            activation_error(
-                StatusCode::BAD_REQUEST,
-                "invalid enc_pub proof",
-                Some(error.to_string()),
-            )
-        })?;
-        if !chain_sdk::verify_did_key_signature(&did, &preimage, &signature) {
-            return Err(activation_error(
-                StatusCode::BAD_REQUEST,
-                "enc_pub proof signature does not verify",
-                None,
-            ));
-        }
+            },
+        )?;
+    } else if !key_agreement_public_key.is_empty() {
+        return Err(activation_error(
+            StatusCode::BAD_REQUEST,
+            "key_agreement_public_key requires did",
+            None,
+        ));
     }
     let hash = crate::core::api::auth::sha256_hex(code);
     let meta = state
@@ -979,7 +874,7 @@ pub async fn activate_address_code_compat_handler(
                 client_id,
                 &host_id,
                 &email,
-                &did_api,
+                &did,
                 &code_hash,
                 &workspace_binding,
                 &client_proof_nonce,
@@ -1129,10 +1024,8 @@ pub async fn activate_address_code_compat_handler(
         }
     }
 
-    // ── M2 DID registration (idempotent) ─────────────────────────────────────
+    // ── EmailBinding anchor v2 + EmailBindingVC registration (idempotent) ────
     let mut did_anchor_id: Option<String> = None;
-    let mut did_api_anchor_id: Option<String> = None;
-    let mut key_encryption_anchor_id: Option<String> = None;
     let mut did_issuer: Option<String> = None;
     let mut email_binding_vc: Option<serde_json::Value> = None;
     if !did.is_empty() {
@@ -1152,18 +1045,23 @@ pub async fn activate_address_code_compat_handler(
                 Some(e.to_string()),
             )
         })?;
+        let preimage = crate::core::did::email_binding_preimage(
+            &did,
+            &email,
+            &issuer,
+            &key_agreement_public_key,
+        )
+        .map_err(|error| {
+            activation_error(
+                StatusCode::BAD_REQUEST,
+                "the DID/email/keyAgreement could not be canonicalized",
+                Some(error),
+            )
+        })?;
+        let payload_hash = crate::core::did::payload_hash(&preimage);
         let anchor = match existing {
             Some(anchor) => anchor,
             None => {
-                let preimage = crate::core::did::email_binding_preimage(&did, &email, &issuer)
-                    .map_err(|error| {
-                        activation_error(
-                            StatusCode::BAD_REQUEST,
-                            "the DID/email could not be canonicalized",
-                            Some(error),
-                        )
-                    })?;
-                let payload_hash = crate::core::did::payload_hash(&preimage);
                 let now = chrono::Utc::now().timestamp();
                 let valid_until = (now + 365 * 24 * 60 * 60).max(0) as u64;
                 let anchor = client
@@ -1173,7 +1071,10 @@ pub async fn activate_address_code_compat_handler(
                         valid_until,
                         chain_sdk::AnchorCreateOptions {
                             subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
-                            public_payload: None,
+                            public_payload: Some(crate::core::did::email_binding_public_payload(
+                                &did,
+                                &key_agreement_public_key,
+                            )),
                             service_id: None,
                             idempotency_key: None,
                             subject_host: Some(subject_host.clone()),
@@ -1218,6 +1119,21 @@ pub async fn activate_address_code_compat_handler(
                     )
                 })?
             {
+                let status_anchor = vc
+                    .credential_status
+                    .as_ref()
+                    .and_then(|status| status.get("anchorId"))
+                    .and_then(serde_json::Value::as_str);
+                if status_anchor != Some(anchor_id) {
+                    return Err(activation_error(
+                        StatusCode::BAD_GATEWAY,
+                        "email_binding_vc_anchor_mismatch",
+                        Some(
+                            "EmailBindingVC credentialStatus.anchorId must equal did_anchor_id"
+                                .into(),
+                        ),
+                    ));
+                }
                 email_binding_vc = Some(serde_json::to_value(vc).map_err(|error| {
                     activation_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1226,118 +1142,6 @@ pub async fn activate_address_code_compat_handler(
                     )
                 })?);
             }
-        }
-        if !did_api.is_empty() {
-            let existing_api = db.get_did_binding(&did_api, &email).await.map_err(|e| {
-                activation_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "database error",
-                    Some(e.to_string()),
-                )
-            })?;
-            let api_anchor = match existing_api {
-                Some(anchor) => anchor,
-                None => {
-                    let preimage =
-                        crate::core::did::email_binding_preimage(&did_api, &email, &issuer)
-                            .map_err(|error| {
-                                activation_error(
-                                    StatusCode::BAD_REQUEST,
-                                    "the api-access DID/email could not be canonicalized",
-                                    Some(error),
-                                )
-                            })?;
-                    let payload_hash = crate::core::did::payload_hash(&preimage);
-                    let now = chrono::Utc::now().timestamp();
-                    let valid_until = (now + 365 * 24 * 60 * 60).max(0) as u64;
-                    let anchor = client
-                        .create_anchor(
-                            chain_sdk::AnchorType::EmailBinding,
-                            &payload_hash,
-                            valid_until,
-                            chain_sdk::AnchorCreateOptions {
-                                subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
-                                public_payload: None,
-                                service_id: None,
-                                idempotency_key: None,
-                                subject_host: Some(subject_host.clone()),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .map_err(|error| {
-                            activation_error(
-                                StatusCode::BAD_GATEWAY,
-                                "chain-owner api-access anchor creation failed",
-                                Some(error.to_string()),
-                            )
-                        })?;
-                    db.insert_did_binding(&did_api, &email, "api-access", &anchor)
-                        .await
-                        .map_err(|e| {
-                            activation_error(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "api-access did binding registration failed",
-                                Some(e.to_string()),
-                            )
-                        })?;
-                    db.get_did_binding(&did_api, &email)
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or(anchor)
-                }
-            };
-            did_api_anchor_id = Some(api_anchor);
-        }
-        if !enc_pub_b64.is_empty() {
-            let Some(client) = &state.anchor_client else {
-                return Err(activation_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "key_encryption_anchor_unavailable",
-                    Some("KeyEncryption publication requires chain_anchor".into()),
-                ));
-            };
-            let preimage = aimail_protocol::anchor::key_encryption_preimage(
-                &did,
-                &email,
-                &issuer,
-                &enc_pub_b64,
-            )
-            .map_err(|error| {
-                activation_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid key encryption preimage",
-                    Some(error.to_string()),
-                )
-            })?;
-            let payload_hash = aimail_protocol::anchor::payload_hash(&preimage);
-            let valid_until = (chrono::Utc::now().timestamp() + 365 * 24 * 60 * 60).max(0) as u64;
-            let anchor = client
-                .create_anchor(
-                    chain_sdk::AnchorType::KeyEncryption,
-                    &payload_hash,
-                    valid_until,
-                    chain_sdk::AnchorCreateOptions {
-                        subject: Some(chain_sdk::AnchorSubject::Email(email.clone())),
-                        public_payload: Some(
-                            serde_json::json!({"enc_pub_b64": enc_pub_b64, "did": did}),
-                        ),
-                        service_id: None,
-                        idempotency_key: None,
-                        subject_host: Some(subject_host.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|error| {
-                    activation_error(
-                        StatusCode::BAD_GATEWAY,
-                        "key_encryption_anchor_failed",
-                        Some(error.to_string()),
-                    )
-                })?;
-            key_encryption_anchor_id = Some(anchor);
         }
         did_issuer = Some(issuer);
     }
@@ -1447,8 +1251,6 @@ pub async fn activate_address_code_compat_handler(
             // M2: the DID side has its own names (`did_anchor_id` is the chain-owner anchor).
             "did_anchor_id": did_anchor_id,
             "email_binding_vc": email_binding_vc,
-            "did_api_anchor_id": did_api_anchor_id,
-            "key_encryption_anchor_id": key_encryption_anchor_id,
             "domain_control_anchor_id": domain_control_anchor_id,
             "domain_control_txt_value": domain_control_txt_value,
             "did_state": if did.is_empty() { "absent" } else { "bound" },

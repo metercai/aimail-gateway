@@ -198,11 +198,18 @@ pub async fn evaluate_payload_with_evidence(
             None,
         ));
     }
+    let key_agreement_public_key = anchor
+        .public_payload
+        .as_ref()
+        .and_then(|payload| payload.get("keyAgreementPublicKey"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     match verify_anchor_type_claim(
         &anchor,
         &AnchorClaimContext::EmailBinding {
             did: &signature.did,
             email: &from,
+            key_agreement_public_key,
         },
     ) {
         Ok(()) => Some(compose(mode, AddressOutcome::Verified, integrity, None)),
@@ -424,6 +431,8 @@ mod tests {
     };
     use chain_sdk::{AnchorCreateOptions, AnchorType};
 
+    const KEY_AGREEMENT: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
     struct Source(chain_sdk::AnchorRecord);
 
     #[async_trait]
@@ -465,7 +474,7 @@ mod tests {
         let did = encode_did_key(&public);
         let from = "alice@example.com".to_string();
         let issuer = "did:web:gw.example".to_string();
-        let binding = email_binding_preimage(&did, &from, &issuer).unwrap();
+        let binding = email_binding_preimage(&did, &from, &issuer, KEY_AGREEMENT).unwrap();
         let hash = payload_hash(&binding);
         let header = DidSignature {
             v: 1,
@@ -504,7 +513,10 @@ mod tests {
             created_at: 1,
             valid_until: 0,
             subject: None,
-            public_payload: None,
+            public_payload: Some(crate::core::did::email_binding_public_payload(
+                &did,
+                KEY_AGREEMENT,
+            )),
             service_id: None,
             profile: None,
             issuer_host: None,
@@ -556,10 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_sealed_outer_is_verified_without_decrypting() {
-        use aimail_protocol::sealed::{
-            seal_message, x25519_public_from_secret, x25519_secret_from_seed, SealAttachmentInput,
-            SealRecipient,
-        };
+        use aimail_protocol::sealed::{seal_message, SealAttachmentInput, SealRecipient};
 
         let seed = [7u8; 32];
         let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
@@ -568,12 +577,12 @@ mod tests {
         let issuer = "did:web:gw.example".to_string();
         let sender = SealRecipient {
             address: from.clone(),
-            public_key: x25519_public_from_secret(&x25519_secret_from_seed(&[1u8; 32])),
+            public_key: chain_sdk::keyvault_core::crypto::x25519::public_key(&[1u8; 32]),
             kid: "anchor-alice".into(),
         };
         let recipient = SealRecipient {
             address: "bob@example.com".into(),
-            public_key: x25519_public_from_secret(&x25519_secret_from_seed(&[2u8; 32])),
+            public_key: chain_sdk::keyvault_core::crypto::x25519::public_key(&[2u8; 32]),
             kid: "anchor-bob".into(),
         };
         let to = vec!["bob@example.com".to_string()];
@@ -601,7 +610,7 @@ mod tests {
             "from": from,
             "did": {"signature": message.outer_signature_header}
         });
-        let binding = email_binding_preimage(&did, &from, &issuer).unwrap();
+        let binding = email_binding_preimage(&did, &from, &issuer, KEY_AGREEMENT).unwrap();
         let record = chain_sdk::AnchorRecord {
             anchor_id: "anchor:test".into(),
             anchor_type: AnchorType::EmailBinding,
@@ -613,7 +622,10 @@ mod tests {
             created_at: 1,
             valid_until: 0,
             subject: None,
-            public_payload: None,
+            public_payload: Some(crate::core::did::email_binding_public_payload(
+                &did,
+                KEY_AGREEMENT,
+            )),
             service_id: None,
             profile: None,
             issuer_host: None,
@@ -677,7 +689,7 @@ mod tests {
         let body = "body";
         let to = vec!["bob@example.com".to_string()];
         let cc: Vec<String> = Vec::new();
-        let binding = email_binding_preimage(&did, &from, &issuer).unwrap();
+        let binding = email_binding_preimage(&did, &from, &issuer, KEY_AGREEMENT).unwrap();
         let rh = recipient_hash(to.iter().map(String::as_str), cc.iter().map(String::as_str));
         let bh = content_v1_hash(&ContentProjection {
             subject,
@@ -720,7 +732,10 @@ mod tests {
             created_at: 1,
             valid_until: 0,
             subject: None,
-            public_payload: None,
+            public_payload: Some(crate::core::did::email_binding_public_payload(
+                &did,
+                KEY_AGREEMENT,
+            )),
             service_id: None,
             profile: None,
             issuer_host: None,
@@ -849,8 +864,7 @@ mod tests {
     #[test]
     fn trusted_integrity_passes_plain_and_sealed_and_fails_tampering() {
         use aimail_protocol::sealed::{
-            build_envelope, sealed_outer_content_v1, x25519_public_from_secret,
-            x25519_secret_from_seed, SealAttachmentInput, SealRecipient,
+            build_envelope, sealed_outer_content_v1, SealAttachmentInput, SealRecipient,
         };
         use sha2::{Digest as _, Sha256};
 
@@ -900,12 +914,12 @@ mod tests {
 
         let alice = SealRecipient {
             address: "alice@example.com".into(),
-            public_key: x25519_public_from_secret(&x25519_secret_from_seed(&[1u8; 32])),
+            public_key: chain_sdk::keyvault_core::crypto::x25519::public_key(&[1u8; 32]),
             kid: "anchor-a".into(),
         };
         let bob = SealRecipient {
             address: "bob@example.com".into(),
-            public_key: x25519_public_from_secret(&x25519_secret_from_seed(&[2u8; 32])),
+            public_key: chain_sdk::keyvault_core::crypto::x25519::public_key(&[2u8; 32]),
             kid: "anchor-b".into(),
         };
         let built = build_envelope(

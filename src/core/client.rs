@@ -51,7 +51,7 @@ pub fn client_join_preimage(
     client_id: &str,
     host_id: &str,
     email: &str,
-    did_api: &str,
+    address_did: &str,
     code_hash: &str,
     workspace_binding: &str,
     nonce: &str,
@@ -62,7 +62,7 @@ pub fn client_join_preimage(
         ("client_id", client_id),
         ("host_id", host_id),
         ("email", email),
-        ("did_api", did_api),
+        ("address_did", address_did),
         ("code_hash", code_hash),
         ("workspace_binding", workspace_binding),
         ("nonce", nonce),
@@ -71,7 +71,7 @@ pub fn client_join_preimage(
     }
     let client_id = client_id.strip_prefix("did:key:").unwrap_or(client_id);
     Ok(format!(
-        "{CLIENT_JOIN_FIRST_LINE}\n{system_id}\n{client_id}\n{host_id}\n{}\n{did_api}\n{code_hash}\n{workspace_binding}\n{nonce}\n{timestamp}\n",
+        "{CLIENT_JOIN_FIRST_LINE}\n{system_id}\n{client_id}\n{host_id}\n{}\n{address_did}\n{code_hash}\n{workspace_binding}\n{nonce}\n{timestamp}\n",
         email.trim().to_lowercase()
     )
     .into_bytes())
@@ -85,7 +85,7 @@ pub fn verify_client_join_proof(
     client_id: &str,
     host_id: &str,
     email: &str,
-    did_api: &str,
+    address_did: &str,
     code_hash: &str,
     workspace_binding: &str,
     nonce: &str,
@@ -109,7 +109,7 @@ pub fn verify_client_join_proof(
         &bare,
         host_id,
         email,
-        did_api,
+        address_did,
         code_hash,
         workspace_binding,
         nonce,

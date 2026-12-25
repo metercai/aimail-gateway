@@ -4,8 +4,8 @@
 //! (`sig = HMAC-SHA256(key = key_hash, msg = signature_base)`). So anyone with DB read access
 //! (backup/read-only replica/logical export/SQL injection) can impersonate any key's signatures without brute force.
 //!
-//! This module turns "what is stored in the DB" into "usable only with the ServiceDID seal leaf":
-//!   seal_key      = ServiceDID derive_key("AIMail:<domain>:seal:v1")
+//! This module turns "what is stored in the DB" into "usable only with the ServiceID seal leaf":
+//!   seal_key      = ServiceID derive_key("AIMail:<domain>:seal:v1")
 //!   stored(key)   = "v1:" + base64( nonce(12) || AES-256-GCM(seal_key, sha256(raw_key)) )
 //!   legacy        = not prefixed with "v1:" => treated as a historical plaintext hash, used as-is
 //!
@@ -13,7 +13,7 @@
 //!  * **Wire protocol unchanged** => zero client changes: the client still computes sha256(raw_key) offline; the server, before verifying a signature,
 //!    first unseals the stored ciphertext back to sha256(raw_key).
 //!  * **Dual form coexistence** => the migration can be paused/rolled back anytime; there is no "half-migrated and the whole site returns 401" window.
-//!  * **One root**: startup passes the ServiceDID-derived seal leaf via [`init_key`].
+//!  * **One root**: startup passes the ServiceID-derived seal leaf via [`init_key`].
 //!    Seal is never derived from the admin API Bearer.
 //!  * **fail closed**: at startup, if the DB already holds sealed material but the seal leaf is unavailable => refuse to serve (see `ensure_loaded`).
 
@@ -88,7 +88,7 @@ pub fn signing_material(seal_key: Option<&[u8; 32]>, stored: &str) -> Result<Str
         return Ok(stored.to_string());
     }
     let key = seal_key.ok_or_else(|| {
-        "credential is sealed but no ServiceDID seal key is available to open it".to_string()
+        "credential is sealed but no ServiceID seal key is available to open it".to_string()
     })?;
     open(key, stored)
 }
@@ -99,7 +99,7 @@ static SEAL: OnceLock<[u8; 32]> = OnceLock::new();
 /// Load a pre-derived sealing key at startup.
 ///
 /// Used by Advanced/standalone where the Seal key is derived directly from the
-/// ServiceDID rather than from the admin Bearer key. The first call wins;
+/// ServiceID rather than from the admin Bearer key. The first call wins;
 /// repeat calls are harmless.
 pub fn init_key(seal_key: [u8; 32]) {
     let _ = SEAL.set(seal_key);
@@ -120,14 +120,14 @@ pub fn seal_if_loaded(plaintext: &str) -> Option<String> {
     SEAL.get().and_then(|k| seal(k, plaintext).ok())
 }
 
-/// For DB writes: seal when the seal leaf exists, otherwise keep the historical plaintext form and **warn** (degraded mode; production must provide the ServiceDID root).
+/// For DB writes: seal when the seal leaf exists, otherwise keep the historical plaintext form and **warn** (degraded mode; production must provide the ServiceID root).
 pub fn store_hash(raw_hash: &str) -> String {
     match seal_if_loaded(raw_hash) {
         Some(v) => v,
         None => {
             tracing::warn!(
                 operation = "credential_unsealed",
-                "ServiceDID seal key unavailable — storing credential hash unsealed (degraded mode)"
+                "ServiceID seal key unavailable — storing credential hash unsealed (degraded mode)"
             );
             raw_hash.to_string()
         }
@@ -143,8 +143,8 @@ pub fn signing_material_env(stored: &str) -> Result<String, String> {
 pub fn ensure_loaded(sealed_rows_exist: bool) -> Result<(), String> {
     if sealed_rows_exist && SEAL.get().is_none() {
         return Err(
-            "database contains sealed credential material but the ServiceDID seal key is unavailable \
-             (check the ServiceDID KeyVault) — refusing to start rather than failing every signature"
+            "database contains sealed credential material but the ServiceID seal key is unavailable \
+             (check the ServiceID KeyVault) — refusing to start rather than failing every signature"
                 .to_string(),
         );
     }
@@ -220,7 +220,7 @@ mod tests {
         let sealed = seal(&k(), "legacy").unwrap();
         let err = signing_material(None, &sealed).unwrap_err();
         assert!(
-            err.contains("no ServiceDID seal key"),
+            err.contains("no ServiceID seal key"),
             "must fail explicitly instead of being treated as plaintext: {err}"
         );
     }
