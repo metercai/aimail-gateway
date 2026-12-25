@@ -326,6 +326,7 @@ fn activation_host_binding_valid_until(
 }
 
 fn activation_host_binding_error(error: HostBindingError) -> (StatusCode, Json<ErrorResponse>) {
+    tracing::warn!(error = %error, "address HostBinding authority operation failed");
     let (status, code) = match &error {
         HostBindingError::SigningFailed(_) | HostBindingError::AuthorityRejected(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
