@@ -246,8 +246,7 @@ chain-owner 另行记录它们的 role/scope binding。Gateway 不再保存本�
 `operator_key`、`participant_did_key`、`service_id` 与 `service_did_key` 均为必填；
 交付 EmailBindingVC 还必须启用 `[host]`，以便 VC 携带 issuer Host proof；chain-anchor
 操作同样要求启用 `[host]`，因为 HostDID 签名的 trust-roots document 是 AnchorProof roots
-的唯一来源。`attestation_trust_root` 是可选项，仅用于平台管理员 Gateway Service
-HostBinding 注册的非 anchor authority proof。未显式配置 chain-anchor KeyVault 时，回退 KeyVault 位于
+的唯一来源，也用于平台管理员 Gateway Service HostBinding 注册的 authority proof。未显式配置 chain-anchor KeyVault 时，回退 KeyVault 位于
 `<storage>/service-identity-keys/`。生产环境所有身份、密码、store 与数据库路径都应使用
 绝对路径或持久卷。
 

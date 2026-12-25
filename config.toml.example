@@ -145,7 +145,6 @@ path = "/data"                            # data directory. DB → {path}/aimail
 service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web ServiceID
 # service_did_key = "service-did/..."     # #service verification-method key; required when enabled
 # vc_storage_path = "/data/gateway-chain-vc" # chain-sdk did-sdk unified store root (gateway does not store the VC body)
-# attestation_trust_root = "did:key:..."  # optional: chain-owner Service HostBinding authority
 #                                         # signer used only by platform-admin Gateway Service
 #                                         # Host enrollment (non-anchor authority proof).
 #                                         # AnchorProof verification and Host currentness use the

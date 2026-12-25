@@ -265,8 +265,8 @@ retired self-identity files. With `[chain_anchor]` enabled, all of `controller_d
 `operator_key`, `participant_did_key`, `service_id` and `service_did_key` are required;
 EmailBindingVC delivery additionally requires `[host]` enabled so the VC can carry its
 issuer Host proof. `[host]` is also required for chain-anchor operation because the signed
-Host trust-roots document supplies AnchorProof roots. `attestation_trust_root` is optional
-and only used by the platform-admin Gateway Service HostBinding enrollment path. Without an
+Host trust-roots document is the single chain-owner trust-root source for AnchorProof and
+Service HostBinding authority verification. Without an
 explicit chain-anchor vault the fallback keystore lives at
 `<storage>/service-identity-keys/`. Use absolute, persistent paths or volumes for
 all identity, password, store and database paths.

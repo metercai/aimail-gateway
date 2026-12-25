@@ -175,10 +175,9 @@ revoking an already-revoked record returns its existing status and `revoked_at`.
 `POST /api/v1/admin/host-identity/anchor` (platform-admin API key) enrolls the Gateway's own
 Host as its Gateway Service:
 
-1. Requires `[host]` loaded, `[chain_anchor].enabled` with a canonical bare `did:web`
-   `service_id`, and `[chain_anchor].attestation_trust_root` pinned to the chain-owner Service
-   HostBinding authority issuer. In the current build that issuer is chain-owner's G8
-   attestation signer key.
+1. Requires `[host]` loaded and `[chain_anchor].enabled` with a canonical bare `did:web`
+   `service_id`. The chain-owner Service HostBinding authority issuer must be one of the Host's
+   signed `host-trust-roots` signers.
 2. chain-sdk requests a Service HostBinding offer for the Gateway ServiceID and the current
    HostKeyBinding pin.
 3. The Gateway validates the proposed claims (issuer, subject service/service_id, target HostID,
@@ -235,10 +234,9 @@ verification method) in chain-owner for HostIdentityAnchor initial-authority val
   for the client Host's HostIdentityAnchor or its AddressWorkspaceBinding.
 - Currentness of the Gateway Host still follows the same HostIdentityAnchor/currentness model; no
   special exemption is created by running an authority endpoint.
-- GatewayService enrollment verifies the chain-owner Service HostBinding authority proof with
-  the optional `attestation_trust_root` (a non-anchor authority path); it does not independently
-  check chain-owner Host currentness beyond the proof envelopes. AnchorProof verification and
-  Host currentness use the signed Host trust-roots document, not this config value.
+- GatewayService enrollment verifies the chain-owner Service HostBinding authority proof
+  against the same signed Host trust-roots document used for AnchorProof verification; it does
+  not independently check chain-owner Host currentness beyond the proof envelopes.
 
 ## Current limits
 
