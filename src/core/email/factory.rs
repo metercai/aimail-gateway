@@ -705,18 +705,6 @@ impl MailFactories {
         self
     }
 
-    /// Attach a persistent Host generation pin store to the shared env factory.
-    #[must_use]
-    pub fn with_host_generation_pins(
-        mut self,
-        pins: std::sync::Arc<dyn chain_sdk::did_sdk::host::HostGenerationPinStore>,
-    ) -> Self {
-        if let Some(email) = std::sync::Arc::get_mut(&mut self.email) {
-            email.env_factory.set_host_generation_pins(pins);
-        }
-        self
-    }
-
     /// Apply M3 fresh-install mode to the shared env factory (server wiring).
     #[must_use]
     pub fn with_fresh_install(mut self, fresh: bool) -> Self {

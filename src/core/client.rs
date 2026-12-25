@@ -24,14 +24,10 @@ fn single_line(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A stable HostID is `host_` + 64 lowercase hex characters.
+/// A HostID is the Host's Ed25519 did:key (v8: HostID = HostDID).
 #[must_use]
 pub fn valid_host_id(value: &str) -> bool {
-    value.len() == 69
-        && value.starts_with("host_")
-        && value.as_bytes()[5..]
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    chain_sdk::did_sdk::host::validate_host_id_shape(value).is_ok()
 }
 
 /// A workspace binding is the 64-character lowercase hex `AddressWorkspaceBinding-v1` digest.
@@ -329,7 +325,7 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     const SEED: [u8; 32] = [7u8; 32];
-    const HOST_ID: &str = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const HOST_ID: &str = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
     const BINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn did() -> String {
@@ -426,7 +422,7 @@ mod tests {
         assert!(!verify_client_join_proof(
             "system-1",
             &client_id,
-            "host_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "did:key:z6Mkgmr1WYDU4oNiH4iTDXJCeKmyrVtwuGkGUphjygtfvGUH",
             "alice@test.local",
             "did:key:api",
             "codehash",

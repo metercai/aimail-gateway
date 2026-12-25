@@ -219,7 +219,6 @@ pub async fn send_email_core(
             })?;
         if claims.host_id != hkb.host_id
             || claims.initial_host_key_binding_hash != hkb.binding_hash()
-            || claims.initial_hkb_generation != hkb.generation
         {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -272,14 +271,12 @@ pub async fn send_email_core(
                         }),
                     )
                 })?;
-            let pins = env_factory.host_generation_pins();
             let status = chain_sdk::did_sdk::host::verify_current_active_host_identity(
                 &attested,
                 &nonce,
                 host.host_id(),
                 &trust_roots,
                 u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
-                pins.as_ref(),
             )
             .map_err(|error| {
                 (
@@ -290,9 +287,8 @@ pub async fn send_email_core(
                     }),
                 )
             })?;
-            if status.host_did != hkb.host_did
+            if status.host_id != hkb.host_id
                 || status.host_key_binding_hash != hkb.binding_hash()
-                || status.generation != hkb.generation
             {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -1893,7 +1889,7 @@ mod tests {
             health_extra: None,
         };
         let email = "alice@test.com";
-        let host = "host_1111111111111111111111111111111111111111111111111111111111111111";
+        let host = "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh";
         let digest = "a".repeat(64);
         db.insert_system_domain("d1", "sys1", email, None, None)
             .await
@@ -1978,7 +1974,7 @@ mod tests {
             health_extra: None,
         };
         let email = "alice@test.com";
-        let host = "host_1111111111111111111111111111111111111111111111111111111111111111";
+        let host = "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh";
         let digest = "a".repeat(64);
         db.insert_system_domain("d1", "sys1", email, None, None)
             .await

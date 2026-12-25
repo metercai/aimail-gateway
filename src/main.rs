@@ -102,7 +102,7 @@ async fn cmd_start(cli: &Cli) -> AppResult<()> {
         tracing::info!(
             operation = "host_identity_loaded",
             host_id = %authority.host_context().host_id(),
-            generation = authority.host_context().current_generation(),
+            host_key_binding_hash = %authority.host_context().current_host_key_binding().binding_hash(),
             mode = ?config.host.mode,
             address_authority = authority.address_issuer_did().is_some(),
             "Gateway Host identity loaded"

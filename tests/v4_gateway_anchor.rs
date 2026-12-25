@@ -104,7 +104,6 @@ async fn activation_host_binding_fields(
                 "code": code,
                 "host_id": host_id,
                 "initial_host_key_binding_hash": current.binding_hash(),
-                "initial_hkb_generation": current.generation,
             })
             .to_string(),
         ))
@@ -342,7 +341,6 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         participant_did_key: issuer_key.0.clone(),
         service_did_key: service_did_key.0.clone(),
         vc_storage_path: dir.path().join("gateway-vc"),
-        attestation_trust_root: Some(trust_root.clone()),
     };
     let host_home = dir.path().join("gateway-host");
     std::fs::create_dir_all(&host_home).unwrap();

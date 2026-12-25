@@ -26,7 +26,7 @@ gateway are not checked here; chain-owner and the authority-specific verifier re
 
 Response: `200 {"anchor_id": "...", "attested_anchor": {...}}` where `attested_anchor` is the
 chain-owner proof over the stored HostIdentityAnchor record. chain-owner stores that record with
-the top-level `profile: host.identity-anchor/v1` required by did-sdk's default AnchorVerifier claim
+the top-level `profile: host.identity-anchor/v2` required by did-sdk's default AnchorVerifier claim
 registry. The proof nonce is the authenticated chain-sdk write request nonce; callers should treat
 it as acceptance evidence, and still fetch fresh currentness for a current Host key decision.
 

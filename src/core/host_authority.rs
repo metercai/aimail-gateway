@@ -6,12 +6,15 @@
 //! opened from an explicit host home; first boot requires the explicit
 //! `[host].mode = "initialize"` mode.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use chain_sdk::did_sdk::host::{HostBindingAuthoritySigner, HostRef};
-use chain_sdk::did_sdk::{DidSdkConfig, DidSdkError, DidStore, StoreScope, TrustRootSource};
-use chain_sdk::{HostContext, HostRuntime};
+use chain_sdk::did_sdk::{AnchorProofRoots, DidSdkConfig, DidSdkError, DidStore, StoreScope, TrustRootSource};
+use chain_sdk::{
+    HostContext, HostRuntime, ServiceDidWebResolver, ServiceIdentityRegistry, ServiceRole,
+    ServiceSigner,
+};
 use serde::Serialize;
 
 use crate::core::config::{HostIdentityConfig, HostMode};
@@ -19,10 +22,17 @@ use crate::core::errors::{AppError, AppResult};
 use crate::core::service_identity::ServiceIdentity;
 
 /// A Gateway Service issuer key usable as the Address HostBinding authority.
+struct VerifiedServiceSigner {
+    signer: ServiceSigner,
+    registry: Arc<dyn ServiceIdentityRegistry>,
+    resolver: Arc<dyn ServiceDidWebResolver>,
+}
+
 #[derive(Clone)]
 pub struct AddressIssuerAuthority {
     service_identity: Arc<ServiceIdentity>,
     issuer_did: String,
+    verified_signer: Arc<OnceLock<VerifiedServiceSigner>>,
 }
 
 impl AddressIssuerAuthority {
@@ -38,7 +48,44 @@ impl AddressIssuerAuthority {
         Some(Self {
             service_identity,
             issuer_did,
+            verified_signer: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Install the credential/role-bound ServiceSigner for the issuer-mail method.
+    ///
+    /// Production calls this once the chain-sdk anchor source and Host trust-roots document are
+    /// available. From then on every authority signature validates the live registry role
+    /// binding and did:web method inside `ServiceSigner::sign`.
+    pub fn install_verified_service_signer(
+        &self,
+        registry: Arc<dyn ServiceIdentityRegistry>,
+        resolver: Arc<dyn ServiceDidWebResolver>,
+        trust_roots: AnchorProofRoots,
+    ) -> Result<(), AppError> {
+        let (key_id, verification_method) = match (
+            self.service_identity.issuer_key.as_ref(),
+            self.service_identity.issuer_verification_method.as_ref(),
+        ) {
+            (Some(key_id), Some(verification_method)) => (key_id.clone(), verification_method.clone()),
+            _ => return Ok(()),
+        };
+        let signer = ServiceSigner::new(
+            self.service_identity.service_id.clone(),
+            key_id,
+            verification_method,
+            ServiceRole::Issuer,
+            Some("mail".into()),
+        )
+        .map_err(|error| AppError::Config(format!("ServiceSigner: {error}")))?
+        .with_trust_roots(trust_roots);
+        self.verified_signer
+            .set(VerifiedServiceSigner {
+                signer,
+                registry,
+                resolver,
+            })
+            .map_err(|_| AppError::Config("ServiceSigner already installed".into()))
     }
 
     /// Issuer `did:key` used in HostBinding claims and the authority proof.
@@ -55,6 +102,19 @@ impl HostBindingAuthoritySigner for AddressIssuerAuthority {
     }
 
     async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, DidSdkError> {
+        if let Some(installed) = self.verified_signer.get() {
+            let signature = installed
+                .signer
+                .sign(
+                    self.service_identity.vault.as_ref(),
+                    installed.registry.as_ref(),
+                    installed.resolver.as_ref(),
+                    claims_input,
+                )
+                .await
+                .map_err(|error| DidSdkError::SigningFailed(error.to_string()))?;
+            return Ok(signature.0);
+        }
         self.service_identity
             .sign_issuer(claims_input)
             .await
@@ -169,6 +229,19 @@ impl HostAuthority {
     #[must_use]
     pub fn address_issuer(&self) -> Option<&AddressIssuerAuthority> {
         self.address_issuer.as_ref()
+    }
+
+    /// Install the chain-owner-validated ServiceSigner into this Gateway's address authority.
+    pub fn install_verified_service_signer(
+        &self,
+        registry: Arc<dyn ServiceIdentityRegistry>,
+        resolver: Arc<dyn ServiceDidWebResolver>,
+        trust_roots: AnchorProofRoots,
+    ) -> Result<(), AppError> {
+        if let Some(issuer) = &self.address_issuer {
+            issuer.install_verified_service_signer(registry, resolver, trust_roots)?;
+        }
+        Ok(())
     }
 
     /// Issuer `did:key` for Address HostBindings, when available.

@@ -4902,7 +4902,7 @@ mod tests {
     use super::*;
 
     pub(crate) const TEST_HOST: &str =
-        "host_1111111111111111111111111111111111111111111111111111111111111111";
+        "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
 
     // ─── P3-8: domain response meta enrichment ───
 
@@ -7384,7 +7384,7 @@ mod tests {
             "client-a",
             email,
             "sysA",
-            "host_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "did:key:z6MkhQ9TneXAmiZkCMegvp2ZNxAzbhnLFCjpTqCrvXxYRmJf",
             &"a".repeat(64),
             None,
             false,
@@ -7754,7 +7754,7 @@ mod workspace_binding_enforcement_tests {
     };
     use std::sync::Arc;
 
-    const HOST: &str = "host_1111111111111111111111111111111111111111111111111111111111111111";
+    const HOST: &str = "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh";
     const VALID_DID_KEY: &str = "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S";
 
     fn temp_db() -> Database {
@@ -7785,28 +7785,23 @@ mod workspace_binding_enforcement_tests {
             valid_until: None,
             binding_state: HostBindingState::Active,
             initial_host_key_binding_hash: hash.clone(),
-            initial_hkb_generation: 1,
             issuer_host: HostRef {
                 host_id: TEST_HOST.into(),
-                host_did: VALID_DID_KEY.into(),
                 host_key_binding_hash: hash.clone(),
-                generation: 1,
             },
         };
         let proof = HostExecutionProof {
-            profile: "host.execution-proof/v1".into(),
+            profile: "host.execution-proof/v2".into(),
             purpose: "host.principal-binding.issue".into(),
             payload_hash: hash.clone(),
             host_id: TEST_HOST.into(),
-            host_did: VALID_DID_KEY.into(),
             host_key_binding_hash: hash,
-            generation: 1,
             issued_at: 100,
             nonce: "0".repeat(64),
             signature: vec![0u8; 64],
         };
         PrincipalHostBinding {
-            profile: "host.principal-binding/v1".into(),
+            profile: "host.principal-binding/v2".into(),
             claims,
             authority_proof: HostBindingAuthorityProof {
                 scheme: "test".into(),
@@ -7934,7 +7929,7 @@ mod workspace_binding_enforcement_tests {
             "as-1",
             "a@example.com",
             "shared_addr_1",
-            "host_2222222222222222222222222222222222222222222222222222222222222222",
+            "did:key:z6MkpzDzXiYbJ5fQ4j5fayNxyd8KZ7cQPB5KoAsV4hgANd9e",
         )
         .await
         .unwrap();
@@ -8230,7 +8225,6 @@ mod workspace_binding_enforcement_tests {
             service_id: &str,
             host_id: &str,
             initial_host_key_binding_hash: &str,
-            initial_hkb_generation: u64,
         ) -> Result<HostBindingClaims, chain_sdk::ChainSdkError> {
             Ok(HostBindingClaims {
                 issuer: self.authority_issuer_did.clone(),
@@ -8244,7 +8238,6 @@ mod workspace_binding_enforcement_tests {
                 valid_until: None,
                 binding_state: HostBindingState::Active,
                 initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
-                initial_hkb_generation,
                 issuer_host: self.authority_host.host_ref(),
             })
         }
@@ -8294,34 +8287,25 @@ mod workspace_binding_enforcement_tests {
         let hash = format!("blake2b:{}", "0".repeat(64));
         serde_json::json!({
             "claim": {
-                "profile": "host.identity-anchor/v1",
+                "profile": "host.identity-anchor/v2",
                 "host_key_binding": {
-                    "profile": "host.key-binding/v1",
+                    "profile": "host.key-binding/v2",
                     "host_id": host_id,
-                    "host_did": "did:key:test",
-                    "generation": 1,
-                    "previous_binding_id": null,
-                    "previous_host_did": null,
                     "issued_at": 100,
                     "valid_from": 100,
                     "valid_until": null,
-                    "key_nonce": nonce,
                     "host_root_scheme": 1,
                     "host_fingerprint_provider": "test.provider",
-                    "signature": [],
-                    "rotation_signature": null
+                    "signature": []
                 },
-                "previous_anchor_id": null,
                 "initial_authority_host_bindings": []
             },
             "host_proof": {
-                "profile": "host.execution-proof/v1",
+                "profile": "host.execution-proof/v2",
                 "purpose": "host.identity-anchor",
                 "payload_hash": hash,
                 "host_id": host_id,
-                "host_did": "did:key:test",
                 "host_key_binding_hash": hash,
-                "generation": 1,
                 "issued_at": 100,
                 "nonce": nonce,
                 "signature": []
@@ -8335,11 +8319,9 @@ mod workspace_binding_enforcement_tests {
     ) -> chain_sdk::AttestedHostIdentityStatus {
         serde_json::from_value(serde_json::json!({
             "status_json": serde_json::json!({
-                "profile": "host.identity-status/v1",
+                "profile": "host.identity-status/v2",
                 "host_id": host_id,
-                "host_did": "did:key:test",
                 "host_key_binding_hash": "blake2b:test",
-                "generation": 1,
                 "current_anchor_id": "anchor:host",
                 "status": "active",
                 "issued_at": 100,
@@ -8415,7 +8397,7 @@ mod workspace_binding_enforcement_tests {
         .await
         .unwrap();
 
-        let other_host = format!("host_{}", "2".repeat(64));
+        let other_host = "did:key:z6MkpzDzXiYbJ5fQ4j5fayNxyd8KZ7cQPB5KoAsV4hgANd9e";
         let unauthorized = host_identity_anchor_body(&other_host);
         let (status, body) = signed_post(
             router.clone(),
@@ -8793,12 +8775,10 @@ mod workspace_binding_enforcement_tests {
         let offer_body = serde_json::json!({
             "host_id": &client_host_id,
             "initial_host_key_binding_hash": client.current_host_key_binding().binding_hash(),
-            "initial_hkb_generation": client.current_generation(),
         });
         let wrong_offer = serde_json::json!({
             "host_id": HOST,
             "initial_host_key_binding_hash": client.current_host_key_binding().binding_hash(),
-            "initial_hkb_generation": client.current_generation(),
         });
         let (status, body) = signed_post(
             router.clone(),
@@ -8946,7 +8926,7 @@ mod workspace_binding_enforcement_tests {
         let target_host_id = target_authority.host_context().host_id().to_string();
         let (authority_host, authority_dir) =
             crate::core::host_authority::test_support::host_context().await;
-        let authority_seed = [0x7a; 32];
+        let authority_seed = [0x62; 32];
         let signing = chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(
             &authority_seed,
         );
@@ -8966,7 +8946,6 @@ mod workspace_binding_enforcement_tests {
         state.anchor_client = Some(source.clone());
         state.config.chain_anchor.enabled = true;
         state.config.chain_anchor.service_id = "did:web:gateway.example.com".into();
-        state.config.chain_anchor.attestation_trust_root = Some(authority_issuer_did);
 
         let platform_key = "gatewayenrollplat001";
         let scopes = vec!["platform".to_string()];
@@ -9054,12 +9033,9 @@ mod workspace_binding_enforcement_tests {
             valid_until: None,
             binding_state: HostBindingState::Active,
             initial_host_key_binding_hash: hkb.binding_hash(),
-            initial_hkb_generation: hkb.generation,
             issuer_host: HostRef {
                 host_id: hkb.host_id.clone(),
-                host_did: hkb.host_did.clone(),
                 host_key_binding_hash: hkb.binding_hash(),
-                generation: hkb.generation,
             },
         })
         .unwrap();
@@ -9105,12 +9081,9 @@ mod workspace_binding_enforcement_tests {
             valid_until: None,
             binding_state: HostBindingState::Active,
             initial_host_key_binding_hash: format!("blake2b:{}", "f".repeat(64)),
-            initial_hkb_generation: hkb.generation,
             issuer_host: HostRef {
                 host_id: hkb.host_id.clone(),
-                host_did: hkb.host_did.clone(),
                 host_key_binding_hash: hkb.binding_hash(),
-                generation: hkb.generation,
             },
         };
         stale.initial_host_key_binding_hash = format!("blake2b:{}", "f".repeat(64));
@@ -9156,12 +9129,9 @@ mod workspace_binding_enforcement_tests {
             valid_until: None,
             binding_state: HostBindingState::Active,
             initial_host_key_binding_hash: hkb.binding_hash(),
-            initial_hkb_generation: hkb.generation,
             issuer_host: HostRef {
                 host_id: hkb.host_id.clone(),
-                host_did: hkb.host_did.clone(),
                 host_key_binding_hash: hkb.binding_hash(),
-                generation: hkb.generation,
             },
         })
         .unwrap();
@@ -9192,7 +9162,6 @@ mod workspace_binding_enforcement_tests {
             .unwrap()
             .unwrap();
         state.config.chain_anchor.enabled = true;
-        state.config.chain_anchor.attestation_trust_root = Some(VALID_DID_KEY.to_string());
         let source = Arc::new(HostIdentityProxySource {
             registration: host_identity_anchor_registration("anchor:host", "write-nonce"),
             status: attested_host_identity_status(&hkb.host_id, "stub-nonce"),
@@ -9208,7 +9177,7 @@ mod workspace_binding_enforcement_tests {
     async fn address_host_bindings_survive_database_backup_restore() {
         let (db, state, _rx, dir) = probe_fixture("address-hostbinding-backup").await;
         let email = "backup@x.test";
-        let host_id = format!("host_{}", "7".repeat(64));
+        let host_id = "did:key:z6MkiYzaRWHNDFhHMPtedraaJCCAyfx7gPFmNqnWuaa3rWqK";
         db.commit_address_workspace_binding(
             "as-backup",
             email,

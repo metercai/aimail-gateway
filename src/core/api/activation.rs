@@ -349,7 +349,6 @@ async fn activation_address_host_binding_offer(
     email: &str,
     host_id: &str,
     initial_host_key_binding_hash: &str,
-    initial_hkb_generation: u64,
 ) -> Result<serde_json::Value, String> {
     let host_authority = state
         .factories
@@ -386,7 +385,6 @@ async fn activation_address_host_binding_offer(
         valid_until,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
-        initial_hkb_generation,
         issuer_host: host_authority.host_ref(),
     };
     claims.validate().map_err(|error| error.to_string())?;
@@ -606,13 +604,8 @@ pub async fn preflight_activation_code_handler(
             .unwrap_or("")
             .trim()
             .to_string();
-        let initial_hkb_generation = body
-            .get("initial_hkb_generation")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
         let host_binding_requested = body.get("host_id").is_some()
-            || body.get("initial_host_key_binding_hash").is_some()
-            || body.get("initial_hkb_generation").is_some();
+            || body.get("initial_host_key_binding_hash").is_some();
         if host_binding_requested {
             let email = email.trim().to_ascii_lowercase();
             match activation_address_host_binding_offer(
@@ -620,7 +613,6 @@ pub async fn preflight_activation_code_handler(
                 &email,
                 &host_id,
                 &initial_host_key_binding_hash,
-                initial_hkb_generation,
             )
             .await
             {
@@ -2410,7 +2402,7 @@ mod tests {
     async fn activation_v2_state_machine_conflict_and_mapping_versions() {
         let (db, state, _rx) = activation_http_state("v2-sm").await;
         let email = "alice@test.com";
-        let host_id = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let host_id = "did:key:z6MksSnJzxEVDnVfZmoL7wWxpvk9PaMeSxrXkUq4oVb5sVNx";
         let digest_a = "a".repeat(64);
         let digest_b = "b".repeat(64);
         db.upsert_domain_addr_meta(email, "sys-test", Some("manager@example.com"), None, None)
@@ -2622,8 +2614,8 @@ mod tests {
     async fn release_v2_checks_membership_and_binding_and_is_idempotent() {
         let (db, state, _rx) = activation_http_state("release").await;
         let email = "rel@test.com";
-        let host_id = "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let other_host = "host_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let host_id = "did:key:z6MksSnJzxEVDnVfZmoL7wWxpvk9PaMeSxrXkUq4oVb5sVNx";
+        let other_host = "did:key:z6Mkgmr1WYDU4oNiH4iTDXJCeKmyrVtwuGkGUphjygtfvGUH";
         let digest = "c".repeat(64);
         let (client_did, client_bare, signing) = join_client([0x51; 32]);
         db.insert_system_domain("d-rel", "sys-test", email, None, None)

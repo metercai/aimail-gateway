@@ -3326,7 +3326,7 @@ mod tests {
                 "client-sse",
                 "agent@test.com",
                 "sys1",
-                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh",
                 &"a".repeat(64),
                 None,
                 false,
@@ -3569,7 +3569,7 @@ mod tests {
                 "client-gate",
                 email,
                 "sys1",
-                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh",
                 &"a".repeat(64),
                 None,
                 false,
@@ -3592,7 +3592,7 @@ mod tests {
                 "client-gate",
                 email,
                 "sys1",
-                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh",
                 &"a".repeat(64),
                 None,
                 false,
@@ -3604,7 +3604,7 @@ mod tests {
             .release_address_workspace_binding(
                 "client-gate",
                 email,
-                "host_1111111111111111111111111111111111111111111111111111111111111111",
+                "did:key:z6MkwBPw6zorW3GwZCja1QizpA5fXoAPp2u3EF2DQdNfe1Hh",
                 &"a".repeat(64),
             )
             .await

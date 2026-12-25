@@ -68,10 +68,6 @@ pub struct HostIdentityConfig {
     /// Development default is false; production should enable it.
     #[serde(default)]
     pub require_address_host_binding: bool,
-    /// Optional persistent chain-owner Host generation pin file. When empty and
-    /// `[host].enabled`, defaults to `<home>/host-generation-pins.json`.
-    #[serde(default)]
-    pub generation_pin_path: PathBuf,
     /// Dedicated JSON array of chain-owner AnchorProof trust-root signer `did:key`s
     /// for the Host's first initialization (`mode = "initialize"`). When set, did-sdk
     /// reads exactly this file and never falls back to its compiled bundle; a read,
@@ -168,10 +164,6 @@ pub struct ChainAnchorConfig {
     pub service_did_key: String,
     /// chain-sdk did-ddk unified store root (also used by the issue-only EmailBindingVC did-sdk).
     pub vc_storage_path: PathBuf,
-    /// Optional pinned chain-owner Service HostBinding authority signer (`did:key`) used by
-    /// Gateway Host enrollment's non-anchor authority proof. AnchorProof verification and Host
-    /// currentness use the Gateway Host's signed trust-roots document.
-    pub attestation_trust_root: Option<String>,
 }
 
 impl Default for ChainAnchorConfig {
@@ -191,7 +183,6 @@ impl Default for ChainAnchorConfig {
             participant_did_key: String::new(),
             service_did_key: String::new(),
             vc_storage_path: PathBuf::from("./aimail-gateway-chain-vc"),
-            attestation_trust_root: None,
         }
     }
 }

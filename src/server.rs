@@ -181,6 +181,23 @@ impl Server {
                 .map(|authority| authority.host_context()),
         )
         .await?;
+        if let (Some(authority), Some(client)) = (&host_authority, &anchor_client) {
+            if let Some(registry) = client.service_identity_registry() {
+                let trust_roots = authority.host_context().trust_roots().await.map_err(|error| {
+                    aimail_base::core::errors::AppError::Config(format!(
+                        "read Gateway Host trust roots for ServiceSigner: {error}"
+                    ))
+                })?;
+                let resolver = Arc::new(chain_sdk::ChainDidWebResolver::new().map_err(
+                    |error| {
+                        aimail_base::core::errors::AppError::Config(format!(
+                            "build did:web resolver for ServiceSigner: {error}"
+                        ))
+                    },
+                )?);
+                authority.install_verified_service_signer(registry, resolver, trust_roots)?;
+            }
+        }
         let mut factories =
             aimail_base::core::email::factory::MailFactories::new_with_signature_auth(
                 db_arc.clone(),
@@ -195,20 +212,6 @@ impl Server {
         }
         if let Some(authority) = host_authority {
             factories = factories.with_host_authority(authority);
-        }
-        let generation_pin_path = if config.host.generation_pin_path.as_os_str().is_empty() {
-            if config.host.enabled {
-                config.host.home.join("host-generation-pins.json")
-            } else {
-                std::path::PathBuf::new()
-            }
-        } else {
-            config.host.generation_pin_path.clone()
-        };
-        if !generation_pin_path.as_os_str().is_empty() {
-            factories = factories.with_host_generation_pins(Arc::new(
-                chain_sdk::did_sdk::host::FileHostGenerationPinStore::new(generation_pin_path),
-            ));
         }
         factories = factories.with_fresh_install(config.m3.fresh_install);
         let extensions = Arc::new(aimail_base::core::strategy::ExtensionProviders::base());

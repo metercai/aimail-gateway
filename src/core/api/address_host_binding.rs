@@ -52,14 +52,13 @@ pub(crate) async fn verify_address_host_binding_current(
     let hkb = host.current_host_key_binding();
     if claims.host_id != hkb.host_id
         || claims.initial_host_key_binding_hash != hkb.binding_hash()
-        || claims.initial_hkb_generation != hkb.generation
     {
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
                 error: "address_host_binding_host_not_current".to_string(),
                 detail: Some(
-                    "Address HostBinding is not current for this Gateway Host key; re-enroll the address binding after a HostDID rotation"
+                    "Address HostBinding is not current for this Gateway Host key; re-enroll the address binding"
                         .to_string(),
                 ),
             }),
@@ -102,14 +101,12 @@ pub(crate) async fn verify_address_host_binding_current(
                     }),
                 )
             })?;
-        let pins = state.factories.email.env_factory.host_generation_pins();
         let status = chain_sdk::did_sdk::host::verify_current_active_host_identity(
             &attested,
             &nonce,
             host.host_id(),
             &trust_roots,
             u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
-            pins.as_ref(),
         )
         .map_err(|error| {
             (
@@ -120,9 +117,8 @@ pub(crate) async fn verify_address_host_binding_current(
                 }),
             )
         })?;
-        if status.host_did != hkb.host_did
+        if status.host_id != hkb.host_id
             || status.host_key_binding_hash != hkb.binding_hash()
-            || status.generation != hkb.generation
         {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -148,10 +144,8 @@ pub(crate) const ADDRESS_HOST_BINDING_OFFER_MAX_AGE_SECS: u64 = 600;
 pub struct AddressHostBindingOfferRequest {
     /// Bound HostID; must match the active AddressWorkspaceBinding.
     pub host_id: String,
-    /// Current HostKeyBinding hash to pin initially.
+    /// Current HostKeyBinding hash to pin.
     pub initial_host_key_binding_hash: String,
-    /// Current HostKeyBinding generation.
-    pub initial_hkb_generation: u64,
 }
 
 /// Proposed Address HostBinding claims for the bound Host to accept and submit.
@@ -373,7 +367,6 @@ pub async fn offer_address_host_binding(
         valid_until,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: request.initial_host_key_binding_hash,
-        initial_hkb_generation: request.initial_hkb_generation,
         issuer_host: authority.host_ref(),
     };
     claims.validate().map_err(map_host_binding_error)?;

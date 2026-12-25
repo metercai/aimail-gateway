@@ -19,7 +19,8 @@ use chain_sdk::{
     AnchorSummary, AnchorType, AttestedAnchor, AttestedHostIdentityStatus, ChainSdk,
     ChainSdkConfig, ChainSdkError, ChainSdkMode, DidConfig, HostBindingClaims, HostContext,
     HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration, KeyVaultConfig,
-    KeyVaultKeys, ParticipantConfig, PrincipalHostBinding, SdkRole, VerifiableCredential,
+    KeyVaultKeys, ParticipantConfig, PrincipalHostBinding, SdkRole, ServiceIdentityRegistry,
+    VerifiableCredential,
 };
 
 /// Anchor read source used by the gateway's `/api/v1/did/anchor/:id` entry point.
@@ -66,6 +67,11 @@ pub trait AnchorSource: Send + Sync {
     /// An empty set fails closed at Anchor verification time.
     fn anchor_proof_roots(&self) -> AnchorProofRoots {
         AnchorProofRoots::new()
+    }
+
+    /// Chain-owner ServiceIdentity registry for ServiceSigner, when this source can provide one.
+    fn service_identity_registry(&self) -> Option<Arc<dyn ServiceIdentityRegistry>> {
+        None
     }
 
     /// Revoke an anchor as the configured Issuer participant.
@@ -119,7 +125,6 @@ pub trait AnchorSource: Send + Sync {
         _service_id: &str,
         _host_id: &str,
         _initial_host_key_binding_hash: &str,
-        _initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainSdkError> {
         Err(ChainSdkError::Unsupported(
             "offer_service_host_binding".into(),
@@ -263,8 +268,10 @@ pub async fn from_config(
         anchor_proof_roots.clone(),
         Some(host_context.clone()),
     );
+    let service_registry: Arc<dyn ServiceIdentityRegistry> = sdk.clone();
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
+        service_registry,
         anchor_proof_roots,
         config.service_id.clone(),
         Some(service_verification_method),
@@ -304,6 +311,7 @@ fn resolve_keystore_password(
 /// Chain-sdk backed anchor source.
 pub struct ChainSdkAnchorClient {
     sdk: Arc<dyn ChainSdk>,
+    service_registry: Arc<dyn ServiceIdentityRegistry>,
     anchor_proof_roots: AnchorProofRoots,
     service_id: String,
     service_verification_method: Option<String>,
@@ -332,6 +340,7 @@ impl ChainSdkAnchorClient {
     #[must_use]
     pub fn new(
         sdk: Arc<dyn ChainSdk>,
+        service_registry: Arc<dyn ServiceIdentityRegistry>,
         anchor_proof_roots: AnchorProofRoots,
         service_id: String,
         service_verification_method: Option<String>,
@@ -340,6 +349,7 @@ impl ChainSdkAnchorClient {
     ) -> Self {
         Self {
             sdk,
+            service_registry,
             anchor_proof_roots,
             service_id,
             service_verification_method,
@@ -371,6 +381,10 @@ impl AnchorSource for ChainSdkAnchorClient {
 
     fn anchor_proof_roots(&self) -> AnchorProofRoots {
         self.anchor_proof_roots.clone()
+    }
+
+    fn service_identity_registry(&self) -> Option<Arc<dyn ServiceIdentityRegistry>> {
+        Some(self.service_registry.clone())
     }
 
     async fn create_anchor(
@@ -469,15 +483,9 @@ impl AnchorSource for ChainSdkAnchorClient {
         service_id: &str,
         host_id: &str,
         initial_host_key_binding_hash: &str,
-        initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainSdkError> {
         self.sdk
-            .offer_service_host_binding(
-                service_id,
-                host_id,
-                initial_host_key_binding_hash,
-                initial_hkb_generation,
-            )
+            .offer_service_host_binding(service_id, host_id, initial_host_key_binding_hash)
             .await
     }
 
@@ -663,7 +671,7 @@ pub(crate) mod test_support {
     use chain_sdk::did_sdk::host::{HostExecutionProof, HostRef, HOST_EXECUTION_PROOF_PROFILE};
 
     pub(crate) const TEST_HOST_ID: &str =
-        "host_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        "did:key:z6MksSnJzxEVDnVfZmoL7wWxpvk9PaMeSxrXkUq4oVb5sVNx";
     pub(crate) const ANCHOR_PROOF_SEED: [u8; 32] = [0x5a; 32];
     pub(crate) const HOST_SEED: [u8; 32] = [0x6b; 32];
 
@@ -706,13 +714,8 @@ pub(crate) mod test_support {
         }
         record.profile = Some(profile.to_string());
         let host_ref = HostRef {
-            host_id: record
-                .subject_host
-                .clone()
-                .unwrap_or_else(|| TEST_HOST_ID.to_string()),
-            host_did: did_from_seed(&HOST_SEED),
+            host_id: did_from_seed(&HOST_SEED),
             host_key_binding_hash: format!("blake2b:{}", "0".repeat(64)),
-            generation: 1,
         };
         record.issuer_host = Some(host_ref.clone());
         let claims = AnchorHostEvidenceClaims::from_record(record).unwrap();
@@ -722,9 +725,7 @@ pub(crate) mod test_support {
             purpose: purpose.into(),
             payload_hash: aimail_protocol::anchor::payload_hash(&input),
             host_id: host_ref.host_id,
-            host_did: host_ref.host_did,
             host_key_binding_hash: host_ref.host_key_binding_hash,
-            generation: host_ref.generation,
             issued_at: 1,
             nonce: "0".repeat(64),
             signature: vec![0u8; 64],

@@ -15,6 +15,7 @@ use axum::Json;
 use chain_sdk::did_sdk::host::{
     accept_principal_host_binding, HostBindingAuthorityVerifier, HostBindingError, HostBindingState,
 };
+use chain_sdk::did_sdk::AnchorProofRoots;
 use chain_sdk::{
     ChainSdkError, HostBindingClaims, HostIdentityAnchor, HostIdentityAnchorRegistration,
     PrincipalHostBinding,
@@ -87,9 +88,6 @@ async fn ensure_initial_address_host_bindings_active(
     state: &HttpState,
     anchor: &HostIdentityAnchor,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if anchor.claim.previous_anchor_id.is_some() {
-        return Ok(());
-    }
     let now = Utc::now().timestamp();
     for binding in &anchor.claim.initial_authority_host_bindings {
         if binding.claims.subject_kind != "address" {
@@ -268,7 +266,7 @@ pub struct GatewayHostIdentityEnrollment {
 }
 
 struct ExpectedChainOwnerServiceAuthority {
-    issuer_did: String,
+    trust_roots: AnchorProofRoots,
 }
 
 #[async_trait]
@@ -278,9 +276,9 @@ impl HostBindingAuthorityVerifier for ExpectedChainOwnerServiceAuthority {
         binding: &PrincipalHostBinding,
         claims_input: &[u8],
     ) -> Result<(), HostBindingError> {
-        if binding.claims.issuer != self.issuer_did {
+        if !self.trust_roots.contains(&binding.claims.issuer) {
             return Err(HostBindingError::AuthorityRejected(
-                "issuer is not the configured chain-owner Service HostBinding authority".into(),
+                "issuer is not a trusted chain-owner HostBinding authority".into(),
             ));
         }
         binding.verify_did_key_authority_signature(claims_input)
@@ -297,11 +295,10 @@ fn map_gateway_host_binding_error(error: HostBindingError) -> (StatusCode, Json<
 
 fn validate_service_host_binding_offer(
     claims: &HostBindingClaims,
-    expected_issuer: &str,
+    trust_roots: &AnchorProofRoots,
     expected_service_id: &str,
     expected_host_id: &str,
     expected_initial_hash: &str,
-    expected_initial_generation: u64,
     now: u64,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let invalid = |detail: &str| {
@@ -311,9 +308,9 @@ fn validate_service_host_binding_offer(
             detail,
         )
     };
-    if claims.issuer != expected_issuer {
+    if !trust_roots.contains(&claims.issuer) {
         return Err(invalid(
-            "offer issuer is not the configured chain-owner Service authority",
+            "offer issuer is not a trusted chain-owner HostBinding authority",
         ));
     }
     if claims.subject_kind != "service" {
@@ -327,9 +324,7 @@ fn validate_service_host_binding_offer(
     if claims.host_id != expected_host_id {
         return Err(invalid("offer host_id does not match this Gateway Host"));
     }
-    if claims.initial_host_key_binding_hash != expected_initial_hash
-        || claims.initial_hkb_generation != expected_initial_generation
-    {
+    if claims.initial_host_key_binding_hash != expected_initial_hash {
         return Err(invalid(
             "offer initial HostKeyBinding pin does not match the current Host key",
         ));
@@ -397,46 +392,31 @@ pub async fn enroll_gateway_host_identity(
             "Gateway ServiceID is not configured",
         ));
     };
-    let Some(expected_issuer) = state
-        .config
-        .chain_anchor
-        .attestation_trust_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chain_owner_authority_unavailable",
-            "chain_anchor.attestation_trust_root must pin the chain-owner Service HostBinding authority",
-        ));
-    };
     let host = authority.host_context();
+    let trust_roots = host.trust_roots().await.map_err(|error| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "host_trust_roots_unavailable",
+            format!("read the Gateway Host trust roots: {error}"),
+        )
+    })?;
     let hkb = host.current_host_key_binding();
     let claims = client
-        .offer_service_host_binding(
-            service_id,
-            &hkb.host_id,
-            &hkb.binding_hash(),
-            hkb.generation,
-        )
+        .offer_service_host_binding(service_id, &hkb.host_id, &hkb.binding_hash())
         .await
         .map_err(map_host_identity_error)?;
     let now = Utc::now().timestamp().max(0) as u64;
     validate_service_host_binding_offer(
         &claims,
-        expected_issuer,
+        &trust_roots,
         service_id,
         &hkb.host_id,
         &hkb.binding_hash(),
-        hkb.generation,
         now,
     )?;
     let host_acceptance =
         accept_principal_host_binding(host, &claims).map_err(map_gateway_host_binding_error)?;
-    if host_acceptance.host_key_binding_hash != claims.initial_host_key_binding_hash
-        || host_acceptance.generation != claims.initial_hkb_generation
-    {
+    if host_acceptance.host_key_binding_hash != claims.initial_host_key_binding_hash {
         return Err(api_error(
             StatusCode::CONFLICT,
             "host_key_binding_changed",
@@ -461,9 +441,7 @@ pub async fn enroll_gateway_host_identity(
             "HostBinding acceptance does not match the fixed initial HostKeyBinding",
         ));
     }
-    let verifier = ExpectedChainOwnerServiceAuthority {
-        issuer_did: expected_issuer.to_string(),
-    };
+    let verifier = ExpectedChainOwnerServiceAuthority { trust_roots };
     binding.verify_claims(&verifier).await.map_err(|error| {
         api_error(
             StatusCode::BAD_GATEWAY,
