@@ -627,7 +627,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.7.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#7620079ff83c2300f70511d13c5df7303f8295c0"
+source = "git+https://github.com/metercai/chain-sdk?branch=main#683f645c7cd0d32ce4aaf0b6f1884547acc0043d"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -1136,7 +1136,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2748,7 +2748,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3150,10 +3150,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
