@@ -8397,7 +8397,7 @@ mod workspace_binding_enforcement_tests {
         .unwrap();
 
         let other_host = "did:key:z6MkpzDzXiYbJ5fQ4j5fayNxyd8KZ7cQPB5KoAsV4hgANd9e";
-        let unauthorized = host_identity_anchor_body(&other_host);
+        let unauthorized = host_identity_anchor_body(other_host);
         let (status, body) = signed_post(
             router.clone(),
             raw_key,
@@ -9181,7 +9181,7 @@ mod workspace_binding_enforcement_tests {
             "as-backup",
             email,
             "sys-backup",
-            &host_id,
+            host_id,
             &"d".repeat(64),
             None,
             false,
@@ -9191,7 +9191,7 @@ mod workspace_binding_enforcement_tests {
         db.commit_address_host_binding(
             &format!("blake2b:{}", "e".repeat(64)),
             email,
-            &host_id,
+            host_id,
             VALID_DID_KEY,
             "{}",
             None,
