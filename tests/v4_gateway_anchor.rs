@@ -305,6 +305,7 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         SERVICE_ID.into(),
         ServiceIdentity {
             service_id: SERVICE_ID.into(),
+            service_name: None,
             service_kind: ServiceKind::BaseGateway,
             role_bindings: vec![ServiceRoleBinding {
                 verification_method: format!("{SERVICE_ID}#issuer-mail"),

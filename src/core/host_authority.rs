@@ -64,6 +64,7 @@ impl AddressIssuerAuthority {
         registry: Arc<dyn ServiceIdentityRegistry>,
         resolver: Arc<dyn ServiceDidWebResolver>,
         trust_roots: AnchorProofRoots,
+        host_ref: chain_sdk::HostRef,
     ) -> Result<(), AppError> {
         let (key_id, verification_method) = match (
             self.service_identity.issuer_key.as_ref(),
@@ -89,7 +90,8 @@ impl AddressIssuerAuthority {
         .map_err(|error| AppError::Config(format!("ServiceSigner: {error}")))?
         .with_trust_roots(trust_roots)
         .with_expected_authority(authority)
-        .with_min_epoch(1);
+        .with_min_epoch(1)
+        .with_host_ref(host_ref);
         self.verified_signer
             .set(VerifiedServiceSigner {
                 signer,
@@ -260,7 +262,12 @@ impl HostAuthority {
         trust_roots: AnchorProofRoots,
     ) -> Result<(), AppError> {
         if let Some(issuer) = &self.address_issuer {
-            issuer.install_verified_service_signer(registry, resolver, trust_roots)?;
+            issuer.install_verified_service_signer(
+                registry,
+                resolver,
+                trust_roots,
+                self.host_ref(),
+            )?;
         }
         Ok(())
     }
