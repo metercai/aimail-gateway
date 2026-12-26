@@ -101,6 +101,39 @@ impl AddressIssuerAuthority {
             .map_err(|_| AppError::Config("ServiceSigner already installed".into()))
     }
 
+    /// Sign an arbitrary service payload through the installed verified ServiceSigner.
+    ///
+    /// The signer revalidates the active Service RoleBinding, live did:web method, trust
+    /// roots and executing Host's active Service HostBinding before touching the KeyVault.
+    pub async fn sign_verified_service_payload(
+        &self,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DidSdkError> {
+        let installed = self.verified_signer.get().ok_or_else(|| {
+            DidSdkError::SigningFailed(
+                "verified ServiceSigner is not installed; refusing raw Service payload signing"
+                    .into(),
+            )
+        })?;
+        let signature = installed
+            .signer
+            .sign(
+                self.service_identity.vault.as_ref(),
+                installed.registry.as_ref(),
+                installed.resolver.as_ref(),
+                payload,
+            )
+            .await
+            .map_err(|error| DidSdkError::SigningFailed(error.to_string()))?;
+        Ok(signature.0)
+    }
+
+    /// Stable ServiceID bound to this installed address-issuer authority.
+    #[must_use]
+    pub fn service_id(&self) -> &str {
+        &self.service_identity.service_id
+    }
+
     /// Issuer `did:key` used in HostBinding claims and the authority proof.
     #[must_use]
     pub fn issuer_did(&self) -> &str {
@@ -270,6 +303,27 @@ impl HostAuthority {
             )?;
         }
         Ok(())
+    }
+
+    /// Stable ServiceID of the installed address-issuer ServiceSigner.
+    #[must_use]
+    pub fn service_id(&self) -> Option<&str> {
+        self.address_issuer
+            .as_ref()
+            .map(|issuer| issuer.service_id())
+    }
+
+    /// Sign an Advanced HostLicense claims payload through the verified ServiceSigner.
+    pub async fn sign_verified_service_payload(
+        &self,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DidSdkError> {
+        let issuer = self.address_issuer.as_ref().ok_or_else(|| {
+            DidSdkError::SigningFailed(
+                "ServiceID address-issuer ServiceSigner is not configured".into(),
+            )
+        })?;
+        issuer.sign_verified_service_payload(payload).await
     }
 
     /// Issuer `did:key` for Address HostBindings, when available.
