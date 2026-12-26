@@ -289,12 +289,11 @@ async fn select_participant_signing_key(
 ) -> Result<String, crate::core::errors::AppError> {
     use chain_sdk::keyvault_core::KeyNamespace;
     for namespace in [KeyNamespace::IssuerDid, KeyNamespace::ParticipantDid] {
-        let keys = vault
-            .list_keys(Some(namespace))
-            .await
-            .map_err(|error| crate::core::errors::AppError::Config(format!(
+        let keys = vault.list_keys(Some(namespace)).await.map_err(|error| {
+            crate::core::errors::AppError::Config(format!(
                 "list {namespace:?} signing keys: {error}"
-            )))?;
+            ))
+        })?;
         if let Some(key) = keys.into_iter().next() {
             return Ok(key.0);
         }

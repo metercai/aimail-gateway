@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use chain_sdk::did_sdk::host::{HostBindingAuthoritySigner, HostRef};
-use chain_sdk::did_sdk::{AnchorProofRoots, DidSdkConfig, DidSdkError, DidStore, StoreScope, TrustRootSource};
+use chain_sdk::did_sdk::{
+    AnchorProofRoots, DidSdkConfig, DidSdkError, DidStore, StoreScope, TrustRootSource,
+};
 use chain_sdk::{
     HostContext, HostRuntime, ServiceDidWebResolver, ServiceIdentityRegistry, ServiceRole,
     ServiceSigner,
@@ -67,9 +69,16 @@ impl AddressIssuerAuthority {
             self.service_identity.issuer_key.as_ref(),
             self.service_identity.issuer_verification_method.as_ref(),
         ) {
-            (Some(key_id), Some(verification_method)) => (key_id.clone(), verification_method.clone()),
+            (Some(key_id), Some(verification_method)) => {
+                (key_id.clone(), verification_method.clone())
+            }
             _ => return Ok(()),
         };
+        let authority = self.service_identity.operator_ss58.clone().ok_or_else(|| {
+            AppError::Config(
+                "ServiceSigner requires [chain_anchor].operator_key for authority binding".into(),
+            )
+        })?;
         let signer = ServiceSigner::new(
             self.service_identity.service_id.clone(),
             key_id,
@@ -78,7 +87,9 @@ impl AddressIssuerAuthority {
             Some("mail".into()),
         )
         .map_err(|error| AppError::Config(format!("ServiceSigner: {error}")))?
-        .with_trust_roots(trust_roots);
+        .with_trust_roots(trust_roots)
+        .with_expected_authority(authority)
+        .with_min_epoch(1);
         self.verified_signer
             .set(VerifiedServiceSigner {
                 signer,
@@ -115,10 +126,20 @@ impl HostBindingAuthoritySigner for AddressIssuerAuthority {
                 .map_err(|error| DidSdkError::SigningFailed(error.to_string()))?;
             return Ok(signature.0);
         }
-        self.service_identity
-            .sign_issuer(claims_input)
-            .await
-            .map_err(|error| DidSdkError::SigningFailed(error.to_string()))
+        #[cfg(test)]
+        {
+            return self
+                .service_identity
+                .sign_issuer(claims_input)
+                .await
+                .map_err(|error| DidSdkError::SigningFailed(error.to_string()));
+        }
+        #[cfg(not(test))]
+        {
+            Err(DidSdkError::SigningFailed(
+                "verified ServiceSigner is not installed; refusing raw issuer signing".into(),
+            ))
+        }
     }
 }
 

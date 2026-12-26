@@ -4901,8 +4901,7 @@ mod tests {
     #[allow(unused_imports)]
     use super::*;
 
-    pub(crate) const TEST_HOST: &str =
-        "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
+    pub(crate) const TEST_HOST: &str = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
 
     // ─── P3-8: domain response meta enrichment ───
 

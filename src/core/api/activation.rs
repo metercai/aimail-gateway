@@ -605,8 +605,8 @@ pub async fn preflight_activation_code_handler(
             .unwrap_or("")
             .trim()
             .to_string();
-        let host_binding_requested = body.get("host_id").is_some()
-            || body.get("initial_host_key_binding_hash").is_some();
+        let host_binding_requested =
+            body.get("host_id").is_some() || body.get("initial_host_key_binding_hash").is_some();
         if host_binding_requested {
             let email = email.trim().to_ascii_lowercase();
             match activation_address_host_binding_offer(

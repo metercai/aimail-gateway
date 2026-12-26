@@ -287,9 +287,7 @@ pub async fn send_email_core(
                     }),
                 )
             })?;
-            if status.host_id != hkb.host_id
-                || status.host_key_binding_hash != hkb.binding_hash()
-            {
+            if status.host_id != hkb.host_id || status.host_key_binding_hash != hkb.binding_hash() {
                 return Err((
                     StatusCode::FORBIDDEN,
                     Json(ErrorResponse {

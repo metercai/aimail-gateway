@@ -183,18 +183,22 @@ impl Server {
         .await?;
         if let (Some(authority), Some(client)) = (&host_authority, &anchor_client) {
             if let Some(registry) = client.service_identity_registry() {
-                let trust_roots = authority.host_context().trust_roots().await.map_err(|error| {
-                    aimail_base::core::errors::AppError::Config(format!(
-                        "read Gateway Host trust roots for ServiceSigner: {error}"
-                    ))
-                })?;
-                let resolver = Arc::new(chain_sdk::ChainDidWebResolver::new().map_err(
-                    |error| {
+                let trust_roots =
+                    authority
+                        .host_context()
+                        .trust_roots()
+                        .await
+                        .map_err(|error| {
+                            aimail_base::core::errors::AppError::Config(format!(
+                                "read Gateway Host trust roots for ServiceSigner: {error}"
+                            ))
+                        })?;
+                let resolver =
+                    Arc::new(chain_sdk::ChainDidWebResolver::new().map_err(|error| {
                         aimail_base::core::errors::AppError::Config(format!(
                             "build did:web resolver for ServiceSigner: {error}"
                         ))
-                    },
-                )?);
+                    })?);
                 authority.install_verified_service_signer(registry, resolver, trust_roots)?;
             }
         }

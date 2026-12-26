@@ -50,9 +50,7 @@ pub(crate) async fn verify_address_host_binding_current(
     };
     let host = authority.host_context();
     let hkb = host.current_host_key_binding();
-    if claims.host_id != hkb.host_id
-        || claims.initial_host_key_binding_hash != hkb.binding_hash()
-    {
+    if claims.host_id != hkb.host_id || claims.initial_host_key_binding_hash != hkb.binding_hash() {
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
@@ -117,9 +115,7 @@ pub(crate) async fn verify_address_host_binding_current(
                 }),
             )
         })?;
-        if status.host_id != hkb.host_id
-            || status.host_key_binding_hash != hkb.binding_hash()
-        {
+        if status.host_id != hkb.host_id || status.host_key_binding_hash != hkb.binding_hash() {
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {

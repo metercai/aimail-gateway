@@ -247,24 +247,23 @@ async fn load_service_key(vault: &Arc<dyn KeyVault>, allow_generate: bool) -> Ap
         .list_keys(Some(KeyNamespace::ServiceDid))
         .await
         .map_err(|error| AppError::Config(format!("inspect ServiceID KeyVault: {error}")))?;
-    let key = match keys.len() {
-        0 if !allow_generate => {
-            return Err(AppError::Config(
-                "no ServiceID key found and generation is disabled".into(),
-            ))
-        }
-        0 => vault
-            .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
-            .await
-            .map_err(|error| AppError::Internal(format!("generate ServiceID key: {error}")))?,
-        1 => keys.into_iter().next().expect("one key"),
-        _ => {
-            return Err(AppError::Config(
+    let key =
+        match keys.len() {
+            0 if !allow_generate => {
+                return Err(AppError::Config(
+                    "no ServiceID key found and generation is disabled".into(),
+                ))
+            }
+            0 => vault
+                .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+                .await
+                .map_err(|error| AppError::Internal(format!("generate ServiceID key: {error}")))?,
+            1 => keys.into_iter().next().expect("one key"),
+            _ => return Err(AppError::Config(
                 "multiple service-did/ keys exist; keep exactly one #service key in the KeyVault"
                     .into(),
-            ))
-        }
-    };
+            )),
+        };
     let public = vault
         .public_key(&key)
         .await
