@@ -973,6 +973,18 @@ pub async fn activate_address_code_compat_handler(
     )
     .await
     .map_err(|e| activation_error(e.status(), "activation failed", Some(e.to_string())))?;
+    // activate_address_code wires the self-service applicant as manager (and may create the
+    // address meta row) through apply_address_activation_meta. Reload the effective meta here:
+    // the snapshot above predates activation, so using it for welcome eligibility would see an
+    // empty manager on a fresh address and permanently skip the automatic welcome.
+    let address_meta = state
+        .factories
+        .email
+        .env_factory
+        .resolve_domain_addr_meta(&email)
+        .await
+        .ok()
+        .flatten();
     let aimail_client_id = client_claim.clone();
     // ── M3.6 DomainControl write gate (fresh-install) ─────────────────────────
     let mut domain_control_anchor_id = String::new();
@@ -2576,6 +2588,52 @@ mod tests {
         assert_eq!(row.mapping_version, 2);
         assert_eq!(row.workspace_binding, digest_b);
         assert_eq!(row.welcome_state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn self_service_activation_with_applicant_keeps_welcome_pending() {
+        let (db, state, _rx) = activation_http_state("v2-welcome-applicant").await;
+        let email = "welcome@test.com";
+        let host_id = "did:key:z6MksSnJzxEVDnVfZmoL7wWxpvk9PaMeSxrXkUq4oVb5sVNx";
+        let digest = "c".repeat(64);
+        let (client_did, _client_bare, signing) = join_client([0x43; 32]);
+
+        insert_code(&db, "addr-v2-welcome", email).await;
+        let hash = crate::core::api::auth::sha256_hex("addr-v2-welcome");
+        db.set_activation_code_applicant(&hash, "applicant@example.com")
+            .await
+            .unwrap();
+
+        let (status, resp) = activate_v2(
+            &state,
+            "addr-v2-welcome",
+            email,
+            host_id,
+            &digest,
+            &client_did,
+            &signing,
+            "nonce-welcome",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "body was {resp}");
+        assert_eq!(resp["kind"], "new");
+
+        let meta = db
+            .get_domain_addr_meta(email)
+            .await
+            .unwrap()
+            .expect("activation must record the applicant as manager");
+        assert_eq!(meta.manager_address, "applicant@example.com");
+        let row = db
+            .get_address_workspace_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.welcome_state, "pending",
+            "self-service activation with a manager must be welcome-eligible"
+        );
     }
 
     #[tokio::test]
