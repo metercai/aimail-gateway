@@ -52,15 +52,48 @@ struct VerifyEntry {
 static ENTRIES: std::sync::LazyLock<Mutex<HashMap<String, VerifyEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[derive(Clone)]
+struct TicketEntry {
+    email: String,
+    name: String,
+    expires_at: Instant,
+}
+
+/// One-time tickets issued only after a successful `name + email + code` check.
+/// The public external-binding application endpoint consumes these instead of
+/// accepting a raw verification code (the ticket is the public verification
+/// `ticket` named by the Phase 1 contract).
+static TICKETS: std::sync::LazyLock<Mutex<HashMap<String, TicketEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Lifetime of a post-verification public ticket.
+pub const TICKET_TTL: Duration = CODE_TTL;
+
 fn gen_code() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
     format!("{:06}", rng.gen_range(0..1_000_000))
 }
 
+fn gen_ticket() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..48)
+        .map(|_| {
+            let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            alphabet[rng.gen_range(0..alphabet.len())] as char
+        })
+        .collect()
+}
+
 fn prune_expired(map: &mut HashMap<String, VerifyEntry>) {
     let now = Instant::now();
     map.retain(|_, e| e.expires_at > now);
+}
+
+fn prune_tickets(map: &mut HashMap<String, TicketEntry>) {
+    let now = Instant::now();
+    map.retain(|_, ticket| ticket.expires_at > now);
 }
 
 /// Why a submitted identity was rejected. The two cases need different words
@@ -125,6 +158,47 @@ pub fn issue(email: &str, name: &str) -> Result<String, u64> {
         },
     );
     Ok(code)
+}
+
+/// Issue a one-time public verification ticket after a successful code check.
+///
+/// The caller must have verified the same normalized email and exact name.
+pub fn issue_ticket(email: &str, name: &str) -> String {
+    let email = email.trim().to_lowercase();
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    prune_tickets(&mut tickets);
+    // Bound the transient map even under adversarial check traffic.
+    if tickets.len() >= 10_000 {
+        tickets.clear();
+    }
+    loop {
+        let ticket = gen_ticket();
+        if !tickets.contains_key(&ticket) {
+            tickets.insert(
+                ticket.clone(),
+                TicketEntry {
+                    email,
+                    name: name.to_string(),
+                    expires_at: Instant::now() + TICKET_TTL,
+                },
+            );
+            return ticket;
+        }
+    }
+}
+
+/// Consume a one-time public verification ticket for `(email, name)`.
+///
+/// The ticket is removed on the first attempt (success or mismatch), so a
+/// public caller cannot brute-force it or replay it for another identity.
+pub fn consume_ticket(ticket: &str, email: &str, name: &str) -> bool {
+    let email = email.trim().to_lowercase();
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    prune_tickets(&mut tickets);
+    let Some(entry) = tickets.remove(ticket.trim()) else {
+        return false;
+    };
+    entry.expires_at > Instant::now() && entry.email == email && entry.name == name
 }
 
 /// Failure modes of the shared self-application identity chain.

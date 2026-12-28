@@ -34,9 +34,11 @@ use chain_sdk::{
         AnchorEvidence, AnchorProofV1Verifier, AnchorProofVerifier, DidSdkConfig, Expectation,
         SigningContext, StoreScope,
     },
-    AnchorCreateOptions, AnchorSubject, AnchorType, BusinessType, ChainRole, HostContext,
-    HostRuntime, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
-    ServiceRoleBinding, ServiceRoleBindingState,
+    AnchorCreateOptions, AnchorSubject, AnchorType, HostContext, HostRuntime,
+};
+use chain_sdk_main::{
+    AnchorType as MainAnchorType, BusinessType, ChainRole, ServiceIdentity, ServiceIdentityState,
+    ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState,
 };
 use secrecy::SecretString;
 use tower::ServiceExt as _;
@@ -294,13 +296,13 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
         .write()
         .await
         .anchor_types
-        .insert(AnchorType::EmailBinding);
+        .insert(MainAnchorType::EmailBinding);
     state
         .state
         .write()
         .await
         .anchor_types
-        .insert(AnchorType::DomainControl);
+        .insert(MainAnchorType::DomainControl);
     state.state.write().await.service_identities.insert(
         SERVICE_ID.into(),
         ServiceIdentity {

@@ -81,9 +81,11 @@ dependencies = [
  "base64",
  "bs58",
  "centralized-chain-service",
- "chain-sdk",
+ "chain-sdk 0.8.0 (git+https://github.com/metercai/chain-sdk?branch=aimail-phase1)",
+ "chain-sdk 0.8.0 (git+https://github.com/metercai/chain-sdk?branch=main)",
  "chrono",
  "clap",
+ "did-sdk 0.8.0 (git+https://github.com/metercai/did-sdk?branch=aimail-phase1)",
  "ed25519-dalek 2.2.0",
  "encoding_rs",
  "futures-executor",
@@ -128,7 +130,7 @@ dependencies = [
  "aimail-contract",
  "aimail-types",
  "chacha20poly1305",
- "did-sdk",
+ "did-sdk 0.8.0 (git+https://github.com/metercai/did-sdk?branch=main)",
  "getrandom 0.4.2",
  "hex",
  "hkdf",
@@ -542,7 +544,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "chain-owner-sdk",
- "chain-sdk",
+ "chain-sdk 0.8.0 (git+https://github.com/metercai/chain-sdk?branch=main)",
  "futures-executor",
  "futures-util",
  "hex",
@@ -611,7 +613,7 @@ version = "0.7.0"
 source = "git+https://github.com/metercai/chain-owner?branch=main#7776b194008b3dacb48fd82f22a4243c2933cf01"
 dependencies = [
  "async-trait",
- "chain-sdk",
+ "chain-sdk 0.8.0 (git+https://github.com/metercai/chain-sdk?branch=main)",
  "hex",
  "reqwest",
  "secrecy",
@@ -627,13 +629,39 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#f81cfe15b7789ab0b3247b400672c2a4b759775c"
+source = "git+https://github.com/metercai/chain-sdk?branch=aimail-phase1#c6365d28982f88f955f1d2b1b3ede009be86234a"
 dependencies = [
  "async-lock",
  "async-trait",
  "base64",
  "bs58",
- "did-sdk",
+ "did-sdk 0.8.0 (git+https://github.com/metercai/did-sdk?branch=main)",
+ "dirs",
+ "futures",
+ "getrandom 0.4.2",
+ "hex",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "chain-sdk"
+version = "0.8.0"
+source = "git+https://github.com/metercai/chain-sdk?branch=main#214757276fcb88b99dab80129162f0b4dd31a4d3"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "base64",
+ "bs58",
+ "did-sdk 0.8.0 (git+https://github.com/metercai/did-sdk?branch=main)",
  "dirs",
  "futures",
  "getrandom 0.4.2",
@@ -937,7 +965,7 @@ dependencies = [
 [[package]]
 name = "did-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#2f111be022d0b90f68db7b2fcac80d72970b5f24"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#adbdda0336001a981bea40704f0eefc3eb7fcc18"
 dependencies = [
  "argon2",
  "async-lock",
@@ -945,7 +973,40 @@ dependencies = [
  "blake2",
  "bs58",
  "chacha20poly1305",
- "did-sdk-host-platform",
+ "did-sdk-host-platform 0.1.0 (git+https://github.com/metercai/did-sdk?branch=aimail-phase1)",
+ "dirs",
+ "ed25519-dalek 3.0.0",
+ "futures",
+ "getrandom 0.4.2",
+ "hex",
+ "hkdf",
+ "multibase",
+ "rustix",
+ "schnorrkel",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
+ "tracing",
+ "x25519-dalek 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "did-sdk"
+version = "0.8.0"
+source = "git+https://github.com/metercai/did-sdk?branch=main#c6de468799c8c1fcd14aa5604dbbeffece0c30a2"
+dependencies = [
+ "argon2",
+ "async-lock",
+ "async-trait",
+ "blake2",
+ "bs58",
+ "chacha20poly1305",
+ "did-sdk-host-platform 0.1.0 (git+https://github.com/metercai/did-sdk?branch=main)",
  "dirs",
  "ed25519-dalek 3.0.0",
  "futures",
@@ -970,7 +1031,15 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#2f111be022d0b90f68db7b2fcac80d72970b5f24"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#adbdda0336001a981bea40704f0eefc3eb7fcc18"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "did-sdk-host-platform"
+version = "0.1.0"
+source = "git+https://github.com/metercai/did-sdk?branch=main#c6de468799c8c1fcd14aa5604dbbeffece0c30a2"
 dependencies = [
  "windows-sys 0.61.2",
 ]

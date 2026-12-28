@@ -90,8 +90,14 @@ base64 = "0.22"
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
 # Temporary development/CI pin for the unreleased host-centric API; release builds pin tags.
 aimail-protocol = { git = "https://github.com/metercai/aimail", branch = "main" }
-# One did-sdk/keyvault-core in the graph: aimail and chain-sdk both follow did-sdk main during development.
-chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "main" }
+# chain-sdk Phase 1 adds Person Provider Registry reads; its actor keeps its own
+# did-sdk wire types for anchors/Host proofs.
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "aimail-phase1" }
+# Phase 1 Person contracts live on the did-sdk aimail-phase1 branch. This direct
+# dependency is used for typed Person credential/host-binding verification; the
+# gateway's chain-sdk actor carries its own did-sdk for anchor/host wire objects.
+did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "aimail-phase1" }
+
 hex = "0.4"
 secrecy = "0.10"
 sha2 = "0.10"
@@ -125,7 +131,10 @@ strip = true
 
 
 [dev-dependencies]
-chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "main", features = ["test-host-provider"] }
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "aimail-phase1", features = ["test-host-provider"] }
+# chain-owner's centralized-chain-service (dev-only) is built against chain-sdk main;
+# keep its state types addressable while the Gateway itself uses the Phase 1 branch.
+chain-sdk-main = { package = "chain-sdk", git = "https://github.com/metercai/chain-sdk", branch = "main" }
 futures-executor = "0.3"
 ed25519-dalek = { version = "2", features = ["fast"] }
 bs58 = "0.5"

@@ -8,6 +8,7 @@ pub mod did;
 pub mod did_request;
 pub mod domain_control;
 pub mod email_verify;
+pub mod external_bindings;
 pub mod files;
 pub mod host_identity;
 pub mod http;

@@ -501,6 +501,61 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             ON address_host_bindings(email_address, state);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_address_host_bindings_one_active
             ON address_host_bindings(email_address) WHERE state = 'active';
+        -- Phase 1 external-address binding: short-lived public applications and the
+        -- address authority's record of the external Host/Person binding. The
+        -- AddressHostBinding itself is stored in address_host_bindings; this table
+        -- adds the Person/address key facts that internal workspace bindings do not
+        -- carry. No AIMail workspace row and no activation code are created here.
+        CREATE TABLE IF NOT EXISTS external_binding_applications (
+            application_id                    TEXT PRIMARY KEY,
+            email_address                     TEXT NOT NULL,
+            name                              TEXT NOT NULL,
+            operation                         TEXT NOT NULL CHECK (operation IN ('bind', 'renew')),
+            state                             TEXT NOT NULL,
+            challenge                         TEXT,
+            created_at                        INTEGER NOT NULL,
+            expires_at                        INTEGER NOT NULL,
+            person_confirmed_at               INTEGER,
+            host_id                           TEXT,
+            host_key_binding_hash             TEXT,
+            person_id                         TEXT,
+            person_authority                  TEXT,
+            person_host_binding_json          TEXT,
+            person_identity_credential_json   TEXT,
+            provider_id                       TEXT,
+            header_secret_hash                TEXT,
+            header_secret_expires_at          INTEGER,
+            address_host_binding_claims_json  TEXT,
+            mail_sent_at                      INTEGER,
+            completed_at                      INTEGER,
+            updated_at                        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_external_binding_applications_email
+            ON external_binding_applications(email_address);
+        CREATE TABLE IF NOT EXISTS external_address_bindings (
+            email_address             TEXT PRIMARY KEY,
+            name                      TEXT NOT NULL,
+            person_id                 TEXT NOT NULL,
+            person_authority          TEXT NOT NULL,
+            provider_id               TEXT NOT NULL,
+            host_id                   TEXT NOT NULL,
+            host_key_binding_hash     TEXT NOT NULL,
+            mail_signing_did          TEXT NOT NULL,
+            key_agreement_public_key  TEXT NOT NULL,
+            address_host_binding_hash TEXT NOT NULL,
+            email_binding_anchor_id   TEXT NOT NULL,
+            email_binding_vc_json     TEXT,
+            valid_from                INTEGER NOT NULL,
+            valid_until               INTEGER NOT NULL,
+            state                     TEXT NOT NULL CHECK (state IN ('active', 'unbound')),
+            created_at                INTEGER NOT NULL,
+            updated_at                INTEGER NOT NULL,
+            unbound_at                INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_external_address_bindings_host
+            ON external_address_bindings(host_id, state);
+        CREATE INDEX IF NOT EXISTS idx_external_address_bindings_person
+            ON external_address_bindings(person_id, state);
         -- The pre-v2 address↔anchor table is no longer part of the protocol. Drop it on open
         -- (direct switch; no data migration and no compatibility read path).
         DROP TABLE IF EXISTS address_anchor;
@@ -1135,6 +1190,99 @@ pub struct PendingActivationAddressHostBinding {
     pub valid_until: Option<i64>,
 }
 
+/// One Phase 1 external-binding application/session.
+#[derive(Debug, Clone)]
+pub struct ExternalBindingApplicationRecord {
+    pub application_id: String,
+    pub email_address: String,
+    pub name: String,
+    pub operation: String,
+    pub state: String,
+    pub challenge: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub person_confirmed_at: Option<i64>,
+    pub host_id: Option<String>,
+    pub host_key_binding_hash: Option<String>,
+    pub person_id: Option<String>,
+    pub person_authority: Option<String>,
+    pub person_host_binding_json: Option<String>,
+    pub person_identity_credential_json: Option<String>,
+    pub provider_id: Option<String>,
+    pub header_secret_hash: Option<String>,
+    pub header_secret_expires_at: Option<i64>,
+    pub address_host_binding_claims_json: Option<String>,
+    pub mail_sent_at: Option<i64>,
+    pub completed_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// One successful external-address binding owned by the Address authority.
+#[derive(Debug, Clone)]
+pub struct ExternalAddressBindingRecord {
+    pub email_address: String,
+    pub name: String,
+    pub person_id: String,
+    pub person_authority: String,
+    pub provider_id: String,
+    pub host_id: String,
+    pub host_key_binding_hash: String,
+    pub mail_signing_did: String,
+    pub key_agreement_public_key: String,
+    pub address_host_binding_hash: String,
+    pub email_binding_anchor_id: String,
+    pub email_binding_vc_json: Option<String>,
+    pub valid_from: i64,
+    pub valid_until: i64,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub unbound_at: Option<i64>,
+}
+
+/// Inputs for the one atomic final-confirm commit of an external address binding.
+#[derive(Debug, Clone)]
+pub struct ExternalAddressBindingCommit {
+    pub application_id: String,
+    pub header_secret_hash: String,
+    pub email_address: String,
+    pub name: String,
+    pub person_id: String,
+    pub person_authority: String,
+    pub provider_id: String,
+    pub host_id: String,
+    pub host_key_binding_hash: String,
+    pub mail_signing_did: String,
+    pub key_agreement_public_key: String,
+    pub address_host_binding_hash: String,
+    pub address_host_binding_claims_json: String,
+    pub address_host_binding_valid_until: i64,
+    pub email_binding_anchor_id: String,
+    pub email_binding_vc_json: Option<String>,
+    pub valid_from: i64,
+    pub valid_until: i64,
+    pub now: i64,
+    pub address_host_binding_issuer_did: String,
+}
+
+/// Inputs for the one atomic App-confirmation transition (`pending` → `awaiting_mail`).
+#[derive(Debug, Clone)]
+pub struct ExternalBindingApplicationConfirm {
+    pub application_id: String,
+    pub challenge: String,
+    pub host_id: String,
+    pub host_key_binding_hash: String,
+    pub person_id: String,
+    pub person_authority: String,
+    pub person_host_binding_json: String,
+    pub person_identity_credential_json: String,
+    pub provider_id: String,
+    pub header_secret_hash: String,
+    pub header_secret_expires_at: i64,
+    pub address_host_binding_claims_json: String,
+    pub now: i64,
+}
+
 /// Is a binding in the active state AND inside its validity window?
 ///
 /// Expiry does not delete the row: the state machine keeps `active`/`unbound`
@@ -1295,6 +1443,73 @@ fn address_host_binding_row(r: &rusqlite::Row) -> rusqlite::Result<AddressHostBi
         revoked_at: r.get(9)?,
     })
 }
+
+fn external_binding_application_row(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<ExternalBindingApplicationRecord> {
+    Ok(ExternalBindingApplicationRecord {
+        application_id: r.get(0)?,
+        email_address: r.get(1)?,
+        name: r.get(2)?,
+        operation: r.get(3)?,
+        state: r.get(4)?,
+        challenge: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+        person_confirmed_at: r.get(8)?,
+        host_id: r.get(9)?,
+        host_key_binding_hash: r.get(10)?,
+        person_id: r.get(11)?,
+        person_authority: r.get(12)?,
+        person_host_binding_json: r.get(13)?,
+        person_identity_credential_json: r.get(14)?,
+        provider_id: r.get(15)?,
+        header_secret_hash: r.get(16)?,
+        header_secret_expires_at: r.get(17)?,
+        address_host_binding_claims_json: r.get(18)?,
+        mail_sent_at: r.get(19)?,
+        completed_at: r.get(20)?,
+        updated_at: r.get(21)?,
+    })
+}
+
+fn external_address_binding_row(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<ExternalAddressBindingRecord> {
+    Ok(ExternalAddressBindingRecord {
+        email_address: r.get(0)?,
+        name: r.get(1)?,
+        person_id: r.get(2)?,
+        person_authority: r.get(3)?,
+        provider_id: r.get(4)?,
+        host_id: r.get(5)?,
+        host_key_binding_hash: r.get(6)?,
+        mail_signing_did: r.get(7)?,
+        key_agreement_public_key: r.get(8)?,
+        address_host_binding_hash: r.get(9)?,
+        email_binding_anchor_id: r.get(10)?,
+        email_binding_vc_json: r.get(11)?,
+        valid_from: r.get(12)?,
+        valid_until: r.get(13)?,
+        state: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
+        unbound_at: r.get(17)?,
+    })
+}
+
+const EXTERNAL_BINDING_APPLICATION_COLUMNS: &str =
+    "application_id, email_address, name, operation, state, challenge, created_at, expires_at, \
+     person_confirmed_at, host_id, host_key_binding_hash, person_id, person_authority, \
+     person_host_binding_json, person_identity_credential_json, provider_id, header_secret_hash, \
+     header_secret_expires_at, address_host_binding_claims_json, mail_sent_at, completed_at, \
+     updated_at";
+
+const EXTERNAL_ADDRESS_BINDING_COLUMNS: &str =
+    "email_address, name, person_id, person_authority, provider_id, host_id, \
+     host_key_binding_hash, mail_signing_did, key_agreement_public_key, \
+     address_host_binding_hash, email_binding_anchor_id, email_binding_vc_json, \
+     valid_from, valid_until, state, created_at, updated_at, unbound_at";
 
 fn manager_transfer_row(r: &rusqlite::Row) -> rusqlite::Result<ManagerTransferRecord> {
     Ok(ManagerTransferRecord {
@@ -3271,6 +3486,564 @@ impl Database {
                 address_host_binding_row,
             )?;
             Ok(record)
+        })
+        .await
+    }
+
+    // ── Phase 1 external address binding ─────────────────────────────
+
+    /// Insert one short-lived public external-binding application.
+    pub async fn insert_external_binding_application(
+        &self,
+        record: ExternalBindingApplicationRecord,
+    ) -> AppResult<()> {
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO external_binding_applications
+                    (application_id, email_address, name, operation, state, challenge,
+                     created_at, expires_at, person_confirmed_at, host_id,
+                     host_key_binding_hash, person_id, person_authority,
+                     person_host_binding_json, person_identity_credential_json, provider_id,
+                     header_secret_hash, header_secret_expires_at,
+                     address_host_binding_claims_json, mail_sent_at, completed_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                params![
+                    record.application_id,
+                    record.email_address,
+                    record.name,
+                    record.operation,
+                    record.state,
+                    record.challenge,
+                    record.created_at,
+                    record.expires_at,
+                    record.person_confirmed_at,
+                    record.host_id,
+                    record.host_key_binding_hash,
+                    record.person_id,
+                    record.person_authority,
+                    record.person_host_binding_json,
+                    record.person_identity_credential_json,
+                    record.provider_id,
+                    record.header_secret_hash,
+                    record.header_secret_expires_at,
+                    record.address_host_binding_claims_json,
+                    record.mail_sent_at,
+                    record.completed_at,
+                    record.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Load one external-binding application by id.
+    pub async fn get_external_binding_application(
+        &self,
+        application_id: &str,
+    ) -> AppResult<Option<ExternalBindingApplicationRecord>> {
+        let application_id = application_id.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EXTERNAL_BINDING_APPLICATION_COLUMNS}
+                     FROM external_binding_applications WHERE application_id = ?1"
+                ),
+                params![application_id],
+                external_binding_application_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// One-time transition after the App confirms the Person scope with a Host proof.
+    ///
+    /// Returns false when the challenge is wrong, already consumed, the application is
+    /// not pending, or the 10-minute application window elapsed.
+    pub async fn confirm_external_binding_application(
+        &self,
+        confirm: ExternalBindingApplicationConfirm,
+    ) -> AppResult<bool> {
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE external_binding_applications
+                 SET state = 'awaiting_mail', challenge = NULL, person_confirmed_at = ?13,
+                     host_id = ?3, host_key_binding_hash = ?4, person_id = ?5,
+                     person_authority = ?6, person_host_binding_json = ?7,
+                     person_identity_credential_json = ?8, provider_id = ?9,
+                     header_secret_hash = ?10, header_secret_expires_at = ?11,
+                     address_host_binding_claims_json = ?12, updated_at = ?13
+                 WHERE application_id = ?1
+                   AND state = 'pending_person_confirmation'
+                   AND challenge = ?2
+                   AND expires_at > ?13",
+                params![
+                    confirm.application_id,
+                    confirm.challenge,
+                    confirm.host_id,
+                    confirm.host_key_binding_hash,
+                    confirm.person_id,
+                    confirm.person_authority,
+                    confirm.person_host_binding_json,
+                    confirm.person_identity_credential_json,
+                    confirm.provider_id,
+                    confirm.header_secret_hash,
+                    confirm.header_secret_expires_at,
+                    confirm.address_host_binding_claims_json,
+                    confirm.now,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Mark a confirmed application's binding mail as queued.
+    pub async fn mark_external_binding_application_mail_sent(
+        &self,
+        application_id: &str,
+        now: i64,
+    ) -> AppResult<bool> {
+        let application_id = application_id.to_string();
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE external_binding_applications
+                 SET state = 'mail_sent', mail_sent_at = ?2, updated_at = ?2
+                 WHERE application_id = ?1 AND state = 'awaiting_mail'",
+                params![application_id, now],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Mark a confirmed application failed when its binding mail could not be queued.
+    /// No automatic resend is attempted.
+    pub async fn mark_external_binding_application_failed(
+        &self,
+        application_id: &str,
+        now: i64,
+    ) -> AppResult<bool> {
+        let application_id = application_id.to_string();
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE external_binding_applications
+                 SET state = 'failed', updated_at = ?2
+                 WHERE application_id = ?1 AND state = 'awaiting_mail'",
+                params![application_id, now],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Atomically consume a binding mail secret and commit the external AddressHostBinding,
+    /// EmailBinding anchor facts and the unique Host/Person constraints.
+    ///
+    /// This is the one authoritative write for the final App confirmation. It does
+    /// not create an AIMail workspace or activation code.
+    pub async fn commit_external_address_binding(
+        &self,
+        commit: ExternalAddressBindingCommit,
+    ) -> AppResult<ExternalAddressBindingRecord> {
+        let now_text = now_rfc3339();
+        self.call_tx(move |tx| {
+            let app = tx
+                .query_row(
+                    &format!(
+                        "SELECT {EXTERNAL_BINDING_APPLICATION_COLUMNS}
+                         FROM external_binding_applications WHERE application_id = ?1"
+                    ),
+                    params![commit.application_id],
+                    external_binding_application_row,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    AppError::NotFound("external_binding_application_not_found".into())
+                })?;
+            if app.state != "mail_sent" {
+                return Err(AppError::Conflict(
+                    "external_binding_application_not_mail_sent".into(),
+                ));
+            }
+            if app.email_address != commit.email_address {
+                return Err(AppError::Conflict(
+                    "external_binding_application_mismatch".into(),
+                ));
+            }
+            if app.header_secret_hash.as_deref() != Some(commit.header_secret_hash.as_str()) {
+                return Err(AppError::Conflict("external_binding_secret_invalid".into()));
+            }
+            if app
+                .header_secret_expires_at
+                .is_none_or(|until| until <= commit.now)
+            {
+                return Err(AppError::Conflict("external_binding_secret_expired".into()));
+            }
+            let operation = app.operation.as_str();
+            if operation != "bind" && operation != "renew" {
+                return Err(AppError::Conflict(
+                    "external_binding_application_mismatch".into(),
+                ));
+            }
+
+            let existing = tx
+                .query_row(
+                    &format!(
+                        "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                         FROM external_address_bindings WHERE email_address = ?1"
+                    ),
+                    params![commit.email_address],
+                    external_address_binding_row,
+                )
+                .optional()?;
+            let existing_active = existing
+                .as_ref()
+                .filter(|row| row.state == "active" && row.valid_until > commit.now);
+            if operation == "bind" {
+                if existing_active.is_some() {
+                    return Err(AppError::Conflict("address_already_bound".into()));
+                }
+            } else {
+                let Some(bound) = existing_active else {
+                    return Err(AppError::Conflict("renew_requires_active_binding".into()));
+                };
+                if bound.host_id != commit.host_id
+                    || bound.person_id != commit.person_id
+                    || bound.person_authority != commit.person_authority
+                    || bound.mail_signing_did != commit.mail_signing_did
+                    || bound.key_agreement_public_key != commit.key_agreement_public_key
+                {
+                    return Err(AppError::Conflict("renew_binding_mismatch".into()));
+                }
+            }
+
+            let active_host_binding = tx
+                .query_row(
+                    "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                            valid_until, state, created_at, updated_at, revoked_at
+                     FROM address_host_bindings
+                     WHERE email_address = ?1 AND state = 'active'
+                       AND (valid_until IS NULL OR valid_until > ?2)
+                     ORDER BY created_at DESC, binding_hash DESC LIMIT 1",
+                    params![commit.email_address, commit.now],
+                    address_host_binding_row,
+                )
+                .optional()?;
+            if operation == "bind" {
+                if active_host_binding.is_some() {
+                    return Err(AppError::Conflict("address_has_active_host_binding".into()));
+                }
+            } else {
+                let Some(bound) = existing_active else {
+                    return Err(AppError::Conflict("renew_requires_active_binding".into()));
+                };
+                if active_host_binding
+                    .as_ref()
+                    .map(|row| row.binding_hash.as_str())
+                    != Some(bound.address_host_binding_hash.as_str())
+                {
+                    return Err(AppError::Conflict("renew_binding_stale".into()));
+                }
+            }
+
+            let host_other_person: Option<String> = tx
+                .query_row(
+                    "SELECT email_address FROM external_address_bindings
+                     WHERE state = 'active' AND valid_until > ?1
+                       AND host_id = ?2 AND person_id <> ?3 AND email_address <> ?4
+                     LIMIT 1",
+                    params![
+                        commit.now,
+                        commit.host_id,
+                        commit.person_id,
+                        commit.email_address
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if host_other_person.is_some() {
+                return Err(AppError::Conflict("host_already_has_active_person".into()));
+            }
+            let person_other_host: Option<String> = tx
+                .query_row(
+                    "SELECT email_address FROM external_address_bindings
+                     WHERE state = 'active' AND valid_until > ?1
+                       AND person_id = ?2 AND host_id <> ?3 AND email_address <> ?4
+                     LIMIT 1",
+                    params![
+                        commit.now,
+                        commit.person_id,
+                        commit.host_id,
+                        commit.email_address
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if person_other_host.is_some() {
+                return Err(AppError::Conflict("person_already_has_active_host".into()));
+            }
+
+            // Expiry releases address control: old active rows for this address are
+            // revoked (history stays in the anchor records) before the new one lands.
+            tx.execute(
+                "UPDATE address_host_bindings
+                 SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+                 WHERE email_address = ?1 AND state = 'active'",
+                params![commit.email_address, now_text],
+            )?;
+
+            if existing.is_some() {
+                tx.execute(
+                    "UPDATE external_address_bindings
+                     SET name = ?2, person_id = ?3, person_authority = ?4, provider_id = ?5,
+                         host_id = ?6, host_key_binding_hash = ?7, mail_signing_did = ?8,
+                         key_agreement_public_key = ?9, address_host_binding_hash = ?10,
+                         email_binding_anchor_id = ?11, email_binding_vc_json = ?12,
+                         valid_from = ?13, valid_until = ?14, state = 'active',
+                         updated_at = ?15, unbound_at = NULL
+                     WHERE email_address = ?1",
+                    params![
+                        commit.email_address,
+                        commit.name,
+                        commit.person_id,
+                        commit.person_authority,
+                        commit.provider_id,
+                        commit.host_id,
+                        commit.host_key_binding_hash,
+                        commit.mail_signing_did,
+                        commit.key_agreement_public_key,
+                        commit.address_host_binding_hash,
+                        commit.email_binding_anchor_id,
+                        commit.email_binding_vc_json,
+                        commit.valid_from,
+                        commit.valid_until,
+                        commit.now,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO external_address_bindings
+                        (email_address, name, person_id, person_authority, provider_id,
+                         host_id, host_key_binding_hash, mail_signing_did,
+                         key_agreement_public_key, address_host_binding_hash,
+                         email_binding_anchor_id, email_binding_vc_json, valid_from,
+                         valid_until, state, created_at, updated_at, unbound_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                             'active', ?15, ?15, NULL)",
+                    params![
+                        commit.email_address,
+                        commit.name,
+                        commit.person_id,
+                        commit.person_authority,
+                        commit.provider_id,
+                        commit.host_id,
+                        commit.host_key_binding_hash,
+                        commit.mail_signing_did,
+                        commit.key_agreement_public_key,
+                        commit.address_host_binding_hash,
+                        commit.email_binding_anchor_id,
+                        commit.email_binding_vc_json,
+                        commit.valid_from,
+                        commit.valid_until,
+                        commit.now,
+                    ],
+                )?;
+            }
+
+            tx.execute(
+                "INSERT INTO address_host_bindings
+                    (binding_hash, email_address, host_id, issuer_did, claims_json,
+                     valid_until, state, created_at, updated_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, NULL)",
+                params![
+                    commit.address_host_binding_hash,
+                    commit.email_address,
+                    commit.host_id,
+                    commit.address_host_binding_issuer_did,
+                    commit.address_host_binding_claims_json,
+                    commit.address_host_binding_valid_until,
+                    now_text,
+                ],
+            )?;
+
+            tx.execute(
+                "UPDATE did_bindings SET is_primary = 0
+                 WHERE address = ?1 AND purpose = 'mail-signing'",
+                params![commit.email_address],
+            )?;
+            tx.execute(
+                "INSERT INTO did_bindings
+                    (did, address, purpose, anchor_id, is_primary, active, revoked_at, created_at)
+                 VALUES (?1, ?2, 'mail-signing', ?3, 1, 1, NULL, datetime('now'))
+                 ON CONFLICT(did, address) DO UPDATE SET
+                    purpose = 'mail-signing', anchor_id = excluded.anchor_id,
+                    is_primary = 1, active = 1, revoked_at = NULL",
+                params![
+                    commit.mail_signing_did,
+                    commit.email_address,
+                    commit.email_binding_anchor_id
+                ],
+            )?;
+
+            let completed = tx.execute(
+                "UPDATE external_binding_applications
+                 SET state = 'completed', completed_at = ?2, updated_at = ?2,
+                     header_secret_hash = NULL, challenge = NULL
+                 WHERE application_id = ?1 AND state = 'mail_sent'",
+                params![commit.application_id, commit.now],
+            )?;
+            if completed != 1 {
+                return Err(AppError::Conflict(
+                    "external_binding_application_already_used".into(),
+                ));
+            }
+
+            tx.query_row(
+                &format!(
+                    "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                     FROM external_address_bindings WHERE email_address = ?1"
+                ),
+                params![commit.email_address],
+                external_address_binding_row,
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Load the current external Address binding record for one normalized address.
+    pub async fn get_external_address_binding(
+        &self,
+        email: &str,
+    ) -> AppResult<Option<ExternalAddressBindingRecord>> {
+        let email = email.trim().to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                     FROM external_address_bindings WHERE email_address = ?1"
+                ),
+                params![email],
+                external_address_binding_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Check the one-active-Person-per-Host and one-active-Host-per-Person
+    /// invariants across the currently valid external address bindings.
+    pub async fn check_external_binding_ownership(
+        &self,
+        email: &str,
+        host_id: &str,
+        person_id: &str,
+        now: i64,
+    ) -> AppResult<()> {
+        let email = email.trim().to_lowercase();
+        let host_id = host_id.to_string();
+        let person_id = person_id.to_string();
+        self.call(move |conn| {
+            let host_conflict: Option<String> = conn
+                .query_row(
+                    "SELECT email_address FROM external_address_bindings
+                     WHERE state = 'active' AND valid_until > ?1
+                       AND host_id = ?2 AND person_id <> ?3 AND email_address <> ?4
+                     LIMIT 1",
+                    params![now, host_id, person_id, email],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if host_conflict.is_some() {
+                return Err(AppError::Conflict("host_already_has_active_person".into()));
+            }
+            let person_conflict: Option<String> = conn
+                .query_row(
+                    "SELECT email_address FROM external_address_bindings
+                     WHERE state = 'active' AND valid_until > ?1
+                       AND person_id = ?2 AND host_id <> ?3 AND email_address <> ?4
+                     LIMIT 1",
+                    params![now, person_id, host_id, email],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if person_conflict.is_some() {
+                return Err(AppError::Conflict("person_already_has_active_host".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Atomically release one externally bound address from its current Host.
+    pub async fn commit_external_address_unbind(
+        &self,
+        email: &str,
+        binding_hash: &str,
+        host_id: &str,
+        host_key_binding_hash: &str,
+        now: i64,
+    ) -> AppResult<ExternalAddressBindingRecord> {
+        let email = email.trim().to_lowercase();
+        let binding_hash = binding_hash.to_string();
+        let host_id = host_id.to_string();
+        let host_key_binding_hash = host_key_binding_hash.to_string();
+        self.call_tx(move |tx| {
+            let row = tx
+                .query_row(
+                    &format!(
+                        "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                         FROM external_address_bindings WHERE email_address = ?1"
+                    ),
+                    params![email],
+                    external_address_binding_row,
+                )
+                .optional()?
+                .ok_or_else(|| AppError::NotFound("external_binding_not_found".into()))?;
+            if row.state != "active" {
+                return Err(AppError::Conflict("external_binding_not_active".into()));
+            }
+            if row.valid_until <= now {
+                return Err(AppError::Conflict("external_binding_expired".into()));
+            }
+            if row.address_host_binding_hash != binding_hash
+                || row.host_id != host_id
+                || row.host_key_binding_hash != host_key_binding_hash
+            {
+                return Err(AppError::Conflict("external_binding_stale".into()));
+            }
+            tx.execute(
+                "UPDATE address_host_bindings
+                 SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+                 WHERE binding_hash = ?1 AND state = 'active'",
+                params![binding_hash, now_rfc3339()],
+            )?;
+            tx.execute(
+                "UPDATE external_address_bindings
+                 SET state = 'unbound', unbound_at = ?2, updated_at = ?2
+                 WHERE email_address = ?1",
+                params![email, now],
+            )?;
+            tx.execute(
+                "UPDATE did_bindings
+                 SET active = 0, is_primary = 0, revoked_at = datetime('now')
+                 WHERE did = ?1 AND address = ?2 AND purpose = 'mail-signing' AND active = 1",
+                params![row.mail_signing_did, email],
+            )?;
+            tx.query_row(
+                &format!(
+                    "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                     FROM external_address_bindings WHERE email_address = ?1"
+                ),
+                params![email],
+                external_address_binding_row,
+            )
+            .map_err(Into::into)
         })
         .await
     }

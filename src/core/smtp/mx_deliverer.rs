@@ -30,6 +30,9 @@ pub const OUTBOUND_PASSTHROUGH_HEADERS: &[&str] = &[
     "X-AIMail-AutoReply",
     // M2: signed by the client, never rewritten by the gateway.
     "DID-Signature",
+    // Phase 1 external-address binding: one-time secret read from the mail
+    // header by the App. The body never carries a secret fallback.
+    "X-AIMail-External-Binding-Secret",
 ];
 
 /// MX direct deliverer — resolves MX per domain and delivers directly.

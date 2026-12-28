@@ -369,6 +369,18 @@ HostIdentityAnchor. See
 [HOST-AUTHORITY.md](./HOST-AUTHORITY.md) for configuration, lifecycle, trust boundary and current
 limits.
 
+### Phase 1 external-address binding
+
+The public §6 flow is under `/api/v1/public/external-bindings`: email-verification ticket →
+10-minute QR/session → Person-scope Host confirmation → binding mail with a one-time
+`X-AIMail-External-Binding-Secret` header (30 minutes) → one-round final confirmation
+(AddressHostBinding + EmailBinding v2 + EmailBindingVC, 365 days) → user-initiated unbind.
+It is disabled by default and requires an explicit `[external_bindings]` Provider trust
+policy plus `chain_anchor` and `host`. No AIMail workspace, internal activation code, App
+Link, HostDID/client-rebind field or body-secret fallback is involved. See
+[docs/external-address-binding.md](./docs/external-address-binding.md) for the frozen JSON,
+signed payloads, TTLs and failure behavior.
+
 ### Environment Variable Overrides
 
 The following environment variables override the matching settings. Precedence: built-in defaults < `config.toml` < environment variables (handy for container/CI deployments where you'd rather not edit the config file):

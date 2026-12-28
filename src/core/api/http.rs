@@ -250,6 +250,29 @@ pub fn create_router(
             "/api/v1/address-host-bindings/:binding_hash/status",
             get(get_address_host_binding_status),
         )
+        // Phase 1 external-address binding: public page/App family. No API key:
+        // the one-time email ticket, QR challenge, binding-mail header secret and
+        // HostExecutionProof are the authorization evidence.
+        .route(
+            "/api/v1/public/external-bindings/applications",
+            post(crate::core::api::external_bindings::create_external_binding_application),
+        )
+        .route(
+            "/api/v1/public/external-bindings/applications/:application_id",
+            get(crate::core::api::external_bindings::get_external_binding_application),
+        )
+        .route(
+            "/api/v1/public/external-bindings/applications/:application_id/confirm",
+            post(crate::core::api::external_bindings::confirm_external_binding_application),
+        )
+        .route(
+            "/api/v1/public/external-bindings/confirm",
+            post(crate::core::api::external_bindings::confirm_external_binding),
+        )
+        .route(
+            "/api/v1/public/external-bindings/unbind",
+            post(crate::core::api::external_bindings::unbind_external_binding),
+        )
         .route("/api/v1/address-authority", get(get_address_authority))
         .route(
             "/api/v1/did/anchor/email/:email",
@@ -5729,6 +5752,56 @@ mod tests {
         let hook: Arc<dyn RouterHook> = Arc::new(BaseRouterHook(state.clone()));
         let _router = create_router(state.clone(), hook, None, None, None, None)
             .merge(crate::core::api::activation::base_activation_router(state));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Every public external-binding endpoint is mounted outside the API-key auth layer:
+    /// with the feature disabled the request reaches the handler (503 disabled), not auth (401).
+    #[tokio::test]
+    async fn external_binding_public_routes_are_mounted_outside_api_auth() {
+        let (_db, state, _rx, dir) = probe_fixture("external-routes").await;
+        for (method, uri) in [
+            ("POST", "/api/v1/public/external-bindings/applications"),
+            (
+                "GET",
+                "/api/v1/public/external-bindings/applications/extapp_missing",
+            ),
+            (
+                "POST",
+                "/api/v1/public/external-bindings/applications/extapp_missing/confirm",
+            ),
+            ("POST", "/api/v1/public/external-bindings/confirm"),
+            ("POST", "/api/v1/public/external-bindings/unbind"),
+        ] {
+            let mut request = axum::http::Request::builder().method(method).uri(uri);
+            if method == "POST" {
+                request = request.header("content-type", "application/json");
+            }
+            let response = tower::ServiceExt::oneshot(
+                probe_router(&state),
+                request.body(axum::body::Body::from("{}")).unwrap(),
+            )
+            .await
+            .unwrap();
+            // Invalid bodies are rejected by the JSON extractor (422) before the
+            // disabled handler; valid GETs reach it (503). In both cases the route
+            // is public and mounted - never 401 or 404.
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::UNPROCESSABLE_ENTITY
+                ),
+                "{method} {uri} must be mounted outside API-key auth, got {}",
+                response.status()
+            );
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value["error"], "external_bindings_disabled");
+            }
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

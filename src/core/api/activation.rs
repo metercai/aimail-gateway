@@ -1649,7 +1649,20 @@ pub async fn apply_email_verify_check(
         ));
     }
     match crate::core::api::email_verify::verify(&email, &name, code) {
-        Ok(()) => Ok((StatusCode::OK, Json(serde_json::json!({"ok": true})))),
+        Ok(()) => {
+            // The one-time ticket lets a separate public flow (external-address
+            // binding) prove this successful name+email+code check without seeing
+            // or reusing the raw verification code.
+            let ticket = crate::core::api::email_verify::issue_ticket(&email, &name);
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "email_verify_ticket": ticket,
+                    "ticket_expires_in": crate::core::api::email_verify::TICKET_TTL.as_secs(),
+                })),
+            ))
+        }
         Err(crate::core::api::email_verify::VerifyError::NoCode) => Err(activation_error(
             StatusCode::NOT_FOUND,
             "no live verification code for this email; send a new one",
