@@ -77,6 +77,43 @@ impl EmailBindingVcIssuer {
         anchor_id: &str,
         subject_host: &str,
     ) -> Result<VerifiableCredential, ChainSdkError> {
+        self.issue_for_subject_hosts(subject_did, email, anchor_id, subject_host, subject_host)
+            .await
+    }
+
+    /// Reissue an EmailBindingVC for a Host migration while preserving the
+    /// host-independent EmailBinding anchor.
+    ///
+    /// The anchor record still carries the original `subject_host`; the
+    /// migration policy permits moving the VC's host binding after the old
+    /// AddressHostBinding is revoked. All other anchor checks (issuer, service,
+    /// email, key agreement public key, lifecycle) stay identical to [`Self::issue`].
+    pub async fn issue_for_migration(
+        &self,
+        subject_did: &str,
+        email: &str,
+        anchor_id: &str,
+        old_subject_host: &str,
+        new_subject_host: &str,
+    ) -> Result<VerifiableCredential, ChainSdkError> {
+        self.issue_for_subject_hosts(
+            subject_did,
+            email,
+            anchor_id,
+            old_subject_host,
+            new_subject_host,
+        )
+        .await
+    }
+
+    async fn issue_for_subject_hosts(
+        &self,
+        subject_did: &str,
+        email: &str,
+        anchor_id: &str,
+        expected_anchor_subject_host: &str,
+        subject_host: &str,
+    ) -> Result<VerifiableCredential, ChainSdkError> {
         let normalized_email = email.trim().to_ascii_lowercase();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -141,7 +178,7 @@ impl EmailBindingVcIssuer {
                 "anchor {anchor_id} subject does not match {normalized_email}"
             )));
         }
-        if anchor.subject_host.as_deref() != Some(subject_host) {
+        if anchor.subject_host.as_deref() != Some(expected_anchor_subject_host) {
             return Err(ChainSdkError::InvalidArgument(format!(
                 "anchor {anchor_id} subjectHost does not match the active AddressHostBinding"
             )));

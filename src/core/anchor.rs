@@ -157,6 +157,24 @@ pub trait AnchorSource: Send + Sync {
         Ok(None)
     }
 
+    /// Reissue the host-bound EmailBindingVC while preserving the active
+    /// host-independent EmailBinding anchor.
+    ///
+    /// Production chain-sdk sources override this after checking that the
+    /// anchor's recorded `subject_host` is the old Host. The default delegates
+    /// to [`Self::issue_email_binding_vc`] for lightweight/embedded sources.
+    async fn issue_email_binding_vc_for_migration(
+        &self,
+        subject_did: &str,
+        email: &str,
+        anchor_id: &str,
+        _old_subject_host: &str,
+        new_subject_host: &str,
+    ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
+        self.issue_email_binding_vc(subject_did, email, anchor_id, new_subject_host)
+            .await
+    }
+
     /// Direct did-sdk configuration for typed Phase 1 Person credential
     /// verification. The direct `did-sdk` dependency carries the `person`
     /// module; the chain-sdk actor above re-exports its own did-sdk wire types.
@@ -561,6 +579,26 @@ impl AnchorSource for ChainSdkAnchorClient {
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
         self.vc_issuer
             .issue(subject_did, email, anchor_id, subject_host)
+            .await
+            .map(Some)
+    }
+
+    async fn issue_email_binding_vc_for_migration(
+        &self,
+        subject_did: &str,
+        email: &str,
+        anchor_id: &str,
+        old_subject_host: &str,
+        new_subject_host: &str,
+    ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
+        self.vc_issuer
+            .issue_for_migration(
+                subject_did,
+                email,
+                anchor_id,
+                old_subject_host,
+                new_subject_host,
+            )
             .await
             .map(Some)
     }

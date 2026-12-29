@@ -965,7 +965,7 @@ dependencies = [
 [[package]]
 name = "did-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#adbdda0336001a981bea40704f0eefc3eb7fcc18"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#9d37c4c600b7a8c5229cb9526a39a864fb0d1597"
 dependencies = [
  "argon2",
  "async-lock",
@@ -1031,7 +1031,7 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#adbdda0336001a981bea40704f0eefc3eb7fcc18"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#9d37c4c600b7a8c5229cb9526a39a864fb0d1597"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1205,7 +1205,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2817,7 +2817,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3219,10 +3219,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

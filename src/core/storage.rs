@@ -556,6 +556,36 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             ON external_address_bindings(host_id, state);
         CREATE INDEX IF NOT EXISTS idx_external_address_bindings_person
             ON external_address_bindings(person_id, state);
+        -- Gateway address-migration reissue ledger. A migration grant can
+        -- reissue multiple addresses of the same old Host, but the ledger
+        -- refuses a second grant digest/new-Host tuple for the same
+        -- migration_id. The (migration_id,email_address) key makes an exact
+        -- retry idempotent and returns the stored result without a second
+        -- binding.
+        CREATE TABLE IF NOT EXISTS address_migration_records (
+            migration_id                  TEXT NOT NULL,
+            email_address                 TEXT NOT NULL,
+            grant_digest                  TEXT NOT NULL,
+            person_id                     TEXT NOT NULL,
+            old_host_id                   TEXT NOT NULL,
+            old_host_key_binding_hash     TEXT NOT NULL,
+            old_person_authority          TEXT NOT NULL,
+            old_address_host_binding_hash TEXT NOT NULL,
+            old_email_binding_anchor_id   TEXT NOT NULL,
+            new_host_id                   TEXT NOT NULL,
+            new_host_key_binding_hash     TEXT NOT NULL,
+            new_person_authority          TEXT NOT NULL,
+            new_host_identity_anchor_id   TEXT NOT NULL,
+            policy_id                     TEXT NOT NULL,
+            policy_version                INTEGER NOT NULL,
+            new_address_host_binding_hash TEXT NOT NULL,
+            address_host_binding_issuer_did TEXT NOT NULL,
+            result_json                   TEXT NOT NULL,
+            created_at                    INTEGER NOT NULL,
+            PRIMARY KEY (migration_id, email_address)
+        );
+        CREATE INDEX IF NOT EXISTS idx_address_migration_records_host
+            ON address_migration_records(new_host_id, created_at);
         -- The pre-v2 address↔anchor table is no longer part of the protocol. Drop it on open
         -- (direct switch; no data migration and no compatibility read path).
         DROP TABLE IF EXISTS address_anchor;
@@ -1265,6 +1295,42 @@ pub struct ExternalAddressBindingCommit {
     pub address_host_binding_issuer_did: String,
 }
 
+/// One successful Gateway address-migration reissue, keyed by migration + address.
+#[derive(Debug, Clone)]
+pub struct ExternalAddressMigrationRecord {
+    pub migration_id: String,
+    pub email_address: String,
+    pub grant_digest: String,
+    pub person_id: String,
+    pub old_host_id: String,
+    pub old_host_key_binding_hash: String,
+    pub old_person_authority: String,
+    pub old_address_host_binding_hash: String,
+    pub old_email_binding_anchor_id: String,
+    pub new_host_id: String,
+    pub new_host_key_binding_hash: String,
+    pub new_person_authority: String,
+    pub new_host_identity_anchor_id: String,
+    pub policy_id: String,
+    pub policy_version: i64,
+    pub new_address_host_binding_hash: String,
+    pub address_host_binding_issuer_did: String,
+    pub result_json: String,
+    pub created_at: i64,
+}
+
+/// Inputs for one atomic address-migration reissue transition.
+#[derive(Debug, Clone)]
+pub struct ExternalAddressMigrationCommit {
+    pub record: ExternalAddressMigrationRecord,
+    pub new_address_host_binding_claims_json: String,
+    pub new_address_host_binding_valid_until: i64,
+    pub email_binding_vc_json: String,
+    pub valid_from: i64,
+    pub valid_until: i64,
+    pub now: i64,
+}
+
 /// Inputs for the one atomic App-confirmation transition (`pending` → `awaiting_mail`).
 #[derive(Debug, Clone)]
 pub struct ExternalBindingApplicationConfirm {
@@ -1495,6 +1561,32 @@ fn external_address_binding_row(
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
         unbound_at: r.get(17)?,
+    })
+}
+
+fn external_address_migration_row(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<ExternalAddressMigrationRecord> {
+    Ok(ExternalAddressMigrationRecord {
+        migration_id: r.get(0)?,
+        email_address: r.get(1)?,
+        grant_digest: r.get(2)?,
+        person_id: r.get(3)?,
+        old_host_id: r.get(4)?,
+        old_host_key_binding_hash: r.get(5)?,
+        old_person_authority: r.get(6)?,
+        old_address_host_binding_hash: r.get(7)?,
+        old_email_binding_anchor_id: r.get(8)?,
+        new_host_id: r.get(9)?,
+        new_host_key_binding_hash: r.get(10)?,
+        new_person_authority: r.get(11)?,
+        new_host_identity_anchor_id: r.get(12)?,
+        policy_id: r.get(13)?,
+        policy_version: r.get(14)?,
+        new_address_host_binding_hash: r.get(15)?,
+        address_host_binding_issuer_did: r.get(16)?,
+        result_json: r.get(17)?,
+        created_at: r.get(18)?,
     })
 }
 
@@ -3640,6 +3732,34 @@ impl Database {
         .await
     }
 
+    /// Read the idempotency record for one (migration_id, address) pair.
+    pub async fn get_address_migration_record(
+        &self,
+        migration_id: &str,
+        email: &str,
+    ) -> AppResult<Option<ExternalAddressMigrationRecord>> {
+        let migration_id = migration_id.to_string();
+        let email = email.trim().to_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT migration_id, email_address, grant_digest, person_id,
+                        old_host_id, old_host_key_binding_hash, old_person_authority,
+                        old_address_host_binding_hash, old_email_binding_anchor_id,
+                        new_host_id, new_host_key_binding_hash, new_person_authority,
+                        new_host_identity_anchor_id, policy_id, policy_version,
+                        new_address_host_binding_hash, address_host_binding_issuer_did,
+                        result_json, created_at
+                 FROM address_migration_records
+                 WHERE migration_id = ?1 AND email_address = ?2",
+                params![migration_id, email],
+                external_address_migration_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Atomically consume a binding mail secret and commit the external AddressHostBinding,
     /// EmailBinding anchor facts and the unique Host/Person constraints.
     ///
@@ -3976,6 +4096,258 @@ impl Database {
                 return Err(AppError::Conflict("person_already_has_active_host".into()));
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Atomically reissue one externally bound address for a migrated Host.
+    ///
+    /// The old AddressHostBinding is revoked before the new one is inserted,
+    /// all address-level uniqueness and ownership checks are re-evaluated in
+    /// this transaction, and replay/new-Host mismatch is rejected. The
+    /// host-independent EmailBinding anchor id is preserved.
+    pub async fn commit_external_address_migration(
+        &self,
+        commit: ExternalAddressMigrationCommit,
+    ) -> AppResult<ExternalAddressBindingRecord> {
+        let now_text = now_rfc3339();
+        self.call_tx(move |tx| {
+            let address = commit.record.email_address.clone();
+            let mut stmt = tx.prepare(
+                "SELECT migration_id, email_address, grant_digest, person_id,
+                        old_host_id, old_host_key_binding_hash, old_person_authority,
+                        old_address_host_binding_hash, old_email_binding_anchor_id,
+                        new_host_id, new_host_key_binding_hash, new_person_authority,
+                        new_host_identity_anchor_id, policy_id, policy_version,
+                        new_address_host_binding_hash, address_host_binding_issuer_did,
+                        result_json, created_at
+                 FROM address_migration_records WHERE migration_id = ?1",
+            )?;
+            let prior = stmt
+                .query_map(
+                    params![commit.record.migration_id],
+                    external_address_migration_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for existing in &prior {
+                if existing.grant_digest != commit.record.grant_digest
+                    || existing.person_id != commit.record.person_id
+                    || existing.old_host_id != commit.record.old_host_id
+                    || existing.old_host_key_binding_hash != commit.record.old_host_key_binding_hash
+                    || existing.old_person_authority != commit.record.old_person_authority
+                    || existing.new_host_id != commit.record.new_host_id
+                    || existing.new_host_key_binding_hash != commit.record.new_host_key_binding_hash
+                    || existing.new_person_authority != commit.record.new_person_authority
+                    || existing.new_host_identity_anchor_id
+                        != commit.record.new_host_identity_anchor_id
+                {
+                    return Err(AppError::Conflict(
+                        "address_migration_replay_conflict".into(),
+                    ));
+                }
+                if existing.email_address == commit.record.email_address {
+                    return Err(AppError::Conflict(
+                        "address_migration_already_processed".into(),
+                    ));
+                }
+            }
+
+            let old = tx
+                .query_row(
+                    &format!(
+                        "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                         FROM external_address_bindings WHERE email_address = ?1"
+                    ),
+                    params![commit.record.email_address],
+                    external_address_binding_row,
+                )
+                .optional()?
+                .ok_or_else(|| AppError::NotFound("external_binding_not_found".into()))?;
+            if old.state != "active" || old.valid_until <= commit.now {
+                return Err(AppError::Conflict(
+                    "address_migration_old_binding_not_active".into(),
+                ));
+            }
+            if old.person_id != commit.record.person_id
+                || old.person_authority != commit.record.old_person_authority
+                || old.host_id != commit.record.old_host_id
+                || old.host_key_binding_hash != commit.record.old_host_key_binding_hash
+                || old.address_host_binding_hash != commit.record.old_address_host_binding_hash
+                || old.email_binding_anchor_id != commit.record.old_email_binding_anchor_id
+            {
+                return Err(AppError::Conflict(
+                    "address_migration_old_address_refs_stale".into(),
+                ));
+            }
+
+            let old_binding = tx
+                .query_row(
+                    "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                            valid_until, state, created_at, updated_at, revoked_at
+                     FROM address_host_bindings WHERE binding_hash = ?1",
+                    params![commit.record.old_address_host_binding_hash],
+                    address_host_binding_row,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    AppError::Conflict("address_migration_old_binding_inactive".into())
+                })?;
+            if old_binding.state != "active"
+                || old_binding.email_address != commit.record.email_address
+                || old_binding.host_id != commit.record.old_host_id
+                || old_binding
+                    .valid_until
+                    .is_none_or(|until| until <= commit.now)
+            {
+                return Err(AppError::Conflict(
+                    "address_migration_old_binding_inactive".into(),
+                ));
+            }
+
+            let host_conflict: Option<String> = tx
+                .query_row(
+                    "SELECT email_address FROM external_address_bindings
+                     WHERE state = 'active' AND valid_until > ?1 AND host_id = ?2
+                       AND email_address <> ?3 LIMIT 1",
+                    params![commit.now, commit.record.new_host_id, address],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if host_conflict.is_some() {
+                return Err(AppError::Conflict(
+                    "new_host_already_has_active_address".into(),
+                ));
+            }
+            let person_conflict: Option<String> = tx
+                .query_row(
+                    "SELECT email_address FROM external_address_bindings
+                     WHERE state = 'active' AND valid_until > ?1 AND person_id = ?2
+                       AND email_address <> ?3 LIMIT 1",
+                    params![commit.now, commit.record.person_id, address],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if person_conflict.is_some() {
+                return Err(AppError::Conflict(
+                    "person_already_has_active_address".into(),
+                ));
+            }
+            let existing_new: Option<String> = tx
+                .query_row(
+                    "SELECT binding_hash FROM address_host_bindings WHERE binding_hash = ?1",
+                    params![commit.record.new_address_host_binding_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing_new.is_some() {
+                return Err(AppError::Conflict(
+                    "address_migration_binding_hash_reused".into(),
+                ));
+            }
+
+            let revoked = tx.execute(
+                "UPDATE address_host_bindings
+                 SET state = 'revoked', revoked_at = ?2, updated_at = ?2
+                 WHERE binding_hash = ?1 AND state = 'active' AND email_address = ?3",
+                params![
+                    commit.record.old_address_host_binding_hash,
+                    now_text,
+                    commit.record.email_address
+                ],
+            )?;
+            if revoked != 1 {
+                return Err(AppError::Conflict(
+                    "address_migration_old_binding_inactive".into(),
+                ));
+            }
+            let updated = tx.execute(
+                "UPDATE external_address_bindings
+                 SET person_authority = ?2, host_id = ?3, host_key_binding_hash = ?4,
+                     address_host_binding_hash = ?5, email_binding_vc_json = ?6,
+                     valid_from = ?7, valid_until = ?8, state = 'active',
+                     updated_at = ?9, unbound_at = NULL
+                 WHERE email_address = ?1 AND state = 'active'
+                   AND address_host_binding_hash = ?10
+                   AND host_id = ?11 AND host_key_binding_hash = ?12
+                   AND email_binding_anchor_id = ?13",
+                params![
+                    commit.record.email_address,
+                    commit.record.new_person_authority,
+                    commit.record.new_host_id,
+                    commit.record.new_host_key_binding_hash,
+                    commit.record.new_address_host_binding_hash,
+                    commit.email_binding_vc_json,
+                    commit.valid_from,
+                    commit.valid_until,
+                    commit.now,
+                    commit.record.old_address_host_binding_hash,
+                    commit.record.old_host_id,
+                    commit.record.old_host_key_binding_hash,
+                    commit.record.old_email_binding_anchor_id,
+                ],
+            )?;
+            if updated != 1 {
+                return Err(AppError::Conflict(
+                    "address_migration_old_address_refs_stale".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO address_host_bindings
+                    (binding_hash, email_address, host_id, issuer_did, claims_json,
+                     valid_until, state, created_at, updated_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, NULL)",
+                params![
+                    commit.record.new_address_host_binding_hash,
+                    commit.record.email_address,
+                    commit.record.new_host_id,
+                    commit.record.address_host_binding_issuer_did,
+                    commit.new_address_host_binding_claims_json,
+                    commit.new_address_host_binding_valid_until,
+                    now_text,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO address_migration_records
+                    (migration_id, email_address, grant_digest, person_id,
+                     old_host_id, old_host_key_binding_hash, old_person_authority,
+                     old_address_host_binding_hash, old_email_binding_anchor_id,
+                     new_host_id, new_host_key_binding_hash, new_person_authority,
+                     new_host_identity_anchor_id, policy_id, policy_version,
+                     new_address_host_binding_hash, address_host_binding_issuer_did,
+                     result_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                         ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    commit.record.migration_id,
+                    commit.record.email_address,
+                    commit.record.grant_digest,
+                    commit.record.person_id,
+                    commit.record.old_host_id,
+                    commit.record.old_host_key_binding_hash,
+                    commit.record.old_person_authority,
+                    commit.record.old_address_host_binding_hash,
+                    commit.record.old_email_binding_anchor_id,
+                    commit.record.new_host_id,
+                    commit.record.new_host_key_binding_hash,
+                    commit.record.new_person_authority,
+                    commit.record.new_host_identity_anchor_id,
+                    commit.record.policy_id,
+                    commit.record.policy_version,
+                    commit.record.new_address_host_binding_hash,
+                    commit.record.address_host_binding_issuer_did,
+                    commit.record.result_json,
+                    commit.record.created_at,
+                ],
+            )?;
+            tx.query_row(
+                &format!(
+                    "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
+                     FROM external_address_bindings WHERE email_address = ?1"
+                ),
+                params![commit.record.email_address],
+                external_address_binding_row,
+            )
+            .map_err(Into::into)
         })
         .await
     }

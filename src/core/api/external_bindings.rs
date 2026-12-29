@@ -59,6 +59,8 @@ use crate::core::storage::{
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
+pub mod address_migration;
+
 /// Public external-binding application/session TTL: 10 minutes.
 pub const EXTERNAL_BINDING_APPLICATION_TTL_SECS: u64 = 600;
 /// Binding-mail header secret TTL: 30 minutes.
@@ -226,6 +228,7 @@ fn map_person_trust_error(error: PersonTrustError) -> ApiError {
         | PersonTrustError::ProviderNotFound
         | PersonTrustError::ProviderAmbiguous
         | PersonTrustError::Anchor(_)
+        | PersonTrustError::AnchorVerification(_)
         | PersonTrustError::DidSdk(_)
         | PersonTrustError::Verification(_) => api_error(
             StatusCode::FORBIDDEN,
@@ -480,7 +483,7 @@ async fn require_host_currentness(
     state: &HttpState,
     host_ref: &HostRef,
     now: u64,
-) -> Result<(), ApiError> {
+) -> Result<Option<chain_sdk::did_sdk::host::HostIdentityStatus>, ApiError> {
     let Some(client) = state.anchor_client.as_ref() else {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -517,10 +520,10 @@ async fn require_host_currentness(
                     "HostIdentityStatus does not match the supplied HostRef",
                 ));
             }
-            Ok(())
+            Ok(Some(status))
         }
         // Lightweight test/embedded sources need not implement host currentness.
-        Err(ChainSdkError::Unsupported(_)) => Ok(()),
+        Err(ChainSdkError::Unsupported(_)) => Ok(None),
         Err(ChainSdkError::AnchorNotFound(_)) => Err(api_error(
             StatusCode::FORBIDDEN,
             "host_identity_not_registered",
@@ -2040,6 +2043,10 @@ mod tests {
         AnchorCreateOptions, AnchorRecord as ChainAnchorRecord, AnchorType, ChainSdkError,
         PersonProviderRecord, PersonProviderState,
     };
+    use did_sdk::migration::{
+        MigrationGrantAction, MigrationGrantSignerRole, MigrationNewHost, MigrationOldHost,
+        PersonHostMigrationGrant,
+    };
     use did_sdk::person::PersonIdentityCredentialIssueRequest;
     use did_sdk::{
         AnchorIntent, CredentialAnchorProvider, CredentialIssuer, DidSdk, DidSdkConfig,
@@ -2062,6 +2069,7 @@ mod tests {
     const PROVIDER_SEED: [u8; 32] = [0x44; 32];
     const PERSON_SEED: [u8; 32] = [0x55; 32];
     const ROOT_SEED: [u8; 32] = [0x62; 32];
+    const RECOVERY_SEED: [u8; 32] = [0x99; 32];
 
     fn now() -> u64 {
         now_secs()
@@ -2110,6 +2118,7 @@ mod tests {
         anchors: Mutex<HashMap<String, ChainAnchorRecord>>,
         providers: Vec<PersonProviderRecord>,
         person_config: DidSdkConfig,
+        gateway_host: Mutex<Option<chain_sdk::did_sdk::host::HostContext>>,
     }
 
     impl FakeAnchorSource {
@@ -2121,12 +2130,17 @@ mod tests {
                 roots: AnchorProofRoots::from_dids([root_did]).unwrap(),
                 anchors: Mutex::new(HashMap::new()),
                 providers,
+                gateway_host: Mutex::new(None),
                 person_config: DidSdkConfig {
                     store_root: dir.join("person-verifier-store"),
                     resolved_password: Some(SecretString::from("test".to_string())),
                     ..Default::default()
                 },
             }
+        }
+
+        fn set_gateway_host(&self, host: chain_sdk::did_sdk::host::HostContext) {
+            *self.gateway_host.lock().unwrap() = Some(host);
         }
 
         fn store_anchor(&self, record: ChainAnchorRecord) {
@@ -2167,8 +2181,41 @@ mod tests {
             anchor_type: AnchorType,
             payload_hash: &str,
             valid_until: u64,
-            options: AnchorCreateOptions,
+            mut options: AnchorCreateOptions,
         ) -> Result<String, ChainSdkError> {
+            if anchor_type == AnchorType::EmailBinding {
+                // Mirror ChainSdkAnchorClient::create_anchor's host-grounded
+                // EmailBinding v2 evidence so tests exercise the same verifier
+                // that runs against live chain-owner anchors.
+                let host = self
+                    .gateway_host
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("fixture gateway host");
+                options.service_id = Some(self.service_id.clone());
+                options.profile = Some("anchor.email-binding/v2".into());
+                let claims = chain_sdk::did_sdk::AnchorHostEvidenceClaims {
+                    anchor_type: anchor_type.clone(),
+                    issuer_did: self.participant.clone(),
+                    payload_hash: payload_hash.to_string(),
+                    subject: options.subject.clone(),
+                    subject_host: options.subject_host.clone(),
+                    service_id: options.service_id.clone(),
+                    delegated_by_did: None,
+                    public_payload: options.public_payload.clone(),
+                    issuer_host: host.host_ref(),
+                };
+                let input = claims.signing_input("anchor.email-binding/v2").unwrap();
+                let proof = host
+                    .sign_execution(
+                        chain_sdk::did_sdk::ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
+                        &input,
+                    )
+                    .unwrap();
+                options.issuer_host = Some(host.host_ref());
+                options.issuer_host_proof = Some(proof);
+            }
             let id = format!(
                 "anchor-external-{}",
                 uuid::Uuid::new_v4().to_string().replace('-', "")
@@ -2242,8 +2289,10 @@ mod tests {
                 issuance_date: "2026-01-01T00:00:00Z".into(),
                 expiration_date: None,
                 credential_subject: serde_json::json!({
+                    "id": subject_did,
                     "did": subject_did,
                     "email": email,
+                    "profile": "credential.email-binding-vc/v1",
                     "subject_host": subject_host,
                 }),
                 credential_status: Some(serde_json::json!({
@@ -2354,6 +2403,7 @@ mod tests {
             vec![provider_record(&provider_did)],
         ));
         let (authority, gateway_host_dir) = host_authority().await;
+        source.set_gateway_host(authority.host_context().clone());
         let (app_host, app_host_dir) = host_context().await;
 
         let issuer_dir = tempfile::tempdir().unwrap();
@@ -2383,6 +2433,7 @@ mod tests {
                     host_id: app_host.host_id().to_string(),
                     assurance: PersonAssurance::phase1_simple(),
                     display_name: Some("Alice".into()),
+                    recovery_authority: Some(did_from_seed(&RECOVERY_SEED)),
                     expiration_date: None,
                 },
                 Arc::new(TestAnchorProvider {
@@ -2506,6 +2557,7 @@ mod tests {
                     host_id: host_id.to_string(),
                     assurance: PersonAssurance::phase1_simple(),
                     display_name: Some("Second Person".into()),
+                    recovery_authority: None,
                     expiration_date: None,
                 },
                 Arc::new(TestAnchorProvider {
@@ -2733,6 +2785,135 @@ mod tests {
             .await
             .unwrap();
         bound
+    }
+
+    fn migration_grant_for(
+        fx: &Fixture,
+        new_host: &chain_sdk::did_sdk::host::HostContext,
+        new_authority_seed: &[u8; 32],
+        migration_id: &str,
+        issued_at: u64,
+        expires_at: u64,
+        scope: std::collections::BTreeSet<MigrationGrantAction>,
+    ) -> PersonHostMigrationGrant {
+        let old_host = MigrationOldHost {
+            host_id: fx.app_host.host_id().to_string(),
+            host_key_binding_hash: fx.app_host.current_host_key_binding().binding_hash(),
+            person_authority: did_from_seed(&fx.person_authority_seed),
+            credential_anchor_refs: vec![fx.credential.anchor_id().to_string()],
+        };
+        let new_host = MigrationNewHost {
+            host_id: new_host.host_id().to_string(),
+            host_key_binding_hash: new_host.current_host_key_binding().binding_hash(),
+            person_authority: did_from_seed(new_authority_seed),
+            host_identity_anchor_id: format!("0x{}", "99".repeat(32)),
+        };
+        PersonHostMigrationGrant::new(
+            migration_id,
+            fx.person.person_id.clone(),
+            old_host,
+            new_host,
+            format!("challenge-{migration_id}"),
+            issued_at,
+            expires_at,
+            scope,
+        )
+        .unwrap()
+    }
+
+    fn sign_migration_grant(
+        grant: &mut PersonHostMigrationGrant,
+        fx: &Fixture,
+        new_host: &chain_sdk::did_sdk::host::HostContext,
+        recovery_seed: Option<&[u8; 32]>,
+    ) {
+        let signing_input = grant.signing_input().unwrap();
+        if let Some(seed) = recovery_seed {
+            grant
+                .set_signature(
+                    MigrationGrantSignerRole::RecoveryAuthority,
+                    &chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(seed, &signing_input),
+                )
+                .unwrap();
+        } else {
+            grant
+                .set_signature(
+                    MigrationGrantSignerRole::OldPersonAuthority,
+                    &chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(
+                        &fx.person_authority_seed,
+                        &signing_input,
+                    ),
+                )
+                .unwrap();
+        }
+        let signature = new_host.sign_current(&signing_input).unwrap();
+        grant
+            .set_signature(MigrationGrantSignerRole::NewHostKey, &signature)
+            .unwrap();
+    }
+
+    fn migration_request(
+        grant: PersonHostMigrationGrant,
+        old: &crate::core::storage::ExternalAddressBindingRecord,
+        new_host_acceptance: Option<HostExecutionProof>,
+        old_person_identity_credential: Option<PersonIdentityCredential>,
+    ) -> address_migration::AddressMigrationReissueRequest {
+        address_migration::AddressMigrationReissueRequest {
+            grant,
+            old_address_refs: address_migration::AddressMigrationOldAddressRefs {
+                email: old.email_address.clone(),
+                address_host_binding_hash: old.address_host_binding_hash.clone(),
+                email_binding_anchor_id: old.email_binding_anchor_id.clone(),
+            },
+            old_person_identity_credential,
+            new_host_acceptance,
+        }
+    }
+
+    async fn perform_auto_migration(
+        fx: &Fixture,
+        old: &crate::core::storage::ExternalAddressBindingRecord,
+        new_host: &chain_sdk::did_sdk::host::HostContext,
+        new_authority_seed: &[u8; 32],
+        migration_id: &str,
+        use_recovery_authority: bool,
+    ) -> serde_json::Value {
+        let issued_at = now_secs();
+        let mut grant = migration_grant_for(
+            fx,
+            new_host,
+            new_authority_seed,
+            migration_id,
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(
+            &mut grant,
+            fx,
+            new_host,
+            use_recovery_authority.then_some(&RECOVERY_SEED),
+        );
+        let credential = use_recovery_authority.then(|| fx.credential.clone());
+        let first = migration_request(grant.clone(), old, None, credential.clone());
+        let Json(offer) =
+            address_migration::address_migration_reissue(State(fx.state.clone()), Json(first))
+                .await
+                .unwrap();
+        assert_eq!(
+            offer["status"], "pending_new_host_acceptance",
+            "unexpected migration offer: {offer}"
+        );
+        let claims: HostBindingClaims =
+            serde_json::from_value(offer["address_host_binding_claims"].clone()).unwrap();
+        let acceptance = accept_principal_host_binding(new_host, &claims).unwrap();
+        let second = migration_request(grant, old, Some(acceptance), credential);
+        let Json(result) =
+            address_migration::address_migration_reissue(State(fx.state.clone()), Json(second))
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "reissued");
+        result
     }
 
     #[tokio::test]
@@ -3505,5 +3686,514 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
         let _ = fx.dir;
+    }
+    #[tokio::test]
+    async fn address_migration_auto_reissue_revokes_old_and_preserves_anchor() {
+        let fx = fixture("address-migration-auto").await;
+        let email = "migrate@external.example";
+        let initial = bind_external_full(
+            &fx,
+            email,
+            "Migration User",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        assert_eq!(initial["status"], "bound");
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+        let new_authority_seed = [0x9a; 32];
+        let result = perform_auto_migration(
+            &fx,
+            &old,
+            &new_host,
+            &new_authority_seed,
+            "address-migration-auto-1",
+            false,
+        )
+        .await;
+        assert_eq!(result["status"], "reissued");
+        assert_eq!(
+            result["policy_id"],
+            address_migration::ADDRESS_MIGRATION_POLICY_ID
+        );
+        assert_eq!(
+            result["policy_version"],
+            address_migration::ADDRESS_MIGRATION_POLICY_VERSION
+        );
+        assert_eq!(result["email_binding_anchor_preserved"], true);
+        assert_eq!(
+            result["email_binding_anchor_id"],
+            old.email_binding_anchor_id
+        );
+        assert_ne!(
+            result["address_host_binding_hash"],
+            old.address_host_binding_hash.as_str()
+        );
+        let new_hash = result["address_host_binding_hash"].as_str().unwrap();
+
+        let row = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.host_id, new_host.host_id());
+        assert_eq!(
+            row.host_key_binding_hash,
+            new_host.current_host_key_binding().binding_hash()
+        );
+        assert_eq!(row.person_id, old.person_id);
+        assert_eq!(row.person_authority, did_from_seed(&new_authority_seed));
+        assert_eq!(row.mail_signing_did, old.mail_signing_did);
+        assert_eq!(row.key_agreement_public_key, old.key_agreement_public_key);
+        assert_eq!(row.email_binding_anchor_id, old.email_binding_anchor_id);
+        assert!(
+            row.valid_until <= old.valid_until,
+            "migration must never extend the old validity"
+        );
+        assert!(row.valid_until > now_secs() as i64);
+        assert_eq!(row.address_host_binding_hash, new_hash);
+
+        let old_binding = db
+            .get_address_host_binding(&old.address_host_binding_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_binding.state, "revoked");
+        let new_binding = db
+            .get_address_host_binding(new_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_binding.state, "active");
+        assert_eq!(new_binding.host_id, new_host.host_id());
+        let active = db
+            .get_active_address_host_binding(email, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.binding_hash, new_hash);
+        let anchor = fx
+            .source
+            .get_anchor(&old.email_binding_anchor_id)
+            .await
+            .unwrap();
+        assert!(!anchor.revoked);
+        assert_eq!(
+            result["email_binding_vc"]["credentialSubject"]["subject_host"],
+            new_host.host_id()
+        );
+        assert_eq!(
+            result["email_binding_vc"]["credentialStatus"]["anchorId"],
+            old.email_binding_anchor_id
+        );
+
+        // Idempotent retry: a fresh grant for the same migration/new Host returns
+        // the stored result and does not create a second active binding.
+        let issued_at = now_secs();
+        let mut again = migration_grant_for(
+            &fx,
+            &new_host,
+            &new_authority_seed,
+            "address-migration-auto-1",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut again, &fx, &new_host, None);
+        let retry = migration_request(again, &old, None, None);
+        let Json(replayed) =
+            address_migration::address_migration_reissue(State(fx.state.clone()), Json(retry))
+                .await
+                .unwrap();
+        assert_eq!(replayed["status"], "reissued");
+        assert_eq!(replayed["address_host_binding_hash"], new_hash);
+        let active_again = db
+            .get_active_address_host_binding(email, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_again.binding_hash, new_hash);
+    }
+
+    #[tokio::test]
+    async fn address_migration_recovery_authority_path_works_and_requires_credential() {
+        let fx = fixture("address-migration-recovery").await;
+        let email = "recover@external.example";
+        let _ = bind_external_full(
+            &fx,
+            email,
+            "Recovery User",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+        let issued_at = now_secs();
+        let mut missing_credential = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9b; 32],
+            "address-migration-recovery-required",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(
+            &mut missing_credential,
+            &fx,
+            &new_host,
+            Some(&RECOVERY_SEED),
+        );
+        let error = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(missing_credential, &old, None, None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+        assert_eq!(error.1.error, "migration_recovery_credential_required");
+
+        let result = perform_auto_migration(
+            &fx,
+            &old,
+            &new_host,
+            &[0x9b; 32],
+            "address-migration-recovery-1",
+            true,
+        )
+        .await;
+        assert_eq!(result["status"], "reissued");
+        assert_eq!(result["new_host_id"], new_host.host_id());
+    }
+
+    #[tokio::test]
+    async fn address_migration_invalid_old_binding_falls_back_to_needs_user() {
+        let fx = fixture("address-migration-fallback").await;
+        let email = "fallback@external.example";
+        let _ = bind_external_full(
+            &fx,
+            email,
+            "Fallback User",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        db.revoke_address_host_binding(&old.address_host_binding_hash)
+            .await
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+        let issued_at = now_secs();
+        let mut grant = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9c; 32],
+            "address-migration-fallback-1",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut grant, &fx, &new_host, None);
+        let Json(needs_user) = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(grant, &old, None, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(needs_user["status"], "needs_user");
+        assert_eq!(needs_user["fallback"], "external_binding");
+        assert_eq!(
+            needs_user["policy_id"],
+            address_migration::ADDRESS_MIGRATION_POLICY_ID
+        );
+        assert_eq!(
+            needs_user["policy_version"],
+            address_migration::ADDRESS_MIGRATION_POLICY_VERSION
+        );
+        assert_eq!(needs_user["reason"], "old_address_host_binding_not_active");
+        assert_eq!(
+            db.get_external_address_binding(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .host_id,
+            old.host_id
+        );
+        assert_eq!(
+            db.get_address_host_binding(&old.address_host_binding_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn address_migration_revoked_old_email_anchor_falls_back_to_needs_user() {
+        let fx = fixture("address-migration-anchor-fallback").await;
+        let email = "anchor-fallback@external.example";
+        let _ = bind_external_full(
+            &fx,
+            email,
+            "Anchor Fallback",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        fx.source
+            .revoke_anchor(&old.email_binding_anchor_id)
+            .await
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+        let issued_at = now_secs();
+        let mut grant = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9c; 32],
+            "address-migration-anchor-fallback-1",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut grant, &fx, &new_host, None);
+        let Json(needs_user) = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(grant, &old, None, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(needs_user["status"], "needs_user");
+        assert_eq!(needs_user["reason"], "old_email_binding_anchor_not_active");
+        assert_eq!(needs_user["fallback"], "external_binding");
+        assert_eq!(
+            db.get_external_address_binding(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .host_id,
+            old.host_id
+        );
+    }
+
+    #[tokio::test]
+    async fn address_migration_owner_collision_is_an_atomic_conflict() {
+        let fx = fixture("address-migration-collision").await;
+        let email = "collision-one@external.example";
+        let _ = bind_external_full(
+            &fx,
+            email,
+            "Collision One",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let _ = bind_external_full(
+            &fx,
+            "collision-two@external.example",
+            "Collision Two",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+        let issued_at = now_secs();
+        let mut grant = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9d; 32],
+            "address-migration-collision-1",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut grant, &fx, &new_host, None);
+        let offer = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(grant.clone(), &old, None, None)),
+        )
+        .await
+        .unwrap()
+        .0;
+        let claims: HostBindingClaims =
+            serde_json::from_value(offer["address_host_binding_claims"].clone()).unwrap();
+        let acceptance = accept_principal_host_binding(&new_host, &claims).unwrap();
+        let error = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(grant, &old, Some(acceptance), None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1.error, "person_already_has_active_address");
+        let row = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.host_id, old.host_id);
+        assert_eq!(row.address_host_binding_hash, old.address_host_binding_hash);
+        assert_eq!(
+            db.get_address_host_binding(&old.address_host_binding_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert!(db
+            .get_address_migration_record("address-migration-collision-1", email)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn address_migration_rejects_invalid_expired_and_replayed_grants() {
+        let fx = fixture("address-migration-grant-errors").await;
+        let email = "grant-errors@external.example";
+        let _ = bind_external_full(
+            &fx,
+            email,
+            "Grant Errors",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+
+        let issued_at = now_secs();
+        let mut tampered = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9e; 32],
+            "address-migration-tampered",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut tampered, &fx, &new_host, None);
+        tampered.challenge = "tampered-after-signature".into();
+        let invalid = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(tampered, &old, None, None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.0, StatusCode::FORBIDDEN);
+        assert_eq!(invalid.1.error, "migration_grant_invalid");
+
+        let expired_at = now_secs().saturating_sub(1);
+        let mut expired = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9e; 32],
+            "address-migration-expired",
+            expired_at.saturating_sub(120),
+            expired_at,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut expired, &fx, &new_host, None);
+        let gone = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(expired, &old, None, None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(gone.0, StatusCode::GONE);
+        assert_eq!(gone.1.error, "migration_grant_expired");
+
+        let mut wrong_scope = migration_grant_for(
+            &fx,
+            &new_host,
+            &[0x9e; 32],
+            "address-migration-scope",
+            issued_at,
+            issued_at + 600,
+            [MigrationGrantAction::ProviderIdentityReissue]
+                .into_iter()
+                .collect(),
+        );
+        sign_migration_grant(&mut wrong_scope, &fx, &new_host, None);
+        let scope = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(wrong_scope, &old, None, None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(scope.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(scope.1.error, "migration_scope_missing_address_reissue");
+
+        let result = perform_auto_migration(
+            &fx,
+            &old,
+            &new_host,
+            &[0x9e; 32],
+            "address-migration-replay",
+            false,
+        )
+        .await;
+        assert_eq!(result["status"], "reissued");
+        let (other_host, _other_host_dir) = host_context().await;
+        let mut replay = migration_grant_for(
+            &fx,
+            &other_host,
+            &[0x9f; 32],
+            "address-migration-replay",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut replay, &fx, &other_host, None);
+        let replayed = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(replay, &old, None, None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replayed.0, StatusCode::CONFLICT);
+        assert_eq!(replayed.1.error, "address_migration_replay_conflict");
     }
 }

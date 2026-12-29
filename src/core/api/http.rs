@@ -273,6 +273,10 @@ pub fn create_router(
             "/api/v1/public/external-bindings/unbind",
             post(crate::core::api::external_bindings::unbind_external_binding),
         )
+        .route(
+            "/api/v1/public/external-bindings/address-migration-reissue",
+            post(crate::core::api::external_bindings::address_migration::address_migration_reissue),
+        )
         .route("/api/v1/address-authority", get(get_address_authority))
         .route(
             "/api/v1/did/anchor/email/:email",
@@ -5772,6 +5776,10 @@ mod tests {
             ),
             ("POST", "/api/v1/public/external-bindings/confirm"),
             ("POST", "/api/v1/public/external-bindings/unbind"),
+            (
+                "POST",
+                "/api/v1/public/external-bindings/address-migration-reissue",
+            ),
         ] {
             let mut request = axum::http::Request::builder().method(method).uri(uri);
             if method == "POST" {
