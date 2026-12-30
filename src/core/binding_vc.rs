@@ -23,8 +23,8 @@ use chain_sdk::{
     AnchorRecord, AnchorSubject, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError,
 };
 use did_sdk::issuance_v2::{
-    IssuanceReceipt, IssuanceRequest, IssuanceV2Error, PredecessorCredentialRef,
-    ReissueAuthorization, ReissueSuccessor,
+    IssuanceAnchorMode, IssuanceReceipt, IssuanceRequest, IssuanceV2Error,
+    PredecessorCredentialRef, ReissueAuthorization, ReissueSuccessor,
 };
 use did_sdk::migration::PersonHostMigrationGrant;
 use did_sdk::server_request::{
@@ -41,8 +41,7 @@ use did_sdk::{
 };
 
 use crate::core::email_binding_issuance::{
-    email_binding_issuance_registry, finalize_email_binding_receipt, EmailBindingReissueEvidence,
-    EmailBindingReissueValidator,
+    email_binding_issuance_registry, EmailBindingReissueEvidence, EmailBindingReissueValidator,
 };
 
 /// Public input for one EmailBindingVC migration reissue.
@@ -149,15 +148,20 @@ impl EmailBindingVcIssuer {
             expiration_date: prepared.expiration_date.clone(),
             credential_status: Some(prepared.credential_status.clone()),
         };
+        let issuer_host = self.issuer_host_context()?.clone();
         let result = did_sdk
-            .issue_fresh_service_vc_v2(issuer, request, None)
+            .issue_fresh_service_vc_v2_profile(
+                issuer,
+                request,
+                IssuanceAnchorMode::PreservedExisting,
+                None,
+                move |credential| attach_email_binding_host_proof(credential, &issuer_host),
+            )
             .await
             .map_err(map_issuance_did_error)?;
-        let mut credential = result.issued.credential;
-        let issuer_host = self.issuer_host_context()?;
-        attach_email_binding_host_proof(&mut credential, issuer_host)?;
-        self.verify_final_credential(&did_sdk, &credential).await?;
-        bridge_issuance_credential(&credential)
+        self.verify_final_credential(&did_sdk, &result.issued.credential)
+            .await?;
+        bridge_issuance_credential(&result.issued.credential)
     }
 
     /// Reissue an EmailBindingVC for a Host migration while preserving the
@@ -203,7 +207,8 @@ impl EmailBindingVcIssuer {
             EMAIL_BINDING_VC_TYPE,
             authorization,
         )
-        .map_err(map_issuance_v2_error)?;
+        .map_err(map_issuance_v2_error)?
+        .preserving_existing_anchor();
         let successor = ReissueSuccessor {
             credential_type: EMAIL_BINDING_VC_TYPE.to_string(),
             claims: claims.clone(),
@@ -223,41 +228,21 @@ impl EmailBindingVcIssuer {
             .authorize_reissue(issuance_request, &validator, &())
             .await
             .map_err(map_issuance_v2_error)?;
-        dispatcher
-            .registry()
-            .verify_active_ref(EMAIL_BINDING_VC_PROFILE, authorized.policy_ref())
-            .map_err(|error| map_issuance_v2_error(IssuanceV2Error::Policy(error)))?;
-
-        // EmailBindingVC keeps the host-independent EmailBinding anchor via
-        // credentialStatus and creates no new credential anchor. The generic
-        // issue_authorized_v2 currently rejects every reissue with anchor None
-        // and cannot attach the profile's post-sign Host proof before building
-        // its receipt. Sign the exact policy-authorized request through the
-        // same did-sdk common issuance body, then attach Host proof and
-        // finalize the receipt from the final VC hash.
-        let effective_valid_until = did_sdk::effective_valid_until(
-            authorized.request().requested_valid_until,
-            authorized.max_valid_until(),
-        );
-        let mut service_request = authorized
-            .request()
-            .to_service_credential_request()
-            .map_err(map_issuance_v2_error)?;
-        service_request.expiration_date = effective_valid_until.map(rfc3339_utc);
-        did_sdk.clear_issuance_policy_registry();
-        let issued = did_sdk
-            .issue_service_vc(self.issuance_credential_issuer(), service_request, None)
+        let issuer_host = self.issuer_host_context()?.clone();
+        let result = did_sdk
+            .issue_authorized_v2_profile(
+                self.issuance_credential_issuer(),
+                authorized,
+                None,
+                move |credential| attach_email_binding_host_proof(credential, &issuer_host),
+            )
             .await
             .map_err(map_issuance_did_error)?;
-        let mut credential = issued.credential;
-        let issuer_host = self.issuer_host_context()?;
-        attach_email_binding_host_proof(&mut credential, issuer_host)?;
-        self.verify_final_credential(&did_sdk, &credential).await?;
-        let receipt = finalize_email_binding_receipt(&authorized, &credential)
-            .map_err(map_issuance_v2_error)?;
+        self.verify_final_credential(&did_sdk, &result.issued.credential)
+            .await?;
         Ok(EmailBindingMigrationIssuance {
-            credential: bridge_issuance_credential(&credential)?,
-            receipt,
+            credential: bridge_issuance_credential(&result.issued.credential)?,
+            receipt: result.receipt,
         })
     }
 
@@ -441,21 +426,21 @@ fn email_binding_claims(
     })
 }
 
-/// Attach the separate issuer-Host proof after issuer signing.
+/// Attach the separate issuer-Host proof inside did-sdk's v2 finalize hook.
 ///
-/// did-sdk's unified issuance-v2 core has no EmailBinding post-sign hook. The
-/// signing input is reconstructed from the public did-sdk helpers so the Host
-/// proof is bound to the exact issuer-signed VC body, then verified through
-/// did-sdk's host-evidence verifier. The final receipt is built only after this
-/// mutation (see [`finalize_email_binding_receipt`]).
+/// did-sdk computes the issuance receipt after this callback returns, so the
+/// final `vc_hash` includes `host_proof`. The signing input is reconstructed
+/// from the public did-sdk helpers so the Host proof is bound to the exact
+/// issuer-signed VC body, then verified through did-sdk's host-evidence
+/// verifier.
 fn attach_email_binding_host_proof(
     credential: &mut IssuanceVerifiableCredential,
     issuer_host: &HostContext,
-) -> Result<(), ChainSdkError> {
+) -> Result<(), IssuanceDidSdkError> {
     let expected_issuer_host = serde_json::to_value(issuer_host.host_ref())
-        .map_err(|error| ChainSdkError::InvalidArgument(error.to_string()))?;
+        .map_err(|error| IssuanceDidSdkError::InvalidArgument(error.to_string()))?;
     if credential.credential_subject.get("issuer_host") != Some(&expected_issuer_host) {
-        return Err(ChainSdkError::SigningFailed(
+        return Err(IssuanceDidSdkError::SigningFailed(
             "EmailBindingVC issuer_host does not match the Gateway Host".into(),
         ));
     }
@@ -464,13 +449,11 @@ fn attach_email_binding_host_proof(
         .get("id")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(&credential.issuer);
-    let credential_type = credential
-        .types
-        .last()
-        .map(String::as_str)
-        .ok_or_else(|| ChainSdkError::SigningFailed("EmailBindingVC has no type".into()))?;
-    let without_proof =
-        did_sdk::vc_hash_without_proof(credential).map_err(map_issuance_did_error)?;
+    let credential_type =
+        credential.types.last().map(String::as_str).ok_or_else(|| {
+            IssuanceDidSdkError::SigningFailed("EmailBindingVC has no type".into())
+        })?;
+    let without_proof = did_sdk::vc_hash_without_proof(credential)?;
     let signing_input = did_sdk::keyvault_core::signing_input::issued_vc_v1(
         &credential.issuer,
         subject_did,
@@ -479,15 +462,14 @@ fn attach_email_binding_host_proof(
     );
     let chain_proof = issuer_host
         .sign_execution(EMAIL_BINDING_VC_ISSUE_PURPOSE, &signing_input)
-        .map_err(|error| ChainSdkError::SigningFailed(error.to_string()))?;
+        .map_err(|error| IssuanceDidSdkError::SigningFailed(error.to_string()))?;
     let proof_value = serde_json::to_value(chain_proof)
-        .map_err(|error| ChainSdkError::InvalidArgument(error.to_string()))?;
-    credential.host_proof =
-        Some(serde_json::from_value(proof_value).map_err(|error| {
-            ChainSdkError::InvalidArgument(format!("host proof bridge: {error}"))
-        })?);
+        .map_err(|error| IssuanceDidSdkError::InvalidArgument(error.to_string()))?;
+    credential.host_proof = Some(serde_json::from_value(proof_value).map_err(|error| {
+        IssuanceDidSdkError::InvalidArgument(format!("host proof bridge: {error}"))
+    })?);
     did_sdk::verify_email_binding_vc_host_evidence(credential)
-        .map_err(|error| ChainSdkError::SigningFailed(error.to_string()))?;
+        .map_err(|error| IssuanceDidSdkError::VcVerificationFailed(error.to_string()))?;
     Ok(())
 }
 

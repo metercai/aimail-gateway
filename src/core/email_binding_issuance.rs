@@ -1,26 +1,23 @@
-//! Versioned issuer policy and shared issuance-v2 glue for EmailBindingVC.
+//! Versioned issuer policy and shared issuance-v2 validator for EmailBindingVC.
 //!
 //! Track B introduces `did_sdk::issuance_v2` and a required issuer policy for
-//! W3C credential profiles. EmailBindingVC has two profile-specific needs the
-//! generic v2 signer does not yet expose:
+//! W3C credential profiles. EmailBindingVC has two profile-specific
+//! requirements: its separate Host execution proof attaches after issuer
+//! signing, and it keeps the host-independent EmailBinding anchor through
+//! `credentialStatus` instead of creating a new top-level anchor.
 //!
-//! 1. the issuer signs the VC first and the separate Host execution proof is
-//!    attached afterwards, which changes the final `vc_hash`; and
-//! 2. an EmailBindingVC has no top-level `IssuedVc` anchor (it points at the
-//!    preserved EmailBinding anchor through `credentialStatus`), so reissue
-//!    must not require a new credential-anchor provider.
-//!
-//! The policy and shared v2 authorization types are used here. The receipt is
-//! finalized in the gateway after Host proof attachment, using the final VC
-//! hash (never a pre-proof hash). This module is the narrow profile-specific
-//! companion to the did-sdk v2 core.
+//! did-sdk 4869e05 handles both with `IssuanceAnchorMode::PreservedExisting`
+//! and the `issue_*_v2_profile` finalize hook: the hook attaches/verifies the
+//! Host proof before the shared receipt (including its final `vc_hash`) is
+//! built. This module supplies the Gateway's versioned policy and validator;
+//! receipt construction stays in did-sdk and is not reimplemented here.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use did_sdk::issuance_v2::{
-    AuthorizedIssuance, IssuanceReceipt, IssuanceV2Error, IssuedCredentialRef,
-    PredecessorCredentialRef, ReissueAuthorization, ReissueSuccessor, ReissueValidator,
+    IssuanceV2Error, PredecessorCredentialRef, ReissueAuthorization, ReissueSuccessor,
+    ReissueValidator,
 };
 use did_sdk::migration::{MigrationGrantAction, PersonHostMigrationGrant};
 use did_sdk::{
@@ -324,71 +321,6 @@ impl ReissueValidator for EmailBindingReissueValidator {
     }
 }
 
-/// Build the audit receipt after the EmailBinding Host proof is attached.
-///
-/// This is the profile-specific finalizer for the did-sdk v2 receipt timing
-/// gap: the generic `build_receipt` runs immediately after issuer signing and
-/// therefore hashes a VC without `host_proof`. Here the final VC (including
-/// Host proof) is hashed instead. The receipt is unsigned audit output and
-/// records the policy reference, reason, predecessor and migration evidence
-/// from the shared [`AuthorizedIssuance`] token.
-pub fn finalize_email_binding_receipt(
-    authorized: &AuthorizedIssuance,
-    credential: &did_sdk::VerifiableCredential,
-) -> Result<IssuanceReceipt, IssuanceV2Error> {
-    let receipt_error = |detail: String| IssuanceV2Error::Receipt(detail);
-    let request = authorized.request();
-    if credential.issuer != request.issuer
-        || credential.types.last().map(String::as_str) != Some(request.credential_type.as_str())
-        || credential.credential_subject != request.claims
-    {
-        return Err(receipt_error(
-            "final VC does not match the policy-authorized issuance".into(),
-        ));
-    }
-    if credential.proof.is_none() || credential.host_proof.is_none() {
-        return Err(receipt_error(
-            "EmailBindingVC receipt requires the issuer proof and attached Host proof".into(),
-        ));
-    }
-    if credential.anchor_id.is_some() {
-        return Err(receipt_error(
-            "EmailBindingVC must not carry a new top-level credential anchor".into(),
-        ));
-    }
-    let vc_hash = did_sdk::vc_hash(credential)
-        .map_err(|error| receipt_error(format!("final VC hash: {error}")))?;
-    let effective_valid_until = credential
-        .expiration_date
-        .as_deref()
-        .map(|value| {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map(|parsed| parsed.timestamp() as u64)
-                .map_err(|error| receipt_error(format!("expirationDate: {error}")))
-        })
-        .transpose()?;
-    let context = authorized.policy_context();
-    Ok(IssuanceReceipt {
-        profile: request.profile.clone(),
-        policy_id: authorized.policy_ref().policy_id.clone(),
-        policy_version: authorized.policy_ref().version,
-        issuance_reason: context.issuance_reason(),
-        predecessor: context.predecessor().cloned(),
-        migration_id: context.migration_id().map(str::to_string),
-        authorization_digest: context.grant_digest().map(str::to_string),
-        expected_new_host: context.expected_new_host().cloned(),
-        new_credential: IssuedCredentialRef {
-            vc_hash,
-            issuer: credential.issuer.clone(),
-            credential_type: credential.types.last().cloned().unwrap_or_default(),
-        },
-        // EmailBindingVC keeps the host-independent EmailBinding anchor via
-        // credentialStatus; this profile creates no new top-level anchor.
-        new_anchor: None,
-        effective_valid_until,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -519,93 +451,146 @@ mod tests {
         assert!(registry.check_required(&other).is_err());
     }
 
-    #[tokio::test]
-    async fn fresh_authorization_uses_policy_context_and_receipt_hash_after_host_proof() {
-        use did_sdk::issuance_v2::ProfileReissueDispatcher;
+    struct TestSigner {
+        sdk: Arc<did_sdk::DidSdk>,
+        did: String,
+    }
 
-        let registry =
-            email_binding_issuance_registry(ISSUER, ISSUER_HOST_ID, ISSUER_HOST_HKB, Some(100))
-                .unwrap();
-        let request = did_sdk::issuance_v2::IssuanceRequest::fresh(
-            ISSUER,
-            EMAIL_BINDING_VC_PROFILE,
-            EMAIL_BINDING_VC_TYPE,
-            claims(SUBJECT_HOST),
-            Some(200),
-        );
-        let dispatcher = ProfileReissueDispatcher::new(registry);
-        let authorized = dispatcher.authorize_fresh(request.clone()).unwrap();
-        assert_eq!(
-            authorized.policy_context().issuance_reason(),
-            IssuanceReason::Fresh
-        );
-        assert_eq!(
-            authorized.policy_ref().policy_id,
-            EMAIL_BINDING_ISSUANCE_POLICY_ID
-        );
-        assert_eq!(
-            authorized.policy_ref().version,
-            EMAIL_BINDING_ISSUANCE_POLICY_VERSION
-        );
+    #[async_trait::async_trait]
+    impl did_sdk::CredentialIssuer for TestSigner {
+        fn issuer_did(&self) -> &str {
+            &self.did
+        }
 
-        let mut vc: did_sdk::VerifiableCredential = serde_json::from_value(json!({
-            "@context": ["https://www.w3.org/ns/credentials/v2"],
-            "id": "urn:uuid:email-binding-receipt-test",
-            "type": ["VerifiableCredential", EMAIL_BINDING_VC_TYPE],
-            "issuer": ISSUER,
-            "issuanceDate": "1970-01-01T00:00:00Z",
-            "expirationDate": "1970-01-01T00:03:20Z",
-            "credentialSubject": claims(SUBJECT_HOST),
-            "proof": {
-                "type": "Ed25519Signature2020",
-                "created": 100,
-                "verificationMethod": format!("{ISSUER}#key-1"),
-                "jws": "test"
-            }
-        }))
+        async fn sign_credential(
+            &self,
+            signing_input: &[u8],
+        ) -> Result<did_sdk::Signature, did_sdk::DidSdkError> {
+            self.sdk
+                .sign_with_did(
+                    &self.did,
+                    signing_input,
+                    did_sdk::SigningContext {
+                        purpose: "credential-issue".into(),
+                        payload_summary: "gateway EmailBinding issuance test".into(),
+                        requestor: None,
+                    },
+                )
+                .await
+        }
+    }
+
+    fn test_sdk(dir: &std::path::Path) -> Arc<did_sdk::DidSdk> {
+        let config = did_sdk::DidSdkConfig {
+            store_root: dir.join("vc"),
+            key_vault_scheme: "memory-keystore".into(),
+            resolved_password: Some(secrecy::SecretString::from("test".to_string())),
+            ..Default::default()
+        };
+        let sdk = did_sdk::build_did_sdk_with_vault(
+            &config,
+            Arc::new(did_sdk::keyvault_core::MemoryKeystore::new()),
+        )
         .unwrap();
-        let pre_host_proof_hash = did_sdk::vc_hash(&vc).unwrap();
-        vc.host_proof = Some(did_sdk::host::HostExecutionProof {
+        sdk.set_request_handler(Arc::new(did_sdk::server_request::AutoConfirmHandler));
+        sdk
+    }
+
+    fn dummy_host_proof() -> did_sdk::host::HostExecutionProof {
+        did_sdk::host::HostExecutionProof {
             profile: "host.execution-proof/v2".into(),
             purpose: did_sdk::EMAIL_BINDING_VC_ISSUE_PURPOSE.into(),
             payload_hash: format!("blake2b:{}", "d".repeat(64)),
             host_id: ISSUER_HOST_ID.into(),
             host_key_binding_hash: ISSUER_HOST_HKB.into(),
-            issued_at: 100,
-            nonce: "test".into(),
-            signature: vec![0u8; 64],
-        });
-        let final_hash = did_sdk::vc_hash(&vc).unwrap();
-        assert_ne!(pre_host_proof_hash, final_hash);
-        let receipt = finalize_email_binding_receipt(&authorized, &vc).unwrap();
-        assert_eq!(receipt.new_credential.vc_hash, final_hash);
-        assert_eq!(receipt.policy_id, EMAIL_BINDING_ISSUANCE_POLICY_ID);
-        assert_eq!(
-            receipt.policy_version,
-            EMAIL_BINDING_ISSUANCE_POLICY_VERSION
-        );
-        assert_eq!(receipt.issuance_reason, IssuanceReason::Fresh);
-        assert!(receipt.predecessor.is_none());
-        assert!(receipt.new_anchor.is_none());
-        assert_eq!(receipt.effective_valid_until, Some(200));
+            issued_at: 1,
+            nonce: "00".repeat(32),
+            signature: vec![0x33; 64],
+        }
+    }
+
+    fn email_credential_status(anchor_id: &str) -> Value {
+        json!({
+            "id": format!("chain:{anchor_id}"),
+            "type": "AnchorStatus",
+            "anchorId": anchor_id,
+        })
     }
 
     #[tokio::test]
-    async fn reissue_authorization_records_predecessor_reason_and_receipt_context() {
-        use did_sdk::issuance_v2::{ProfileReissueDispatcher, ReissueAuthorization};
+    async fn did_sdk_fresh_profile_helper_accepts_gateway_policy_and_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = test_sdk(dir.path());
+        let did = sdk.generate_did_key().await.unwrap();
+        let registry =
+            email_binding_issuance_registry(&did, ISSUER_HOST_ID, ISSUER_HOST_HKB, None).unwrap();
+        sdk.set_issuance_policy_registry(registry);
+        let issuer = Arc::new(TestSigner {
+            sdk: sdk.clone(),
+            did: did.clone(),
+        });
+        let request = did_sdk::ServiceCredentialRequest {
+            credential_type: EMAIL_BINDING_VC_TYPE.into(),
+            credential_subject: claims(SUBJECT_HOST),
+            disclosable: Vec::new(),
+            expiration_date: Some("2100-01-01T00:00:00Z".into()),
+            credential_status: Some(email_credential_status("anchor-email-binding-old")),
+        };
+        let result = sdk
+            .issue_fresh_service_vc_v2_profile(
+                issuer,
+                request,
+                did_sdk::issuance_v2::IssuanceAnchorMode::PreservedExisting,
+                None,
+                |vc| {
+                    vc.host_proof = Some(dummy_host_proof());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.receipt.issuance_reason, IssuanceReason::Fresh);
+        assert_eq!(result.receipt.policy_id, EMAIL_BINDING_ISSUANCE_POLICY_ID);
+        assert_eq!(
+            result.receipt.policy_version,
+            EMAIL_BINDING_ISSUANCE_POLICY_VERSION
+        );
+        assert!(result.receipt.new_anchor.is_none());
+        assert_eq!(
+            result.receipt.new_credential.vc_hash,
+            did_sdk::vc_hash(&result.issued.credential).unwrap()
+        );
+        assert!(result.issued.credential.host_proof.is_some());
+        assert!(result.issued.credential.anchor_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn did_sdk_reissue_profile_helper_records_predecessor_and_receipt() {
+        use did_sdk::issuance_v2::{IssuanceRequest, ReissueAuthorization};
         use did_sdk::migration::{MigrationNewHost, MigrationOldHost};
 
-        let old_host_authority = "did:key:z6MknuKmtg6T5SrakoHT8x1ri6rht2rwk2dburBTnwEQaPFH";
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = test_sdk(dir.path());
+        let did = sdk.generate_did_key().await.unwrap();
+        let registry =
+            email_binding_issuance_registry(&did, ISSUER_HOST_ID, ISSUER_HOST_HKB, None).unwrap();
+        sdk.set_issuance_policy_registry(registry);
+        let issuer = Arc::new(TestSigner {
+            sdk: sdk.clone(),
+            did: did.clone(),
+        });
+
+        let old_authority = "did:key:z6MknuKmtg6T5SrakoHT8x1ri6rht2rwk2dburBTnwEQaPFH";
         let new_authority = "did:key:z6Mkhdo5SWmTrAZiXuqN6Rgen6rkck9X45DHGzhmrr2WpmLH";
         let new_host = "did:key:z6MkvJhMHJzG24x4xoKuFP9zhej19dW2FiobBiMTcT254HV1";
-        let person = did_sdk::Person::with_new_id(old_host_authority).unwrap();
+        let person = did_sdk::Person::with_new_id(old_authority).unwrap();
         let grant = PersonHostMigrationGrant::new(
             "receipt-migration-1",
             person.person_id.clone(),
             MigrationOldHost {
                 host_id: SUBJECT_HOST.into(),
                 host_key_binding_hash: format!("blake2b:{}", "1".repeat(64)),
-                person_authority: old_host_authority.into(),
+                person_authority: old_authority.into(),
                 credential_anchor_refs: Vec::new(),
             },
             MigrationNewHost {
@@ -621,36 +606,30 @@ mod tests {
         )
         .unwrap();
         let predecessor =
-            PredecessorCredentialRef::new("a".repeat(64), "anchor-email-binding-old", ISSUER)
+            PredecessorCredentialRef::new("a".repeat(64), "anchor-email-binding-old", &did)
                 .unwrap();
         let authorization =
             ReissueAuthorization::from_host_migration_grant(predecessor.clone(), &grant).unwrap();
         let successor_claims = claims(new_host);
         let mut successor =
-            ReissueSuccessor::new(EMAIL_BINDING_VC_TYPE, successor_claims.clone(), Some(200));
-        successor.credential_status = Some(json!({
-            "id": "chain:anchor-email-binding-old",
-            "type": "AnchorStatus",
-            "anchorId": "anchor-email-binding-old"
-        }));
-        let credential_status = successor.credential_status.clone();
+            ReissueSuccessor::new(EMAIL_BINDING_VC_TYPE, successor_claims, Some(2_000_000_000));
+        successor.credential_status = Some(email_credential_status("anchor-email-binding-old"));
         let validator = EmailBindingReissueValidator::new(EmailBindingReissueEvidence {
             grant: grant.clone(),
             predecessor: predecessor.clone(),
             successor,
         });
-        let registry =
-            email_binding_issuance_registry(ISSUER, ISSUER_HOST_ID, ISSUER_HOST_HKB, Some(100))
-                .unwrap();
-        let request = did_sdk::issuance_v2::IssuanceRequest::reissue_intent(
-            ISSUER,
+        let request = IssuanceRequest::reissue_intent(
+            did.clone(),
             EMAIL_BINDING_VC_PROFILE,
             EMAIL_BINDING_VC_TYPE,
             authorization.clone(),
         )
-        .unwrap();
-        let dispatcher = ProfileReissueDispatcher::new(registry);
-        let authorized = dispatcher
+        .unwrap()
+        .preserving_existing_anchor();
+        let authorized = sdk
+            .issuance_v2_dispatcher()
+            .unwrap()
             .authorize_reissue(request, &validator, &())
             .await
             .unwrap();
@@ -662,52 +641,30 @@ mod tests {
             authorized.policy_context().predecessor(),
             Some(&predecessor)
         );
+        let result = sdk
+            .issue_authorized_v2_profile(issuer, authorized, None, |vc| {
+                vc.host_proof = Some(dummy_host_proof());
+                Ok(())
+            })
+            .await
+            .unwrap();
         assert_eq!(
-            authorized.policy_context().migration_id(),
-            Some("receipt-migration-1")
-        );
-        let mut vc: did_sdk::VerifiableCredential = serde_json::from_value(json!({
-            "@context": ["https://www.w3.org/ns/credentials/v2"],
-            "id": "urn:uuid:email-binding-reissue-receipt-test",
-            "type": ["VerifiableCredential", EMAIL_BINDING_VC_TYPE],
-            "issuer": ISSUER,
-            "issuanceDate": "1970-01-01T00:00:00Z",
-            "expirationDate": "1970-01-01T00:03:20Z",
-            "credentialSubject": successor_claims,
-            "credentialStatus": credential_status.unwrap(),
-            "proof": {
-                "type": "Ed25519Signature2020",
-                "created": 100,
-                "verificationMethod": format!("{ISSUER}#key-1"),
-                "jws": "test"
-            }
-        }))
-        .unwrap();
-        vc.host_proof = Some(did_sdk::host::HostExecutionProof {
-            profile: "host.execution-proof/v2".into(),
-            purpose: did_sdk::EMAIL_BINDING_VC_ISSUE_PURPOSE.into(),
-            payload_hash: format!("blake2b:{}", "e".repeat(64)),
-            host_id: ISSUER_HOST_ID.into(),
-            host_key_binding_hash: ISSUER_HOST_HKB.into(),
-            issued_at: 100,
-            nonce: "test".into(),
-            signature: vec![0u8; 64],
-        });
-        let receipt = finalize_email_binding_receipt(&authorized, &vc).unwrap();
-        assert_eq!(
-            receipt.issuance_reason,
+            result.receipt.issuance_reason,
             IssuanceReason::HostMigrationReissue
         );
-        assert_eq!(receipt.predecessor, Some(predecessor));
-        assert_eq!(receipt.migration_id.as_deref(), Some("receipt-migration-1"));
+        assert_eq!(result.receipt.predecessor, Some(predecessor));
         assert_eq!(
-            receipt.authorization_digest,
+            result.receipt.migration_id.as_deref(),
+            Some("receipt-migration-1")
+        );
+        assert_eq!(
+            result.receipt.authorization_digest,
             Some(authorization.authorization_digest)
         );
+        assert!(result.receipt.new_anchor.is_none());
         assert_eq!(
-            receipt.new_credential.vc_hash,
-            did_sdk::vc_hash(&vc).unwrap()
+            result.receipt.new_credential.vc_hash,
+            did_sdk::vc_hash(&result.issued.credential).unwrap()
         );
-        assert!(receipt.new_anchor.is_none());
     }
 }

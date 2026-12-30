@@ -505,31 +505,45 @@ did-sdk's unified issuance-v2 policy context:
 - the registry is issuer-process-local; v2 issuance fails closed without an
   active policy for the exact EmailBindingVC profile.
 
-Fresh issuance (`issue_email_binding_vc`) now builds an `IssuanceRequest` with
-`IssuanceOrigin::Fresh`, obtains `AuthorizedIssuance` through
-`ProfileReissueDispatcher::authorize_fresh`, and signs via
-`DidSdk::issue_fresh_service_vc_v2`. It still creates no top-level IssuedVc
-anchor (the credential points at the EmailBinding anchor via
-`credentialStatus.anchorId`).
+Fresh issuance (`issue_email_binding_vc`) now uses did-sdk's
+`DidSdk::issue_fresh_service_vc_v2_profile` with
+`IssuanceAnchorMode::PreservedExisting`, `anchor = None`, and a finalize hook.
+The hook attaches and verifies the EmailBinding Host proof after issuer signing
+but before did-sdk builds the receipt. It creates no top-level IssuedVc anchor;
+the credential points at the preserved EmailBinding anchor through
+`credentialStatus.anchorId`, which did-sdk requires for the allowlisted
+EmailBindingVC preserved-anchor mode.
 
-Address-migration reissue now builds the shared `ReissueAuthorization` from the
+Address-migration reissue builds the shared `ReissueAuthorization` from the
 complete signed grant (`from_host_migration_grant`), a profile-specific
 `EmailBindingReissueValidator` checked by
 `ProfileReissueDispatcher::authorize_reissue`, and an `IssuanceRequest` with
-`IssuanceReason::HostMigrationReissue`. The policy context carries predecessor
-`vc_hash`/anchor/issuer, `migration_id`, complete grant digest and
+`IssuanceReason::HostMigrationReissue` and
+`.preserving_existing_anchor()`. The dispatcher checks the authorized request
+has `credentialStatus.anchorId == predecessor.anchor_id`. The returned
+`AuthorizedIssuance` token is passed to
+`DidSdk::issue_authorized_v2_profile(..., None, finalize_hook)`; there is no
+manual signing or registry-clearing bridge. The policy context carries
+predecessor `vc_hash`/anchor/issuer, `migration_id`, complete grant digest and
 `expected_new_host`. Existing two-phase acceptance, old AddressHostBinding
 revocation, preserved EmailBinding anchor and no-double-active-address behavior
 are unchanged.
 
 ### Receipt finalization and response
 
-Did-sdk's generic v2 receipt is built immediately after issuer signing, before
-the EmailBinding-specific Host proof is attached. The Gateway therefore
-finalizes the shared `IssuanceReceipt` only after `host_proof` is attached and
-after verifying the Host evidence, using `did_sdk::vc_hash(final_vc)`. It does
-not emit a pre-proof hash. The response now contains an `issuance_v2` object
-when the production chain-sdk source issues the VC:
+did-sdk `4869e05` supports both required profile behaviors natively:
+
+- `IssuanceAnchorMode::PreservedExisting` is restricted to the EmailBindingVC
+  allowlist and requires the `credentialStatus.anchorId` to equal the
+  predecessor anchor for reissue; `anchor = None` is accepted only in this mode.
+- `issue_authorized_v2_profile` / `issue_fresh_service_vc_v2_profile` run a
+  finalize hook after issuer signing and before `IssuanceReceipt` is built. The
+  Gateway's hook attaches and verifies `host_proof`; did-sdk rejects any hook
+  change beyond `host_proof` and then hashes the final credential. Its
+  `result.receipt` is used directly (not rebuilt or modified by the Gateway).
+
+The response now contains an `issuance_v2` object when the production chain-sdk
+source issues the VC:
 
 ```json
 {
@@ -551,37 +565,7 @@ when the production chain-sdk source issues the VC:
 
 `new_anchor` is null because EmailBinding reissue keeps the existing
 host-independent EmailBinding anchor and creates no new top-level credential
-anchor. `new_credential.vc_hash` is the final VC hash after the separate Host
-proof is present. The receipt also remains inside the stored migration
+anchor. `new_credential.vc_hash` is the did-sdk receipt hash of the final VC
+after Host proof attachment. The receipt remains inside the stored migration
 `result_json`, so an idempotent retry returns the same receipt. Lightweight test
 sources that do not implement v2 issuance return `issuance_v2: null`.
-
-### did-sdk API gap (not edited here)
-
-Gateway adoption cannot use `DidSdk::issue_authorized_v2` directly today for
-EmailBinding, for two independent reasons:
-
-1. The generic v2 signer builds/finalizes its receipt from the
-   issuer-signed VC and has no profile post-sign hook, so attaching
-   `credential.email-binding-vc/v1`'s `host_proof` afterwards invalidates
-   `receipt.new_credential.vc_hash`.
-2. `issue_authorized_v2` rejects every Reissue when `anchor` is `None` ("reissue
-   requires a new credential anchor provider"). EmailBinding reissue preserves
-   its EmailBinding anchor referenced through `credentialStatus` and has no new
-   IssuedVc anchor to provide.
-
-The Gateway currently uses the shared v2 request, authorization, dispatcher,
-validator, policy context and receipt types, signs the exact policy-authorized
-request through did-sdk's common issuance body, then attaches Host proof and
-finalizes the receipt. Needed did-sdk profile hook (one possible shape):
-
-- `DidSdk::issue_authorized_v2_profile(issuer, authorized, anchor: Option<_>,
-  finalize: impl FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError>) -> Result<IssuanceResult, DidSdkError>`
-  where the finalize callback runs after issuer proof but before the receipt is
-  built (and anchor may stay `None` for a preserved-anchor profile); or
-- make `AuthorizedIssuance::build_receipt` / a `build_receipt_after` finalizer
-  public and allow `issue_authorized_v2` to take a profile-specific anchor
-  option so the final post-proof `vc_hash` is used.
-
-Until such an API exists, the gateway-side finalized receipt is documented and
-must never be replaced by the generic pre-host-proof receipt hash.
