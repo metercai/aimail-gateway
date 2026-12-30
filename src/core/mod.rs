@@ -9,6 +9,7 @@ pub mod did;
 pub mod did_auth;
 pub mod domain_control;
 pub mod email;
+pub mod email_binding_issuance;
 pub mod errors;
 pub mod factory;
 pub mod host_authority;

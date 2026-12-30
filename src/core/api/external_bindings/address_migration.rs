@@ -21,6 +21,7 @@
 
 use super::*;
 use crate::core::anchor::{verify_email_binding_anchor, AnchorVerifyError};
+use crate::core::binding_vc::EmailBindingMigrationRequest;
 use crate::core::person_trust::verify_person_credential_for_migration;
 use crate::core::storage::{
     AddressHostBindingRecord, ExternalAddressBindingRecord, ExternalAddressMigrationCommit,
@@ -709,14 +710,39 @@ pub async fn address_migration_reissue(
         ));
     }
 
-    let Some(new_vc) = client
-        .issue_email_binding_vc_for_migration(
-            &old.mail_signing_did,
-            &email,
-            &old.email_binding_anchor_id,
-            &old.host_id,
-            &grant.new_host.host_id,
+    let predecessor_vc_json = old.email_binding_vc_json.as_deref().ok_or_else(|| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "old_email_binding_vc_missing",
+            "active migration evidence has no stored EmailBindingVC",
         )
+    })?;
+    let predecessor_vc: did_sdk::VerifiableCredential = serde_json::from_str(predecessor_vc_json)
+        .map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "old_email_binding_vc_invalid",
+            error.to_string(),
+        )
+    })?;
+    let predecessor_vc_hash = did_sdk::vc_hash(&predecessor_vc).map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "old_email_binding_vc_hash_failed",
+            error.to_string(),
+        )
+    })?;
+    let migration_request = EmailBindingMigrationRequest {
+        subject_did: old.mail_signing_did.clone(),
+        email: email.clone(),
+        anchor_id: old.email_binding_anchor_id.clone(),
+        old_subject_host: old.host_id.clone(),
+        new_subject_host: grant.new_host.host_id.clone(),
+        grant: grant.clone(),
+        predecessor_vc_hash,
+    };
+    let v2_issuance = client
+        .issue_email_binding_vc_for_migration_v2(&migration_request)
         .await
         .map_err(|error| {
             api_error(
@@ -724,13 +750,35 @@ pub async fn address_migration_reissue(
                 "email_binding_vc_failed",
                 error.to_string(),
             )
-        })?
-    else {
-        return Err(api_error(
-            StatusCode::BAD_GATEWAY,
-            "email_binding_vc_unavailable",
-            "the anchor source did not reissue an EmailBindingVC for the migration",
-        ));
+        })?;
+    let (new_vc, issuance_receipt) = if let Some(issued) = v2_issuance {
+        (issued.credential, Some(issued.receipt))
+    } else {
+        // Lightweight test/embedded anchor sources do not implement v2 issuance.
+        let Some(vc) = client
+            .issue_email_binding_vc_for_migration(
+                &old.mail_signing_did,
+                &email,
+                &old.email_binding_anchor_id,
+                &old.host_id,
+                &grant.new_host.host_id,
+            )
+            .await
+            .map_err(|error| {
+                api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "email_binding_vc_failed",
+                    error.to_string(),
+                )
+            })?
+        else {
+            return Err(api_error(
+                StatusCode::BAD_GATEWAY,
+                "email_binding_vc_unavailable",
+                "the anchor source did not reissue an EmailBindingVC for the migration",
+            ));
+        };
+        (vc, None)
     };
     if new_vc
         .credential_subject
@@ -775,6 +823,19 @@ pub async fn address_migration_reissue(
         "email_binding_anchor_preserved": true,
         "email_binding_anchor_id": old.email_binding_anchor_id,
         "email_binding_vc": new_vc,
+        "issuance_v2": issuance_receipt.as_ref().map(|receipt| serde_json::json!({
+            "policy_id": receipt.policy_id,
+            "policy_version": receipt.policy_version,
+            "issuance_reason": receipt.issuance_reason,
+            "predecessor": receipt.predecessor,
+            "migration_id": receipt.migration_id,
+            "authorization_digest": receipt.authorization_digest,
+            "expected_new_host": receipt.expected_new_host,
+            "new_credential": receipt.new_credential,
+            "new_anchor": receipt.new_anchor,
+            "effective_valid_until": receipt.effective_valid_until,
+            "receipt": receipt,
+        })),
         "valid_from": claims.valid_from,
         "valid_until": valid_until,
     });

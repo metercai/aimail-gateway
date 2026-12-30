@@ -6,11 +6,13 @@
 
 use std::sync::Arc;
 
-use crate::core::binding_vc::EmailBindingVcIssuer;
+use crate::core::binding_vc::{
+    EmailBindingMigrationIssuance, EmailBindingMigrationRequest, EmailBindingVcIssuer,
+};
 use async_trait::async_trait;
 use chain_sdk::did_sdk::{
     AnchorClaimContext, AnchorError, AnchorEvidence, AnchorHostEvidenceClaims, AnchorProofRoots,
-    AnchorProofV1Verifier, AnchorProofVerifier, AnchorVerifier, DidSdkConfig, Expectation,
+    AnchorProofV1Verifier, AnchorProofVerifier, AnchorVerifier, Expectation,
     ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE, ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
     DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE,
 };
@@ -175,6 +177,16 @@ pub trait AnchorSource: Send + Sync {
             .await
     }
 
+    /// Issue the successor EmailBindingVC through the issuance-v2 policy and
+    /// receipt path. The default is for lightweight test/embedding sources;
+    /// production chain-sdk sources override it.
+    async fn issue_email_binding_vc_for_migration_v2(
+        &self,
+        _migration: &EmailBindingMigrationRequest,
+    ) -> Result<Option<EmailBindingMigrationIssuance>, ChainSdkError> {
+        Ok(None)
+    }
+
     /// Direct did-sdk configuration for typed Phase 1 Person credential
     /// verification. The direct `did-sdk` dependency carries the `person`
     /// module; the chain-sdk actor above re-exports its own did-sdk wire types.
@@ -294,11 +306,6 @@ pub async fn from_config(
              did:web issuer proofs need a host DID resolver"
         );
     }
-    let did_sdk_config = DidSdkConfig {
-        store_root: config.vc_storage_path.clone(),
-        resolved_password: resolved_password.clone(),
-        ..Default::default()
-    };
     let person_did_sdk_config = did_sdk::DidSdkConfig {
         store_root: config.vc_storage_path.clone(),
         resolved_password: resolved_password.clone(),
@@ -307,7 +314,7 @@ pub async fn from_config(
     let vc_issuer = EmailBindingVcIssuer::new(
         sdk.clone(),
         config.service_id.clone(),
-        did_sdk_config,
+        person_did_sdk_config.clone(),
         anchor_proof_roots.clone(),
         Some(host_context.clone()),
     );
@@ -585,20 +592,24 @@ impl AnchorSource for ChainSdkAnchorClient {
 
     async fn issue_email_binding_vc_for_migration(
         &self,
-        subject_did: &str,
-        email: &str,
-        anchor_id: &str,
-        old_subject_host: &str,
-        new_subject_host: &str,
+        _subject_did: &str,
+        _email: &str,
+        _anchor_id: &str,
+        _old_subject_host: &str,
+        _new_subject_host: &str,
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
+        Err(ChainSdkError::InvalidArgument(
+            "legacy EmailBinding migration issuance is replaced by issue_email_binding_vc_for_migration_v2"
+                .into(),
+        ))
+    }
+
+    async fn issue_email_binding_vc_for_migration_v2(
+        &self,
+        migration: &EmailBindingMigrationRequest,
+    ) -> Result<Option<EmailBindingMigrationIssuance>, ChainSdkError> {
         self.vc_issuer
-            .issue_for_migration(
-                subject_did,
-                email,
-                anchor_id,
-                old_subject_host,
-                new_subject_host,
-            )
+            .issue_for_migration(migration)
             .await
             .map(Some)
     }
