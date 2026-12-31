@@ -522,23 +522,6 @@ pub async fn address_migration_reissue(
         return Ok(Json(result));
     }
 
-    // The new Host must be live in the same chain-owner currentness source the
-    // regular final confirmation uses. The HIA id is part of the signed grant
-    // and must equal the current anchor.
-    let new_host_ref = HostRef {
-        host_id: grant.new_host.host_id.clone(),
-        host_key_binding_hash: grant.new_host.host_key_binding_hash.clone(),
-    };
-    if let Some(status) = require_host_currentness(&state, &new_host_ref, now).await? {
-        if status.current_anchor_id != grant.new_host.host_identity_anchor_id {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "migration_new_host_identity_anchor_mismatch",
-                "grant.new_host.host_identity_anchor_id is not the new Host's current HIA",
-            ));
-        }
-    }
-
     let old_row = db
         .get_external_address_binding(&email)
         .await
@@ -684,6 +667,29 @@ pub async fn address_migration_reissue(
             error.to_string(),
         )
     })?;
+    // This is the high-risk reissue write. The new Host acceptance is only an
+    // input proof; the target Person's fresh chain-owner PCS decides whether
+    // this exact Host/HIA/A1 is current. The offer phase above performs no write.
+    let new_host_ref = HostRef {
+        host_id: grant.new_host.host_id.clone(),
+        host_key_binding_hash: grant.new_host.host_key_binding_hash.clone(),
+    };
+    require_current_person_host(
+        client.as_ref(),
+        &CurrentPersonHostRequest {
+            person_id: grant.person_id.as_str(),
+            expected_person_authority: Some(&grant.new_host.person_authority),
+            expected_hia_id: Some(&grant.new_host.host_identity_anchor_id),
+            host_ref: &new_host_ref,
+            host_key_binding: None,
+            host_proof: acceptance,
+            proof_purpose: HOST_BINDING_ACCEPT_PURPOSE,
+            proof_payload: &claims_input,
+            now,
+        },
+    )
+    .await
+    .map_err(map_person_currentness_error)?;
 
     let signer = authority.address_issuer().ok_or_else(|| {
         api_error(

@@ -51,7 +51,10 @@ use crate::core::api::email_verify;
 use crate::core::api::types::{ErrorResponse, HttpState};
 use crate::core::errors::AppError;
 use crate::core::host_authority::HostAuthority;
-use crate::core::person_trust::{verify_person_identity, PersonTrustError};
+use crate::core::person_trust::{
+    require_current_person_host, verify_person_identity, CurrentPersonHostRequest,
+    PersonCurrentnessError, PersonTrustError,
+};
 use crate::core::storage::{
     ExternalAddressBindingCommit, ExternalBindingApplicationConfirm,
     ExternalBindingApplicationRecord,
@@ -238,6 +241,43 @@ fn map_person_trust_error(error: PersonTrustError) -> ApiError {
         PersonTrustError::Wire(_) => api_error(
             StatusCode::BAD_GATEWAY,
             "person_identity_wire_invalid",
+            error.to_string(),
+        ),
+    }
+}
+
+fn map_person_currentness_error(error: PersonCurrentnessError) -> ApiError {
+    match error {
+        PersonCurrentnessError::SourceUnavailable
+        | PersonCurrentnessError::TrustRootsUnavailable => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "person_currentness_unavailable",
+            error.to_string(),
+        ),
+        PersonCurrentnessError::Chain(ChainSdkError::ChainUnavailable(_))
+        | PersonCurrentnessError::Chain(ChainSdkError::NetworkError(_)) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "person_currentness_unavailable",
+            error.to_string(),
+        ),
+        PersonCurrentnessError::Chain(other) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "person_currentness_failed",
+            other.to_string(),
+        ),
+        PersonCurrentnessError::Rejected(_) => api_error(
+            StatusCode::FORBIDDEN,
+            "person_not_current",
+            error.to_string(),
+        ),
+        PersonCurrentnessError::HostProof(_) => api_error(
+            StatusCode::FORBIDDEN,
+            "person_host_proof_rejected",
+            error.to_string(),
+        ),
+        PersonCurrentnessError::Credential(_) => api_error(
+            StatusCode::FORBIDDEN,
+            "host_current_credential_rejected",
             error.to_string(),
         ),
     }
@@ -477,64 +517,6 @@ fn validate_host_key_binding(
         ));
     }
     Ok(())
-}
-
-async fn require_host_currentness(
-    state: &HttpState,
-    host_ref: &HostRef,
-    now: u64,
-) -> Result<Option<chain_sdk::did_sdk::host::HostIdentityStatus>, ApiError> {
-    let Some(client) = state.anchor_client.as_ref() else {
-        return Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "anchor_source_unavailable",
-            "external binding requires a configured chain anchor source",
-        ));
-    };
-    let nonce = uuid::Uuid::new_v4().to_string();
-    match client
-        .get_host_identity_status(&host_ref.host_id, &nonce)
-        .await
-    {
-        Ok(attested) => {
-            let status = chain_sdk::did_sdk::host::verify_current_active_host_identity(
-                &attested,
-                &nonce,
-                &host_ref.host_id,
-                &client.anchor_proof_roots(),
-                now,
-            )
-            .map_err(|error| {
-                api_error(
-                    StatusCode::FORBIDDEN,
-                    "host_identity_not_current",
-                    error.to_string(),
-                )
-            })?;
-            if status.host_id != host_ref.host_id
-                || status.host_key_binding_hash != host_ref.host_key_binding_hash
-            {
-                return Err(api_error(
-                    StatusCode::FORBIDDEN,
-                    "host_identity_not_current",
-                    "HostIdentityStatus does not match the supplied HostRef",
-                ));
-            }
-            Ok(Some(status))
-        }
-        // Lightweight test/embedded sources need not implement host currentness.
-        Err(ChainSdkError::Unsupported(_)) => Ok(None),
-        Err(ChainSdkError::AnchorNotFound(_)) => Err(api_error(
-            StatusCode::FORBIDDEN,
-            "host_identity_not_registered",
-            "the Host has no HostIdentityAnchor currentness record; register the Host identity first",
-        )),
-        Err(error) => Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_identity_currentness_unavailable",
-            error.to_string(),
-        )),
-    }
 }
 
 async fn address_is_gateway_hosted(state: &HttpState, email: &str) -> Result<bool, ApiError> {
@@ -1217,6 +1199,22 @@ pub async fn confirm_external_binding_application(
     )
     .await
     .map_err(db_error)?;
+    require_current_person_host(
+        client.as_ref(),
+        &CurrentPersonHostRequest {
+            person_id: &person_id,
+            expected_person_authority: Some(&person_authority),
+            expected_hia_id: None,
+            host_ref: &proof_host,
+            host_key_binding: None,
+            host_proof: &request.host_execution_proof,
+            proof_purpose: EXTERNAL_APPLICATION_CONFIRM_PURPOSE,
+            proof_payload: payload.as_bytes(),
+            now,
+        },
+    )
+    .await
+    .map_err(map_person_currentness_error)?;
 
     let issuer = authority
         .address_issuer_did()
@@ -1650,7 +1648,22 @@ pub async fn confirm_external_binding(
             "re-verified Person identity does not match the application",
         ));
     }
-    require_host_currentness(&state, &request.host_ref, now).await?;
+    require_current_person_host(
+        client.as_ref(),
+        &CurrentPersonHostRequest {
+            person_id: &person_id,
+            expected_person_authority: Some(&person_authority),
+            expected_hia_id: None,
+            host_ref: &request.host_ref,
+            host_key_binding: Some(&request.host_key_binding),
+            host_proof: &request.host_execution_proof,
+            proof_purpose: EXTERNAL_FINALIZE_PURPOSE,
+            proof_payload: finalize.as_bytes(),
+            now,
+        },
+    )
+    .await
+    .map_err(map_person_currentness_error)?;
 
     let signer = authority.address_issuer().ok_or_else(|| {
         api_error(
@@ -1992,7 +2005,22 @@ pub async fn unbind_external_binding(
                 error.to_string(),
             )
         })?;
-    require_host_currentness(&state, &request.host_ref, now).await?;
+    require_current_person_host(
+        client.as_ref(),
+        &CurrentPersonHostRequest {
+            person_id: &bound.person_id,
+            expected_person_authority: Some(&bound.person_authority),
+            expected_hia_id: None,
+            host_ref: &request.host_ref,
+            host_key_binding: Some(&request.host_key_binding),
+            host_proof: &request.host_execution_proof,
+            proof_purpose: EXTERNAL_UNBIND_PURPOSE,
+            proof_payload: payload.as_bytes(),
+            now,
+        },
+    )
+    .await
+    .map_err(map_person_currentness_error)?;
 
     if let Err(error) =
         revoke_email_binding_anchor(client.as_ref(), &bound.email_binding_anchor_id).await
@@ -2037,6 +2065,9 @@ mod tests {
     use chain_sdk::did_sdk::host::{
         accept_principal_host_binding, HostBindingAuthorityProof, HOST_BINDING_ISSUE_PURPOSE,
         HOST_PRINCIPAL_BINDING_PROFILE,
+    };
+    use chain_sdk::did_sdk::person_control::{
+        InitialRegistrationBody, PersonActiveHost, PersonControlState,
     };
     use chain_sdk::did_sdk::{AnchorProofRoots, AttestedAnchor, VerifiableCredential};
     use chain_sdk::{
@@ -2092,6 +2123,28 @@ mod tests {
         did_sdk::crypto::encode_did_key(&did_sdk::crypto::ed25519::public_key_from_seed(seed))
     }
 
+    fn person_control_state_for(
+        person_id: &str,
+        host: &chain_sdk::did_sdk::host::HostContext,
+        person_authority: &str,
+        recovery_authority: &str,
+        hia_id: &str,
+    ) -> PersonControlState {
+        let body = InitialRegistrationBody {
+            provider_id: PROVIDER_ID.into(),
+            person_id: person_id.into(),
+            canonical_nickname: "alice".into(),
+            active_host: PersonActiveHost {
+                host_id: host.host_id().to_string(),
+                host_key_binding_hash: host.current_host_key_binding().binding_hash(),
+                hia_id: hia_id.into(),
+                person_authority: person_authority.into(),
+            },
+            recovery_authority: recovery_authority.into(),
+        };
+        PersonControlState::initial(&body).unwrap()
+    }
+
     fn provider_record(provider_did: &str) -> PersonProviderRecord {
         PersonProviderRecord {
             provider_id: PROVIDER_ID.into(),
@@ -2119,6 +2172,7 @@ mod tests {
         providers: Vec<PersonProviderRecord>,
         person_config: DidSdkConfig,
         gateway_host: Mutex<Option<chain_sdk::did_sdk::host::HostContext>>,
+        person_control_states: Mutex<HashMap<String, PersonControlState>>,
     }
 
     impl FakeAnchorSource {
@@ -2131,6 +2185,7 @@ mod tests {
                 anchors: Mutex::new(HashMap::new()),
                 providers,
                 gateway_host: Mutex::new(None),
+                person_control_states: Mutex::new(HashMap::new()),
                 person_config: DidSdkConfig {
                     store_root: dir.join("person-verifier-store"),
                     resolved_password: Some(SecretString::from("test".to_string())),
@@ -2141,6 +2196,17 @@ mod tests {
 
         fn set_gateway_host(&self, host: chain_sdk::did_sdk::host::HostContext) {
             *self.gateway_host.lock().unwrap() = Some(host);
+        }
+
+        fn set_person_control_state(&self, lookup_person_id: &str, state: PersonControlState) {
+            self.person_control_states
+                .lock()
+                .unwrap()
+                .insert(lookup_person_id.to_string(), state);
+        }
+
+        fn clear_person_control_states(&self) {
+            self.person_control_states.lock().unwrap().clear();
         }
 
         fn store_anchor(&self, record: ChainAnchorRecord) {
@@ -2174,6 +2240,23 @@ mod tests {
             _roots: &AnchorProofRoots,
         ) -> Result<Vec<PersonProviderRecord>, ChainSdkError> {
             Ok(self.providers.clone())
+        }
+
+        async fn get_person_control_state(
+            &self,
+            person_id: &str,
+            _nonce: &str,
+        ) -> Result<PersonControlState, ChainSdkError> {
+            self.person_control_states
+                .lock()
+                .unwrap()
+                .get(person_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ChainSdkError::AttestationInvalid(
+                        "test source has no current PersonControlState".into(),
+                    )
+                })
         }
 
         async fn create_anchor(
@@ -2482,6 +2565,16 @@ mod tests {
         let person_host_binding: PersonHostBinding =
             serde_json::from_value(serde_json::to_value(&principal).unwrap()).unwrap();
         person_host_binding.verify_claims().await.unwrap();
+        source.set_person_control_state(
+            person.person_id.as_str(),
+            person_control_state_for(
+                person.person_id.as_str(),
+                &app_host,
+                &person_authority,
+                &did_from_seed(&RECOVERY_SEED),
+                "hia-app-host",
+            ),
+        );
 
         let mut config = Config::default();
         config.storage.path = dir.clone();
@@ -2789,6 +2882,35 @@ mod tests {
         bound
     }
 
+    fn unbind_request_for(
+        fx: &Fixture,
+        email: &str,
+        name: &str,
+        binding_hash: &str,
+    ) -> UnbindExternalBindingRequest {
+        let host_ref = fx.app_host.host_ref();
+        let payload = unbind_payload(
+            email,
+            name,
+            binding_hash,
+            &host_ref.host_id,
+            &host_ref.host_key_binding_hash,
+        );
+        let host_execution_proof = fx
+            .app_host
+            .sign_execution(EXTERNAL_UNBIND_PURPOSE, payload.as_bytes())
+            .unwrap();
+        UnbindExternalBindingRequest {
+            email: email.into(),
+            name: name.into(),
+            binding_hash: binding_hash.into(),
+            host_ref,
+            host_key_binding: fx.app_host.current_host_key_binding(),
+            host_execution_proof,
+            confirmed: true,
+        }
+    }
+
     fn migration_grant_for(
         fx: &Fixture,
         new_host: &chain_sdk::did_sdk::host::HostContext,
@@ -2905,6 +3027,16 @@ mod tests {
         assert_eq!(
             offer["status"], "pending_new_host_acceptance",
             "unexpected migration offer: {offer}"
+        );
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                new_host,
+                &did_from_seed(new_authority_seed),
+                &did_from_seed(&RECOVERY_SEED),
+                &format!("0x{}", "99".repeat(32)),
+            ),
         );
         let claims: HostBindingClaims =
             serde_json::from_value(offer["address_host_binding_claims"].clone()).unwrap();
@@ -3435,6 +3567,202 @@ mod tests {
         let _ = fx.dir;
     }
 
+    #[tokio::test]
+    async fn external_binding_application_confirm_requires_current_pcs_host() {
+        let fx = fixture("pcs-app-confirm").await;
+        let email = "pcs-app-confirm@external.example";
+        let (app_id, challenge, _) = open_application(&fx, email, "PCS App Confirm", "bind").await;
+        let app_row = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_binding_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The old Host still has a valid Person credential, PersonHostBinding
+        // and active old anchor. PCS now names a different Host for this Person,
+        // so the old Host cannot confirm the high-risk write.
+        let (new_host, _new_host_dir) = host_context().await;
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                &new_host,
+                &fx.person.person_authority,
+                &did_from_seed(&RECOVERY_SEED),
+                "hia-new-host",
+            ),
+        );
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::FORBIDDEN);
+        assert_eq!(rejected.1.error, "person_not_current");
+        let after = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_binding_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.state, "pending_person_confirmation",
+            "a rejected currentness check must not consume the application"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_binding_final_and_unbind_require_current_pcs_host() {
+        let fx = fixture("pcs-final-unbind").await;
+        let first_email = "pcs-final-first@external.example";
+        let first_name = "PCS Final First";
+        let first = bind_external_full(
+            &fx,
+            first_email,
+            first_name,
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        assert_eq!(first["status"], "bound");
+        let first_hash = first["address_host_binding_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let second_email = "pcs-final-second@external.example";
+        let (app_id, challenge, _) =
+            open_application(&fx, second_email, "PCS Final Second", "bind").await;
+        let confirmed = confirm_application_for(
+            &fx,
+            &app_id,
+            &challenge,
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let claims: HostBindingClaims =
+            serde_json::from_value(confirmed["address_host_binding_claims"].clone()).unwrap();
+        let secret = mail_secret_for(&fx, second_email, &app_id);
+
+        // The HostKey proofs, Person credential, addresses and secrets are all
+        // still valid; PCS now says another Host is current for this Person.
+        let (new_host, _new_host_dir) = host_context().await;
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                &new_host,
+                &fx.person.person_authority,
+                &did_from_seed(&RECOVERY_SEED),
+                "hia-new-host",
+            ),
+        );
+        let final_request = final_request_for(
+            &app_id,
+            &secret,
+            &fx.app_host,
+            &fx.person_host_binding,
+            &claims,
+        );
+        let final_error = confirm_external_binding(State(fx.state.clone()), Json(final_request))
+            .await
+            .unwrap_err();
+        assert_eq!(final_error.0, StatusCode::FORBIDDEN);
+        assert_eq!(final_error.1.error, "person_not_current");
+        let db = &fx.state.factories.email.env_factory.db;
+        assert!(db
+            .get_external_address_binding(second_email)
+            .await
+            .unwrap()
+            .is_none());
+
+        let unbind_error = unbind_external_binding(
+            State(fx.state.clone()),
+            Json(unbind_request_for(
+                &fx,
+                first_email,
+                first_name,
+                &first_hash,
+            )),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unbind_error.0, StatusCode::FORBIDDEN);
+        assert_eq!(unbind_error.1.error, "person_not_current");
+        assert_eq!(
+            db.get_external_address_binding(first_email)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // Restoring PCS to the current Host makes both operations succeed.
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                &fx.app_host,
+                &fx.person.person_authority,
+                &did_from_seed(&RECOVERY_SEED),
+                "hia-app-host",
+            ),
+        );
+        let final_request = final_request_for(
+            &app_id,
+            &secret,
+            &fx.app_host,
+            &fx.person_host_binding,
+            &claims,
+        );
+        let Json(bound) = confirm_external_binding(State(fx.state.clone()), Json(final_request))
+            .await
+            .unwrap();
+        assert_eq!(bound["status"], "bound");
+        let Json(unbound) = unbind_external_binding(
+            State(fx.state.clone()),
+            Json(unbind_request_for(
+                &fx,
+                first_email,
+                first_name,
+                &first_hash,
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unbound["status"], "unbound");
+    }
+
+    #[tokio::test]
+    async fn external_binding_reads_do_not_require_person_currentness() {
+        let fx = fixture("pcs-read").await;
+        let (app_id, challenge, _) =
+            open_application(&fx, "pcs-read@external.example", "PCS Read", "bind").await;
+        fx.source.clear_person_control_states();
+        let Json(view) =
+            get_external_binding_application(State(fx.state.clone()), Path(app_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(view["application_id"], app_id);
+        assert_eq!(view["challenge"], challenge);
+        assert_eq!(view["state"], "pending_person_confirmation");
+    }
+
     fn confirmation_request(
         fx: &Fixture,
         app_row: &ExternalBindingApplicationRecord,
@@ -3825,6 +4153,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn address_migration_reissue_requires_current_pcs_for_new_host() {
+        let fx = fixture("address-migration-pcs").await;
+        let email = "migration-pcs@external.example";
+        let _ = bind_external_full(
+            &fx,
+            email,
+            "Migration PCS",
+            &fx.app_host,
+            &fx.person_host_binding,
+            &fx.credential,
+        )
+        .await;
+        let db = &fx.state.factories.email.env_factory.db;
+        let old = db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new_host, _new_host_dir) = host_context().await;
+        let new_authority_seed = [0x9f; 32];
+        let issued_at = now_secs();
+        let mut grant = migration_grant_for(
+            &fx,
+            &new_host,
+            &new_authority_seed,
+            "address-migration-pcs-1",
+            issued_at,
+            issued_at + 600,
+            MigrationGrantAction::all(),
+        );
+        sign_migration_grant(&mut grant, &fx, &new_host, None);
+        let Json(offer) = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(grant.clone(), &old, None, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(offer["status"], "pending_new_host_acceptance");
+        let claims: HostBindingClaims =
+            serde_json::from_value(offer["address_host_binding_claims"].clone()).unwrap();
+        let acceptance = accept_principal_host_binding(&new_host, &claims).unwrap();
+        let expected_hia = format!("0x{}", "99".repeat(32));
+
+        // PCS still names the old Host for this Person. The new Host's own
+        // acceptance proof and the old Person credential are not currentness.
+        let old_current = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(
+                grant.clone(),
+                &old,
+                Some(acceptance.clone()),
+                None,
+            )),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(old_current.0, StatusCode::FORBIDDEN);
+        assert_eq!(old_current.1.error, "person_not_current");
+
+        // PCS names the new Host but with a different HIA than the signed grant.
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                &new_host,
+                &did_from_seed(&new_authority_seed),
+                &did_from_seed(&RECOVERY_SEED),
+                "hia-wrong",
+            ),
+        );
+        let wrong_hia = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(
+                grant.clone(),
+                &old,
+                Some(acceptance.clone()),
+                None,
+            )),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong_hia.0, StatusCode::FORBIDDEN);
+        assert_eq!(wrong_hia.1.error, "person_not_current");
+        assert_eq!(
+            db.get_external_address_binding(email)
+                .await
+                .unwrap()
+                .unwrap()
+                .host_id,
+            old.host_id,
+            "rejected reissues must not move the binding"
+        );
+
+        // The exact new Host/HIA/A1 then authorizes the reissue.
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                &new_host,
+                &did_from_seed(&new_authority_seed),
+                &did_from_seed(&RECOVERY_SEED),
+                &expected_hia,
+            ),
+        );
+        let Json(reissued) = address_migration::address_migration_reissue(
+            State(fx.state.clone()),
+            Json(migration_request(grant, &old, Some(acceptance), None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reissued["status"], "reissued");
+        assert_eq!(reissued["new_host_id"], new_host.host_id());
+    }
+
+    #[tokio::test]
     async fn address_migration_recovery_authority_path_works_and_requires_credential() {
         let fx = fixture("address-migration-recovery").await;
         let email = "recover@external.example";
@@ -4055,6 +4498,16 @@ mod tests {
         let claims: HostBindingClaims =
             serde_json::from_value(offer["address_host_binding_claims"].clone()).unwrap();
         let acceptance = accept_principal_host_binding(&new_host, &claims).unwrap();
+        fx.source.set_person_control_state(
+            fx.person.person_id.as_str(),
+            person_control_state_for(
+                fx.person.person_id.as_str(),
+                &new_host,
+                &did_from_seed(&[0x9d; 32]),
+                &did_from_seed(&RECOVERY_SEED),
+                &format!("0x{}", "99".repeat(32)),
+            ),
+        );
         let error = address_migration::address_migration_reissue(
             State(fx.state.clone()),
             Json(migration_request(grant, &old, Some(acceptance), None)),
