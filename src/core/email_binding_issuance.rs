@@ -1,25 +1,20 @@
-//! Versioned issuer policy and shared issuance-v2 validator for EmailBindingVC.
+//! Versioned issuer policy and fresh issuance-v2 pipeline for EmailBindingVC.
 //!
 //! Track B introduces `did_sdk::issuance_v2` and a required issuer policy for
 //! W3C credential profiles. EmailBindingVC has two profile-specific
 //! requirements: its separate Host execution proof attaches after issuer
 //! signing, and it keeps the host-independent EmailBinding anchor through
-//! `credentialStatus` instead of creating a new top-level anchor.
+//! `credentialStatus` instead of creating a new top-level anchor. Fresh
+//! issuance is the only supported path; legacy grant-based reissue is removed.
 //!
 //! did-sdk 4869e05 handles both with `IssuanceAnchorMode::PreservedExisting`
 //! and the `issue_*_v2_profile` finalize hook: the hook attaches/verifies the
 //! Host proof before the shared receipt (including its final `vc_hash`) is
-//! built. This module supplies the Gateway's versioned policy and validator;
-//! receipt construction stays in did-sdk and is not reimplemented here.
+//! built. This module supplies the Gateway's versioned policy; receipt
+//! construction stays in did-sdk and is not reimplemented here.
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use did_sdk::issuance_v2::{
-    IssuanceV2Error, PredecessorCredentialRef, ReissueAuthorization, ReissueSuccessor,
-    ReissueValidator,
-};
-use did_sdk::migration::{MigrationGrantAction, PersonHostMigrationGrant};
 use did_sdk::{
     CredentialFormat, CredentialKind, IssuancePolicy, IssuancePolicyContext,
     IssuancePolicyDecision, IssuancePolicyError, IssuancePolicyRef, IssuancePolicyRegistry,
@@ -31,10 +26,10 @@ use serde_json::Value;
 pub const EMAIL_BINDING_ISSUANCE_POLICY_ID: &str = "aimail.gateway.email-binding-issuance-policy";
 /// Immutable definition version of [`EmailBindingIssuancePolicy`].
 pub const EMAIL_BINDING_ISSUANCE_POLICY_VERSION: u64 = 1;
-/// Upper bound for fresh or reissued EmailBindingVC validity (365 days).
+/// Upper bound for fresh EmailBindingVC validity (365 days).
 pub const EMAIL_BINDING_ISSUANCE_MAX_VALIDITY_SECS: u64 = 365 * 24 * 60 * 60;
 
-/// `address-migration-policy@v1`-owned issuer policy for the EmailBinding profile.
+/// Gateway issuer-local policy for the EmailBindingVC profile.
 #[derive(Debug, Clone)]
 pub struct EmailBindingIssuancePolicy {
     expected_issuer: String,
@@ -151,32 +146,11 @@ impl IssuancePolicy for EmailBindingIssuancePolicy {
                     return deny("Fresh EmailBinding issuance must not carry reissue metadata");
                 }
             }
-            IssuanceReason::HostMigrationReissue => {
-                let Some(predecessor) = &context.predecessor else {
-                    return deny("HostMigrationReissue requires a predecessor");
-                };
-                if predecessor.issuer != context.issuer {
-                    return deny("predecessor issuer does not match the Gateway issuer");
-                }
-                let Some(expected_new_host) = &context.expected_new_host else {
-                    return deny("HostMigrationReissue requires expected_new_host");
-                };
-                if expected_new_host.host_id != subject_host {
-                    return deny("expected_new_host.host_id must equal subject_host");
-                }
-                if context.migration_id.is_none() || context.authorization_digest.is_none() {
-                    return deny(
-                        "HostMigrationReissue requires migration_id and authorization_digest",
-                    );
-                }
-            }
-            IssuanceReason::ClaimUpgrade | IssuanceReason::Renewal => {
-                return deny("EmailBinding policy v1 only supports Fresh and HostMigrationReissue");
-            }
-            IssuanceReason::Ordinary => {
-                return deny(
-                    "legacy Ordinary issuance is not allowed for the EmailBinding profile",
-                );
+            IssuanceReason::HostMigrationReissue
+            | IssuanceReason::ClaimUpgrade
+            | IssuanceReason::Renewal
+            | IssuanceReason::Ordinary => {
+                return deny("EmailBinding policy v1 only supports Fresh issuance");
             }
         }
 
@@ -223,102 +197,6 @@ pub fn email_binding_issuance_registry(
         ),
     );
     Ok(Arc::new(registry))
-}
-
-/// Evidence a profile-specific validator needs to bind one migration grant to
-/// the successor claims the Gateway already verified.
-#[derive(Debug, Clone)]
-pub struct EmailBindingReissueEvidence {
-    /// Complete signed Host-migration grant.
-    pub grant: PersonHostMigrationGrant,
-    /// Old EmailBindingVC and EmailBinding anchor reference.
-    pub predecessor: PredecessorCredentialRef,
-    /// Exact successor claims built from the already-verified new Host data.
-    pub successor: ReissueSuccessor,
-}
-
-/// EmailBinding profile validator for `ProfileReissueDispatcher::authorize_reissue`.
-pub struct EmailBindingReissueValidator {
-    evidence: EmailBindingReissueEvidence,
-}
-
-impl EmailBindingReissueValidator {
-    /// Build a validator around the gateway-verified migration evidence.
-    #[must_use]
-    pub fn new(evidence: EmailBindingReissueEvidence) -> Self {
-        Self { evidence }
-    }
-}
-
-#[async_trait]
-impl ReissueValidator for EmailBindingReissueValidator {
-    type Evidence = ();
-
-    fn profile(&self) -> &str {
-        EMAIL_BINDING_VC_PROFILE
-    }
-
-    async fn validate(
-        &self,
-        request: &did_sdk::issuance_v2::IssuanceRequest,
-        authorization: &ReissueAuthorization,
-        _evidence: &Self::Evidence,
-    ) -> Result<ReissueSuccessor, IssuanceV2Error> {
-        let reject = |detail: &str| IssuanceV2Error::ReissueRejected(detail.to_string());
-        if !self
-            .evidence
-            .grant
-            .scope
-            .contains(&MigrationGrantAction::AddressReissue)
-        {
-            return Err(reject(
-                "migration grant scope does not include address_reissue",
-            ));
-        }
-        let expected_authorization = ReissueAuthorization::from_host_migration_grant(
-            self.evidence.predecessor.clone(),
-            &self.evidence.grant,
-        )?;
-        if authorization != &expected_authorization {
-            return Err(reject(
-                "reissue authorization does not match the signed migration grant",
-            ));
-        }
-        if request.origin.authorization() != Some(&expected_authorization) {
-            return Err(reject(
-                "issuance request does not carry the verified reissue authorization",
-            ));
-        }
-        if request.profile != EMAIL_BINDING_VC_PROFILE
-            || request.credential_type != EMAIL_BINDING_VC_TYPE
-            || request.issuer != expected_authorization.predecessor.issuer
-        {
-            return Err(reject(
-                "issuance request is not the EmailBindingVC reissue profile",
-            ));
-        }
-        let successor = &self.evidence.successor;
-        if successor.credential_type != EMAIL_BINDING_VC_TYPE
-            || successor.claims.get("profile").and_then(Value::as_str)
-                != Some(EMAIL_BINDING_VC_PROFILE)
-        {
-            return Err(IssuanceV2Error::InvalidSuccessor(
-                "successor is not an EmailBindingVC".into(),
-            ));
-        }
-        let expected_new_host = expected_authorization
-            .expected_new_host
-            .as_ref()
-            .ok_or_else(|| reject("authorization is missing expected_new_host"))?;
-        if successor.claims.get("subject_host").and_then(Value::as_str)
-            != Some(expected_new_host.host_id.as_str())
-        {
-            return Err(reject(
-                "successor subject_host does not match authorization.expected_new_host",
-            ));
-        }
-        Ok(successor.clone())
-    }
 }
 
 #[cfg(test)]
@@ -377,37 +255,16 @@ mod tests {
         );
         let ordinary = policy().evaluate(&context(IssuanceReason::Ordinary, claims(SUBJECT_HOST)));
         assert!(matches!(ordinary, IssuancePolicyDecision::Deny { .. }));
-    }
-
-    #[test]
-    fn policy_requires_complete_host_migration_context_and_new_host_match() {
-        let valid = context(IssuanceReason::HostMigrationReissue, claims(SUBJECT_HOST));
-        assert!(matches!(
-            policy().evaluate(&valid),
-            IssuancePolicyDecision::Deny { .. }
-        ));
-
-        let mut host_migration =
-            context(IssuanceReason::HostMigrationReissue, claims(SUBJECT_HOST));
-        host_migration.predecessor =
-            Some(PredecessorCredentialRef::new("a".repeat(64), "anchor-old", ISSUER).unwrap());
-        host_migration.migration_id = Some("migration-1".into());
-        host_migration.authorization_digest = Some(format!("blake2b:{}", "b".repeat(64)));
-        host_migration.expected_new_host = Some(did_sdk::host::HostRef {
-            host_id: SUBJECT_HOST.into(),
-            host_key_binding_hash: format!("blake2b:{}", "c".repeat(64)),
-        });
-        assert!(matches!(
-            policy().evaluate(&host_migration),
-            IssuancePolicyDecision::Allow { .. }
-        ));
-
-        host_migration.expected_new_host.as_mut().unwrap().host_id =
-            "did:key:z6MknuKmtg6T5SrakoHT8x1ri6rht2rwk2dburBTnwEQaPFH".into();
-        assert!(matches!(
-            policy().evaluate(&host_migration),
-            IssuancePolicyDecision::Deny { .. }
-        ));
+        for reason in [
+            IssuanceReason::HostMigrationReissue,
+            IssuanceReason::ClaimUpgrade,
+            IssuanceReason::Renewal,
+        ] {
+            assert!(matches!(
+                policy().evaluate(&context(reason, claims(SUBJECT_HOST))),
+                IssuancePolicyDecision::Deny { .. }
+            ));
+        }
     }
 
     #[test]
@@ -562,109 +419,5 @@ mod tests {
         );
         assert!(result.issued.credential.host_proof.is_some());
         assert!(result.issued.credential.anchor_id.is_none());
-    }
-
-    #[tokio::test]
-    async fn did_sdk_reissue_profile_helper_records_predecessor_and_receipt() {
-        use did_sdk::issuance_v2::{IssuanceRequest, ReissueAuthorization};
-        use did_sdk::migration::{MigrationNewHost, MigrationOldHost};
-
-        let dir = tempfile::tempdir().unwrap();
-        let sdk = test_sdk(dir.path());
-        let did = sdk.generate_did_key().await.unwrap();
-        let registry =
-            email_binding_issuance_registry(&did, ISSUER_HOST_ID, ISSUER_HOST_HKB, None).unwrap();
-        sdk.set_issuance_policy_registry(registry);
-        let issuer = Arc::new(TestSigner {
-            sdk: sdk.clone(),
-            did: did.clone(),
-        });
-
-        let old_authority = "did:key:z6MknuKmtg6T5SrakoHT8x1ri6rht2rwk2dburBTnwEQaPFH";
-        let new_authority = "did:key:z6Mkhdo5SWmTrAZiXuqN6Rgen6rkck9X45DHGzhmrr2WpmLH";
-        let new_host = "did:key:z6MkvJhMHJzG24x4xoKuFP9zhej19dW2FiobBiMTcT254HV1";
-        let person = did_sdk::Person::with_new_id(old_authority).unwrap();
-        let grant = PersonHostMigrationGrant::new(
-            "receipt-migration-1",
-            person.person_id.clone(),
-            MigrationOldHost {
-                host_id: SUBJECT_HOST.into(),
-                host_key_binding_hash: format!("blake2b:{}", "1".repeat(64)),
-                person_authority: old_authority.into(),
-                credential_anchor_refs: Vec::new(),
-            },
-            MigrationNewHost {
-                host_id: new_host.into(),
-                host_key_binding_hash: format!("blake2b:{}", "2".repeat(64)),
-                person_authority: new_authority.into(),
-                host_identity_anchor_id: "0x01".into(),
-            },
-            "receipt-challenge",
-            100,
-            200,
-            MigrationGrantAction::all(),
-        )
-        .unwrap();
-        let predecessor =
-            PredecessorCredentialRef::new("a".repeat(64), "anchor-email-binding-old", &did)
-                .unwrap();
-        let authorization =
-            ReissueAuthorization::from_host_migration_grant(predecessor.clone(), &grant).unwrap();
-        let successor_claims = claims(new_host);
-        let mut successor =
-            ReissueSuccessor::new(EMAIL_BINDING_VC_TYPE, successor_claims, Some(2_000_000_000));
-        successor.credential_status = Some(email_credential_status("anchor-email-binding-old"));
-        let validator = EmailBindingReissueValidator::new(EmailBindingReissueEvidence {
-            grant: grant.clone(),
-            predecessor: predecessor.clone(),
-            successor,
-        });
-        let request = IssuanceRequest::reissue_intent(
-            did.clone(),
-            EMAIL_BINDING_VC_PROFILE,
-            EMAIL_BINDING_VC_TYPE,
-            authorization.clone(),
-        )
-        .unwrap()
-        .preserving_existing_anchor();
-        let authorized = sdk
-            .issuance_v2_dispatcher()
-            .unwrap()
-            .authorize_reissue(request, &validator, &())
-            .await
-            .unwrap();
-        assert_eq!(
-            authorized.policy_context().issuance_reason(),
-            IssuanceReason::HostMigrationReissue
-        );
-        assert_eq!(
-            authorized.policy_context().predecessor(),
-            Some(&predecessor)
-        );
-        let result = sdk
-            .issue_authorized_v2_profile(issuer, authorized, None, |vc| {
-                vc.host_proof = Some(dummy_host_proof());
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            result.receipt.issuance_reason,
-            IssuanceReason::HostMigrationReissue
-        );
-        assert_eq!(result.receipt.predecessor, Some(predecessor));
-        assert_eq!(
-            result.receipt.migration_id.as_deref(),
-            Some("receipt-migration-1")
-        );
-        assert_eq!(
-            result.receipt.authorization_digest,
-            Some(authorization.authorization_digest)
-        );
-        assert!(result.receipt.new_anchor.is_none());
-        assert_eq!(
-            result.receipt.new_credential.vc_hash,
-            did_sdk::vc_hash(&result.issued.credential).unwrap()
-        );
     }
 }

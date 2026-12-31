@@ -6,9 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::core::binding_vc::{
-    EmailBindingMigrationIssuance, EmailBindingMigrationRequest, EmailBindingVcIssuer,
-};
+use crate::core::binding_vc::EmailBindingVcIssuer;
 use async_trait::async_trait;
 use chain_sdk::did_sdk::{
     AnchorClaimContext, AnchorError, AnchorEvidence, AnchorHostEvidenceClaims, AnchorProofRoots,
@@ -175,34 +173,6 @@ pub trait AnchorSource: Send + Sync {
         _subject_host: &str,
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
         let _ = (subject_did, email, anchor_id);
-        Ok(None)
-    }
-
-    /// Reissue the host-bound EmailBindingVC while preserving the active
-    /// host-independent EmailBinding anchor.
-    ///
-    /// Production chain-sdk sources override this after checking that the
-    /// anchor's recorded `subject_host` is the old Host. The default delegates
-    /// to [`Self::issue_email_binding_vc`] for lightweight/embedded sources.
-    async fn issue_email_binding_vc_for_migration(
-        &self,
-        subject_did: &str,
-        email: &str,
-        anchor_id: &str,
-        _old_subject_host: &str,
-        new_subject_host: &str,
-    ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
-        self.issue_email_binding_vc(subject_did, email, anchor_id, new_subject_host)
-            .await
-    }
-
-    /// Issue the successor EmailBindingVC through the issuance-v2 policy and
-    /// receipt path. The default is for lightweight test/embedding sources;
-    /// production chain-sdk sources override it.
-    async fn issue_email_binding_vc_for_migration_v2(
-        &self,
-        _migration: &EmailBindingMigrationRequest,
-    ) -> Result<Option<EmailBindingMigrationIssuance>, ChainSdkError> {
         Ok(None)
     }
 
@@ -623,30 +593,6 @@ impl AnchorSource for ChainSdkAnchorClient {
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
         self.vc_issuer
             .issue(subject_did, email, anchor_id, subject_host)
-            .await
-            .map(Some)
-    }
-
-    async fn issue_email_binding_vc_for_migration(
-        &self,
-        _subject_did: &str,
-        _email: &str,
-        _anchor_id: &str,
-        _old_subject_host: &str,
-        _new_subject_host: &str,
-    ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
-        Err(ChainSdkError::InvalidArgument(
-            "legacy EmailBinding migration issuance is replaced by issue_email_binding_vc_for_migration_v2"
-                .into(),
-        ))
-    }
-
-    async fn issue_email_binding_vc_for_migration_v2(
-        &self,
-        migration: &EmailBindingMigrationRequest,
-    ) -> Result<Option<EmailBindingMigrationIssuance>, ChainSdkError> {
-        self.vc_issuer
-            .issue_for_migration(migration)
             .await
             .map(Some)
     }

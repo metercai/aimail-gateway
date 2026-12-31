@@ -314,134 +314,6 @@ external binding `unbound`; it also revokes the current EmailBinding anchor and 
 authorize. Wrong/missing confirmation, historical name mismatch, stale binding hash or a
 different Host fail closed.
 
-## Host migration: address reissue (`address-migration-policy@v1`)
-
-The Gateway implements the address-authority part of
-`docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md` §§7-10 and §9.3. It is an
-issuer-side policy; did-sdk only defines the signed grant, and the Gateway remains the
-only signer of AddressHostBinding and EmailBindingVC.
-
-`POST /api/v1/public/external-bindings/address-migration-reissue` (public family,
-same enable flag as the other external-binding endpoints):
-
-```json
-{
-  "grant": { "... did-ddk.person-host-migration-grant/v1 ...": "..." },
-  "old_address_refs": {
-    "email": "alice@external.example",
-    "address_host_binding_hash": "blake2b:<old AddressHostBinding hash>",
-    "email_binding_anchor_id": "0x<old EmailBinding anchor id>"
-  },
-  "old_person_identity_credential": { "... only when recovery_authority is the signer ...": "..." },
-  "new_host_acceptance": { "... HostExecutionProof ...": "..." }
-}
-```
-
-### Versioned policy
-
-`address-migration-policy@v1` (`policy_id = address-migration-policy`,
-`policy_version = 1`) evaluates only after the cryptographic checks:
-
-- **auto** when the old external binding row is active/unexpired, its
-  AddressHostBinding is active and claims-consistent, the EmailBinding anchor is
-  current and consistent with the record, the stored EmailBindingVC still names the
-  old Host and matches that anchor, and positive validity remains;
-- **needs_user** otherwise (`status: "needs_user"`, `fallback: "external_binding"`,
-  stable `reason`, `policy_id`, `policy_version`). No row or anchor is changed. The
-  App must run the regular external-binding flow (new email challenge + binding-mail
-  header secret) instead. The policy version is also recorded in the migration
-  ledger and returned on success.
-
-### Authorization and evidence checks
-
-- The grant structure, scope (`address_reissue`), time window and signatures are
-  verified by did-sdk's `PersonHostMigrationGrant::verify_active`.
-- The old Person-authority signature is verified against
-  `grant.old_host.person_authority`; the new Host key signature is mandatory.
-- If a `recovery_authority` signature is present, the request must include the old
-  Provider-issued `PersonIdentityCredential`. Its still-active IssuedVc anchor, VC
-  proof, Provider policy and `person_id` / `person_authority` / `host_id` are checked,
-  and the Provider-attested `credentialSubject.recovery_authority` is the did:key used
-  to verify the grant signature. A missing claim or credential fails closed.
-- The old record must match the signed old Host, old HostKeyBinding hash and old
-  Person authority. The old AddressHostBinding claims are parsed and checked against
-  the record, its issuer, HostRef, validity and subject address.
-- The old EmailBinding anchor is fetched by a fresh nonce, verified with the did-sdk
-  `AnchorVerifier` (proof + lifecycle + `EmailBindingClaimVerifier`) against the
-  Gateway Host trust roots, and required to belong to this Gateway participant, its
-  service id and its issuer Host. The stored EmailBindingVC is decoded and checked for
-  type/profile, issuer, holder DID, email, `credentialStatus.anchorId`,
-  `subject_host = old_host_id`, and (when present) the Gateway issuer HostRef.
-- The new Host must have current HostIdentityStatus from the same chain-owner source
-  as final confirmation, with `host_key_binding_hash` in
-  `grant.new_host.host_key_binding_hash` and `current_anchor_id =`
-  `grant.new_host.host_identity_anchor_id`. A Host with no HIA is rejected; there is
-  no self-signed shortcut.
-- The old Host is not required to be online; its authority or the recovery_authority
-  claim authorizes the move.
-
-### Two-phase new-Host acceptance
-
-The new Host must accept the exact AddressHostBinding claims. The same endpoint is
-called twice:
-
-1. Without `new_host_acceptance`: after all checks above return
-   `status: "pending_new_host_acceptance"` and
-   `address_host_binding_claims` (plus its hash). No state is changed. The claims use
-   `subject_kind = "address"`, `subject_id = email`, `host_id = new_host_id`,
-   `initial_host_key_binding_hash = new_host HostKeyBinding hash`,
-   `issuer_host = Gateway HostRef`, `valid_from <= now`, and `valid_until` equal to
-   the **minimum** of the old external row, old AddressHostBinding and EmailBinding
-   anchor validity (never extended).
-2. The App signs `HostBindingClaims::signing_input()` with the new Host context
-   (`host.principal-binding.accept`) and retries with `new_host_acceptance`. The
-   Gateway verifies the HostExecutionProof freshness/purpose/payload, then signs the
-   new AddressHostBinding with the Gateway Address issuer (did:key authority), never
-   with a Host or App key.
-3. The new EmailBindingVC is issued for the same preserved anchor with
-   `credentialSubject.subject_host = new_host_id` and the same holder DID, email,
-   mail-signing DID and key-agreement public key. Policy v1 reuses those address-key
-   facts; a future versioned policy may require re-challenge instead.
-4. One SQLite transaction revokes the old AddressHostBinding, inserts the new one,
-   updates the external address row (new Host/HostKeyBinding/authority/VC, same
-   anchor, validity not extended), and writes the replay record. Old
-   AddressHostBinding rows stay as history. The host-independent EmailBinding anchor
-   is not revoked or recreated. There can be only one active AddressHostBinding per
-   address (existing partial unique index) and the transaction rejects any other
-   active address on the new Host or any other active address of the same Person.
-
-Success response (`status: "reissued"`) includes:
-`policy_id`, `policy_version`, `migration_id`, `email`, `person_id`, `old_host_id`,
-`new_host_id`, `new_person_authority`, `old_address_host_binding_hash`,
-`old_address_host_binding_revoked: true`, `address_host_binding` (signed PrincipalHostBinding),
-`address_host_binding_hash`, `email_binding_anchor_preserved: true`,
-`email_binding_anchor_id`, `email_binding_vc`, `valid_from`, `valid_until`.
-
-### Replay, collisions and failure behavior
-
-- `address_migration_records` is keyed by `(migration_id, email_address)`. A retry
-  with the same grant/new-Host tuple returns the stored success response idempotently
-  without another binding. The same `migration_id` with a different new-Host tuple
-  (or a different old Host) → `409 address_migration_replay_conflict`. One grant may
-  migrate multiple addresses of the same old Host by calling this endpoint per
-  address.
-- Invalid/expired/not-yet-valid grants → 403/410 (`migration_grant_invalid`,
-  `migration_grant_expired`, `migration_grant_not_yet_valid`); missing
-  `address_reissue` scope → 422. Recovery credential failures fail closed.
-- Old refs/hash/anchor mismatch while the binding is still active → 409
-  (`address_migration_old_address_refs_stale`); an inactive/expired old binding or
-  anchor becomes the `needs_user` fallback above.
-- Owner collisions → `409 person_already_has_active_address` or
-  `409 new_host_already_has_active_address`; the transaction rolls back and the old
-  binding remains active.
-- Chain/registry unavailability is 503 and never silently degrades to auto.
-
-Limits of this first slice: one old address per request (App loops the same grant
-for multiple addresses), no Provider issuance, and no App orchestration. The Gateway
-does **not** own PersonIdentityCredential issuance: its production code only verifies
-Provider-issued credentials through `person_trust.rs`; `issue_person_identity_credential`
-appears only in tests. Provider host-migration reissue remains a Provider responsibility.
-
 ## TTL and invariant summary
 
 | Fact | TTL / rule |
@@ -490,82 +362,25 @@ appears only in tests. Provider host-migration reissue remains a Provider respon
 
 ## Issuance v2 adoption (EmailBindingVC)
 
-The Gateway now installs an issuer-local, versioned policy for
-`credential.email-binding-vc/v1` and routes EmailBindingVC issuance through
-did-sdk's unified issuance-v2 policy context:
+The Gateway installs an issuer-local, versioned policy for
+`credential.email-binding-vc/v1` and routes fresh EmailBindingVC issuance
+through did-sdk's unified issuance-v2 policy context:
 
 - policy id: `aimail.gateway.email-binding-issuance-policy`
 - policy version: `1`
-- covered reasons: `Fresh` and `HostMigrationReissue`
-- `ClaimUpgrade`, `Renewal`, legacy `Ordinary`, wrong issuer / issuer Host,
-  wrong profile/type, missing predecessor/migration/digest/new-Host metadata,
-  non-future or missing expiry, and wrong new-Host binding are denied.
-- allowed validity is capped at now + 365 days (fresh anchor validity is not
-  extended; migration requests already carry the old remaining validity).
+- covered reason: `Fresh` only. `HostMigrationReissue`, `ClaimUpgrade`,
+  `Renewal`, legacy `Ordinary`, wrong issuer / issuer Host, wrong profile/type,
+  non-future or missing expiry are denied.
+- allowed validity is capped at now + 365 days.
 - the registry is issuer-process-local; v2 issuance fails closed without an
   active policy for the exact EmailBindingVC profile.
 
-Fresh issuance (`issue_email_binding_vc`) now uses did-sdk's
+Fresh issuance (`issue_email_binding_vc`) uses did-sdk's
 `DidSdk::issue_fresh_service_vc_v2_profile` with
 `IssuanceAnchorMode::PreservedExisting`, `anchor = None`, and a finalize hook.
 The hook attaches and verifies the EmailBinding Host proof after issuer signing
 but before did-sdk builds the receipt. It creates no top-level IssuedVc anchor;
 the credential points at the preserved EmailBinding anchor through
 `credentialStatus.anchorId`, which did-sdk requires for the allowlisted
-EmailBindingVC preserved-anchor mode.
-
-Address-migration reissue builds the shared `ReissueAuthorization` from the
-complete signed grant (`from_host_migration_grant`), a profile-specific
-`EmailBindingReissueValidator` checked by
-`ProfileReissueDispatcher::authorize_reissue`, and an `IssuanceRequest` with
-`IssuanceReason::HostMigrationReissue` and
-`.preserving_existing_anchor()`. The dispatcher checks the authorized request
-has `credentialStatus.anchorId == predecessor.anchor_id`. The returned
-`AuthorizedIssuance` token is passed to
-`DidSdk::issue_authorized_v2_profile(..., None, finalize_hook)`; there is no
-manual signing or registry-clearing bridge. The policy context carries
-predecessor `vc_hash`/anchor/issuer, `migration_id`, complete grant digest and
-`expected_new_host`. Existing two-phase acceptance, old AddressHostBinding
-revocation, preserved EmailBinding anchor and no-double-active-address behavior
-are unchanged.
-
-### Receipt finalization and response
-
-did-sdk `4869e05` supports both required profile behaviors natively:
-
-- `IssuanceAnchorMode::PreservedExisting` is restricted to the EmailBindingVC
-  allowlist and requires the `credentialStatus.anchorId` to equal the
-  predecessor anchor for reissue; `anchor = None` is accepted only in this mode.
-- `issue_authorized_v2_profile` / `issue_fresh_service_vc_v2_profile` run a
-  finalize hook after issuer signing and before `IssuanceReceipt` is built. The
-  Gateway's hook attaches and verifies `host_proof`; did-sdk rejects any hook
-  change beyond `host_proof` and then hashes the final credential. Its
-  `result.receipt` is used directly (not rebuilt or modified by the Gateway).
-
-The response now contains an `issuance_v2` object when the production chain-sdk
-source issues the VC:
-
-```json
-{
-  "issuance_v2": {
-    "policy_id": "aimail.gateway.email-binding-issuance-policy",
-    "policy_version": 1,
-    "issuance_reason": "host_migration_reissue",
-    "predecessor": {"vc_hash": "<old EmailBindingVC full hash>", "anchor_id": "0x...", "issuer": "did:web:..."},
-    "migration_id": "...",
-    "authorization_digest": "blake2b:...",
-    "expected_new_host": {"host_id": "...", "host_key_binding_hash": "..."},
-    "new_credential": {"vc_hash": "<final post-host-proof vc_hash>", "issuer": "...", "credential_type": "EmailBindingVC"},
-    "new_anchor": null,
-    "effective_valid_until": 1234567890,
-    "receipt": {"... full IssuanceReceipt ...": "..."}
-  }
-}
-```
-
-`new_anchor` is null because EmailBinding reissue keeps the existing
-host-independent EmailBinding anchor and creates no new top-level credential
-anchor. `new_credential.vc_hash` is the did-sdk receipt hash of the final VC
-after Host proof attachment. The receipt remains inside the stored migration
-`result_json`, so an idempotent retry returns the same receipt. Lightweight test
-sources that do not implement v2 issuance return `issuance_v2: null`.
+EmailBindingVC preserved-anchor mode. The Host proof is attached before the
+receipt hash is built; the Gateway does not rebuild the receipt.

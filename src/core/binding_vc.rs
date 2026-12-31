@@ -8,7 +8,7 @@
 //! Issuance goes through did-sdk's unified issuance-v2 policy pipeline. A small
 //! gateway-side receipt finalizer runs after the EmailBinding Host proof is
 //! attached because the generic v2 receipt is built immediately after issuer
-//! signing and would hash a VC without `host_proof`. Reissue also keeps the
+//! signing and would hash a VC without `host_proof`. Fresh issuance keeps the
 //! existing host-independent EmailBinding anchor and therefore signs without a
 //! new top-level anchor provider.
 
@@ -22,11 +22,7 @@ use chain_sdk::sd::rfc3339_utc;
 use chain_sdk::{
     AnchorRecord, AnchorSubject, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError,
 };
-use did_sdk::issuance_v2::{
-    IssuanceAnchorMode, IssuanceReceipt, IssuanceRequest, IssuanceV2Error,
-    PredecessorCredentialRef, ReissueAuthorization, ReissueSuccessor,
-};
-use did_sdk::migration::PersonHostMigrationGrant;
+use did_sdk::issuance_v2::IssuanceAnchorMode;
 use did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, SignatureRequest, SignatureResponse,
     VcIssueRequest, VpRequest, VpResponse,
@@ -40,43 +36,12 @@ use did_sdk::{
     EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE,
 };
 
-use crate::core::email_binding_issuance::{
-    email_binding_issuance_registry, EmailBindingReissueEvidence, EmailBindingReissueValidator,
-};
-
-/// Public input for one EmailBindingVC migration reissue.
-#[derive(Debug, Clone)]
-pub struct EmailBindingMigrationRequest {
-    /// Holder DID placed in credentialSubject.id.
-    pub subject_did: String,
-    /// Canonical external email address.
-    pub email: String,
-    /// Preserved host-independent EmailBinding anchor.
-    pub anchor_id: String,
-    /// Subject Host currently recorded on the anchor/old VC.
-    pub old_subject_host: String,
-    /// New Host bound by the successor EmailBindingVC.
-    pub new_subject_host: String,
-    /// Complete signed Host-migration grant.
-    pub grant: PersonHostMigrationGrant,
-    /// Full vc_hash of the predecessor EmailBindingVC.
-    pub predecessor_vc_hash: String,
-}
-
-/// Result of one v2 EmailBindingVC migration reissue.
-#[derive(Debug, Clone)]
-pub struct EmailBindingMigrationIssuance {
-    /// Successor EmailBindingVC (bridged to chain-sdk's did-sdk wire type for existing callers).
-    pub credential: VerifiableCredential,
-    /// Receipt finalized after `host_proof` attachment, using the final VC hash.
-    pub receipt: IssuanceReceipt,
-}
+use crate::core::email_binding_issuance::email_binding_issuance_registry;
 
 struct PreparedEmailBindingAnchor {
     normalized_email: String,
     expiration_date: Option<String>,
     credential_status: serde_json::Value,
-    anchor_valid_until: u64,
     issuer_host_id: String,
     issuer_host_key_binding_hash: String,
 }
@@ -162,88 +127,6 @@ impl EmailBindingVcIssuer {
         self.verify_final_credential(&did_sdk, &result.issued.credential)
             .await?;
         bridge_issuance_credential(&result.issued.credential)
-    }
-
-    /// Reissue an EmailBindingVC for a Host migration while preserving the
-    /// host-independent EmailBinding anchor and the existing two-phase flow.
-    ///
-    /// Reissue is authorized by the shared did-sdk issuance-v2 dispatcher with
-    /// `IssuanceReason::HostMigrationReissue` and the complete signed grant as
-    /// authorization evidence. The predecessor anchor is not replaced.
-    pub async fn issue_for_migration(
-        &self,
-        migration: &EmailBindingMigrationRequest,
-    ) -> Result<EmailBindingMigrationIssuance, ChainSdkError> {
-        let prepared = self
-            .prepare_anchor(
-                &migration.email,
-                &migration.anchor_id,
-                &migration.subject_did,
-                &migration.old_subject_host,
-                &migration.new_subject_host,
-            )
-            .await?;
-        let claims = email_binding_claims(
-            &prepared,
-            &migration.subject_did,
-            &migration.new_subject_host,
-        );
-        let did_sdk = self.build_issuance_sdk(&claims, &migration.anchor_id)?;
-        let registry = self.policy_registry(&prepared)?;
-        did_sdk.set_issuance_policy_registry(registry);
-
-        let predecessor = PredecessorCredentialRef::new(
-            migration.predecessor_vc_hash.clone(),
-            migration.anchor_id.clone(),
-            self.issuer.clone(),
-        )
-        .map_err(map_issuance_v2_error)?;
-        let authorization =
-            ReissueAuthorization::from_host_migration_grant(predecessor.clone(), &migration.grant)
-                .map_err(map_issuance_v2_error)?;
-        let issuance_request = IssuanceRequest::reissue_intent(
-            self.issuer.clone(),
-            EMAIL_BINDING_VC_PROFILE,
-            EMAIL_BINDING_VC_TYPE,
-            authorization,
-        )
-        .map_err(map_issuance_v2_error)?
-        .preserving_existing_anchor();
-        let successor = ReissueSuccessor {
-            credential_type: EMAIL_BINDING_VC_TYPE.to_string(),
-            claims: claims.clone(),
-            requested_valid_until: Some(prepared.anchor_valid_until),
-            disclosable: Vec::new(),
-            credential_status: Some(prepared.credential_status.clone()),
-        };
-        let validator = EmailBindingReissueValidator::new(EmailBindingReissueEvidence {
-            grant: migration.grant.clone(),
-            predecessor,
-            successor,
-        });
-        let dispatcher = did_sdk
-            .issuance_v2_dispatcher()
-            .map_err(map_issuance_v2_error)?;
-        let authorized = dispatcher
-            .authorize_reissue(issuance_request, &validator, &())
-            .await
-            .map_err(map_issuance_v2_error)?;
-        let issuer_host = self.issuer_host_context()?.clone();
-        let result = did_sdk
-            .issue_authorized_v2_profile(
-                self.issuance_credential_issuer(),
-                authorized,
-                None,
-                move |credential| attach_email_binding_host_proof(credential, &issuer_host),
-            )
-            .await
-            .map_err(map_issuance_did_error)?;
-        self.verify_final_credential(&did_sdk, &result.issued.credential)
-            .await?;
-        Ok(EmailBindingMigrationIssuance {
-            credential: bridge_issuance_credential(&result.issued.credential)?,
-            receipt: result.receipt,
-        })
     }
 
     fn issuer_host_context(&self) -> Result<&HostContext, ChainSdkError> {
@@ -382,7 +265,6 @@ impl EmailBindingVcIssuer {
                 "type": "AnchorStatus",
                 "anchorId": anchor_id,
             }),
-            anchor_valid_until: anchor.valid_until,
             issuer_host_id: host_ref.host_id,
             issuer_host_key_binding_hash: host_ref.host_key_binding_hash,
         })
@@ -480,10 +362,6 @@ fn bridge_issuance_credential(
         .map_err(|error| ChainSdkError::InvalidArgument(error.to_string()))?;
     serde_json::from_value(value)
         .map_err(|error| ChainSdkError::InvalidArgument(format!("VC wire bridge: {error}")))
-}
-
-fn map_issuance_v2_error(error: IssuanceV2Error) -> ChainSdkError {
-    ChainSdkError::InvalidArgument(format!("EmailBinding issuance v2: {error}"))
 }
 
 fn map_issuance_did_error(error: IssuanceDidSdkError) -> ChainSdkError {

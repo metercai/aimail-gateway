@@ -273,10 +273,6 @@ pub fn create_router(
             "/api/v1/public/external-bindings/unbind",
             post(crate::core::api::external_bindings::unbind_external_binding),
         )
-        .route(
-            "/api/v1/public/external-bindings/address-migration-reissue",
-            post(crate::core::api::external_bindings::address_migration::address_migration_reissue),
-        )
         .route("/api/v1/address-authority", get(get_address_authority))
         .route(
             "/api/v1/did/anchor/email/:email",
@@ -5776,10 +5772,6 @@ mod tests {
             ),
             ("POST", "/api/v1/public/external-bindings/confirm"),
             ("POST", "/api/v1/public/external-bindings/unbind"),
-            (
-                "POST",
-                "/api/v1/public/external-bindings/address-migration-reissue",
-            ),
         ] {
             let mut request = axum::http::Request::builder().method(method).uri(uri);
             if method == "POST" {
@@ -7656,6 +7648,22 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn legacy_address_migration_reissue_route_is_not_mounted() {
+        let (_db, state, _rx, _dir) = probe_fixture("no-legacy-address-migration").await;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/public/external-bindings/address-migration-reissue")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(probe_router(&state), req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn long_lived_stream_closes_when_a_new_address_is_missing_from_its_claims() {
         use super::{sse_stream_step, SseStreamState};
