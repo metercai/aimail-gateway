@@ -212,6 +212,10 @@ fn map_host_binding_error(error: HostBindingError) -> ApiError {
             "invalid_address_host_binding",
         ),
         E::NotActive => (StatusCode::CONFLICT, "address_host_binding_not_active"),
+        E::IssuancePolicy(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_address_host_binding",
+        ),
     };
     api_error(status, code, error.to_string())
 }

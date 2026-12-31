@@ -333,6 +333,10 @@ fn activation_host_binding_error(error: HostBindingError) -> (StatusCode, Json<E
             "address_authority_signing_failed",
         ),
         HostBindingError::NotActive => (StatusCode::CONFLICT, "address_host_binding_not_active"),
+        HostBindingError::IssuancePolicy(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_address_host_binding",
+        ),
         HostBindingError::InvalidField { .. }
         | HostBindingError::UnsupportedProfile(_)
         | HostBindingError::HostProofInvalid(_)

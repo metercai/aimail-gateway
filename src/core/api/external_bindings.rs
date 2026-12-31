@@ -2434,6 +2434,7 @@ mod tests {
                     assurance: PersonAssurance::phase1_simple(),
                     display_name: Some("Alice".into()),
                     recovery_authority: Some(did_from_seed(&RECOVERY_SEED)),
+                    recovery_transition_digest: None,
                     expiration_date: None,
                 },
                 Arc::new(TestAnchorProvider {
@@ -2558,6 +2559,7 @@ mod tests {
                     assurance: PersonAssurance::phase1_simple(),
                     display_name: Some("Second Person".into()),
                     recovery_authority: None,
+                    recovery_transition_digest: None,
                     expiration_date: None,
                 },
                 Arc::new(TestAnchorProvider {

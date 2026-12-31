@@ -543,22 +543,29 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     assert_eq!(http_attested.proof.nonce, "bm9uY2U");
     let sdk_attested: aimail_types::AttestedAnchor = serde_json::from_slice(&body).unwrap();
     let host_trust_roots = host_runtime.trust_roots().await.unwrap();
+    // `aimail-protocol` uses chain-sdk main (and its did-sdk main wire types),
+    // while this Gateway build uses the unified aimail-phase1 SDK types. Bridge
+    // only this test's trust roots through the canonical JSON wire form.
+    let host_trust_roots_main: chain_sdk_main::did_sdk::AnchorProofRoots =
+        serde_json::from_value(serde_json::to_value(&host_trust_roots).unwrap()).unwrap();
+    let claim_context_main =
+        chain_sdk_main::did_sdk::anchor_claim::AnchorClaimContext::EmailBinding {
+            did: &user_did,
+            email,
+            key_agreement_public_key: &user_key_agreement,
+        };
     let sdk_verified = aimail_protocol::anchor::verify_anchor(
         &sdk_attested,
         &anchor_id,
         "bm9uY2U",
-        &host_trust_roots,
-        &chain_sdk::did_sdk::anchor_claim::AnchorClaimContext::EmailBinding {
-            did: &user_did,
-            email,
-            key_agreement_public_key: &user_key_agreement,
-        },
+        &host_trust_roots_main,
+        &claim_context_main,
         chrono::Utc::now().timestamp().max(0) as u64,
     )
     .unwrap();
     let sdk_record = sdk_verified.record();
     assert_eq!(sdk_record.anchor_id, anchor_id);
-    assert_eq!(sdk_record.anchor_type, chain_sdk::AnchorType::EmailBinding);
+    assert_eq!(sdk_record.anchor_type, MainAnchorType::EmailBinding);
 
     // Fresh HTTP activation: the DID proof is signed through did-sdk and the new anchor must
     db.insert_system_domain("d1", "sys-test", "example.com", None, None)
