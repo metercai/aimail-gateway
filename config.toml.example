@@ -197,16 +197,13 @@ service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web Servi
 # ── Phase 1 external-address binding (§6) ───────────────────────────────
 
 [external_bindings]
-# Public page/App flow: email verification -> 10-minute QR/session -> Person-scope
+# Public page/App flow: email verification -> 10-minute QR/session -> Host-scope
 # Host confirmation -> binding mail with one-time X-AIMail-External-Binding-Secret
 # header (30 minutes) -> one-round final confirmation -> AddressHostBinding +
 # EmailBinding v2 (365 days) + EmailBindingVC. Disabled by default.
-# Requires chain_anchor + host to be enabled, and a chain-owner Person Provider
-# Registry reachable through the chain-sdk actor.
+# Requires chain_anchor + host to be enabled so the Gateway can verify the
+# external Host's chain-owner HostIdentityStatus currentness.
 # enabled = false
-# accepted_provider_ids = ["did:web:provider.example.com"]
-#                                         # Service trust policy. Empty accepts no Provider.
-# minimum_assurance = "phase1-simple"     # Service policy; unknown labels fail closed.
 
 # ── Inbound DID results (M3.1) ──────────────────────────────────────────
 

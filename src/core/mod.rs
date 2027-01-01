@@ -16,7 +16,6 @@ pub mod host_authority;
 pub mod http_guard;
 pub mod mime_guard;
 pub mod pending_notifier;
-pub mod person_trust;
 pub mod scheduler;
 pub mod scope;
 pub mod server;

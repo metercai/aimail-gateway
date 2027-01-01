@@ -90,12 +90,12 @@ base64 = "0.22"
 # The one implementation of the mail/anchor bytes; both repos judge it with the same vectors.
 # Temporary development/CI pin for the unreleased host-centric API; release builds pin tags.
 aimail-protocol = { git = "https://github.com/metercai/aimail", branch = "main" }
-# chain-sdk Phase 1 adds Person Provider Registry reads; its actor keeps its own
-# did-sdk wire types for anchors/Host proofs.
+# chain-sdk Phase 1 carries the Host-centric actor and keeps its own did-sdk wire
+# types for anchors/Host proofs.
 chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "aimail-phase1" }
-# Phase 1 Person contracts live on the did-sdk aimail-phase1 branch. This direct
-# dependency is used for typed Person credential/host-binding verification; the
-# gateway's chain-sdk actor carries its own did-sdk for anchor/host wire objects.
+# The Gateway's EmailBindingVC issuance uses the direct did-sdk (unified
+# issuance-v2) on the aimail-phase1 branch; the chain-sdk actor above carries its
+# own did-sdk for anchor/Host wire objects.
 did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "aimail-phase1" }
 
 hex = "0.4"

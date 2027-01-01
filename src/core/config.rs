@@ -40,8 +40,7 @@ pub struct Config {
     /// Gateway process Host identity (main or child session) used for Host proofs.
     #[serde(default)]
     pub host: HostIdentityConfig,
-    /// Phase 1 external-address binding. Disabled by default; enabling requires an
-    /// explicit Service trust policy for Person Identity Providers.
+    /// Phase 1 external-address binding. Disabled by default.
     #[serde(default)]
     pub external_bindings: ExternalBindingsConfig,
 }
@@ -93,30 +92,13 @@ pub struct M3Config {
 
 /// `[external_bindings]` — Phase 1 external-address binding policy.
 ///
-/// The Gateway is the Service/authority for an external Address. Its Person Provider
-/// trust policy is independent from the chain-owner Provider Registry: the registry
-/// supplies candidate Provider facts, while `accepted_provider_ids` and
-/// `minimum_assurance` decide which Provider credential this Gateway accepts.
-/// An empty `accepted_provider_ids` accepts no Provider (fail closed).
-#[derive(Debug, Clone, serde::Deserialize)]
+/// The Gateway is the Service/authority for an external Address and binds it
+/// to an App Host.
+#[derive(Debug, Clone, serde::Deserialize, Default)]
 #[serde(default)]
 pub struct ExternalBindingsConfig {
     /// Expose the public external-binding flow.
     pub enabled: bool,
-    /// Registry `provider_id`s accepted by this Gateway.
-    pub accepted_provider_ids: Vec<String>,
-    /// Minimum Person assurance label accepted by this Gateway.
-    pub minimum_assurance: String,
-}
-
-impl Default for ExternalBindingsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            accepted_provider_ids: Vec::new(),
-            minimum_assurance: "phase1-simple".into(),
-        }
-    }
 }
 
 /// Inbound DID result mode (M3.1/M3.1b).

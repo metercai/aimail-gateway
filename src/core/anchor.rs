@@ -119,25 +119,6 @@ pub trait AnchorSource: Send + Sync {
         ))
     }
 
-    /// Read a fresh chain-owner-attested PersonControlState.
-    ///
-    /// The production source calls `chain_sdk::person_control::PersonControlClient`
-    /// with the configured chain-owner endpoint and this source's pinned
-    /// AnchorProof trust roots. The returned state is already verified for
-    /// attestation, nonce, freshness, Person and state digest. This is the
-    /// Person-currentness authority; it is unrelated to the Host-level HIA
-    /// status above.
-    async fn get_person_control_state(
-        &self,
-        person_id: &str,
-        nonce: &str,
-    ) -> Result<chain_sdk::did_sdk::person_control::PersonControlState, ChainSdkError> {
-        let _ = (person_id, nonce);
-        Err(ChainSdkError::Unsupported(
-            "get_person_control_state".into(),
-        ))
-    }
-
     /// Ask chain-owner for proposed Service HostBinding claims.
     async fn offer_service_host_binding(
         &self,
@@ -174,26 +155,6 @@ pub trait AnchorSource: Send + Sync {
     ) -> Result<Option<VerifiableCredential>, ChainSdkError> {
         let _ = (subject_did, email, anchor_id);
         Ok(None)
-    }
-
-    /// Direct did-sdk configuration for typed Phase 1 Person credential
-    /// verification. The direct `did-sdk` dependency carries the `person`
-    /// module; the chain-sdk actor above re-exports its own did-sdk wire types.
-    fn person_did_sdk_config(&self) -> Option<did_sdk::DidSdkConfig> {
-        None
-    }
-
-    /// Verified Person Provider Registry records (active at local now).
-    ///
-    /// The Service's own `PersonProviderPolicy` still decides which returned
-    /// Provider ids/assurances are accepted.
-    async fn person_providers_with_roots(
-        &self,
-        _roots: &AnchorProofRoots,
-    ) -> Result<Vec<chain_sdk::PersonProviderRecord>, ChainSdkError> {
-        Err(ChainSdkError::Unsupported(
-            "person_providers_with_roots".into(),
-        ))
     }
 }
 
@@ -295,7 +256,7 @@ pub async fn from_config(
              did:web issuer proofs need a host DID resolver"
         );
     }
-    let person_did_sdk_config = did_sdk::DidSdkConfig {
+    let issuance_did_sdk_config = did_sdk::DidSdkConfig {
         store_root: config.vc_storage_path.clone(),
         resolved_password: resolved_password.clone(),
         ..Default::default()
@@ -303,7 +264,7 @@ pub async fn from_config(
     let vc_issuer = EmailBindingVcIssuer::new(
         sdk.clone(),
         config.service_id.clone(),
-        person_did_sdk_config.clone(),
+        issuance_did_sdk_config.clone(),
         anchor_proof_roots.clone(),
         Some(host_context.clone()),
     );
@@ -312,12 +273,10 @@ pub async fn from_config(
         sdk,
         service_registry,
         anchor_proof_roots,
-        config.endpoint.clone(),
         config.service_id.clone(),
         Some(service_verification_method),
         vc_issuer,
         Some(host_context.clone()),
-        person_did_sdk_config,
     ))))
 }
 
@@ -377,12 +336,10 @@ pub struct ChainSdkAnchorClient {
     sdk: Arc<dyn ChainSdk>,
     service_registry: Arc<dyn ServiceIdentityRegistry>,
     anchor_proof_roots: AnchorProofRoots,
-    person_control_endpoint: String,
     service_id: String,
     service_verification_method: Option<String>,
     vc_issuer: EmailBindingVcIssuer,
     host_context: Option<HostContext>,
-    person_did_sdk_config: did_sdk::DidSdkConfig,
 }
 
 fn anchor_host_profile(anchor_type: &AnchorType) -> Option<(&'static str, &'static str, bool)> {
@@ -409,23 +366,19 @@ impl ChainSdkAnchorClient {
         sdk: Arc<dyn ChainSdk>,
         service_registry: Arc<dyn ServiceIdentityRegistry>,
         anchor_proof_roots: AnchorProofRoots,
-        person_control_endpoint: String,
         service_id: String,
         service_verification_method: Option<String>,
         vc_issuer: EmailBindingVcIssuer,
         host_context: Option<HostContext>,
-        person_did_sdk_config: did_sdk::DidSdkConfig,
     ) -> Self {
         Self {
             sdk,
             service_registry,
             anchor_proof_roots,
-            person_control_endpoint,
             service_id,
             service_verification_method,
             vc_issuer,
             host_context,
-            person_did_sdk_config,
         }
     }
 
@@ -549,20 +502,6 @@ impl AnchorSource for ChainSdkAnchorClient {
         self.sdk.get_host_identity_status(host_id, nonce).await
     }
 
-    async fn get_person_control_state(
-        &self,
-        person_id: &str,
-        nonce: &str,
-    ) -> Result<chain_sdk::did_sdk::person_control::PersonControlState, ChainSdkError> {
-        crate::core::person_trust::fetch_current_person_control_state(
-            &self.person_control_endpoint,
-            &self.anchor_proof_roots,
-            person_id,
-            nonce,
-        )
-        .await
-    }
-
     async fn offer_service_host_binding(
         &self,
         service_id: &str,
@@ -595,17 +534,6 @@ impl AnchorSource for ChainSdkAnchorClient {
             .issue(subject_did, email, anchor_id, subject_host)
             .await
             .map(Some)
-    }
-
-    fn person_did_sdk_config(&self) -> Option<did_sdk::DidSdkConfig> {
-        Some(self.person_did_sdk_config.clone())
-    }
-
-    async fn person_providers_with_roots(
-        &self,
-        roots: &AnchorProofRoots,
-    ) -> Result<Vec<chain_sdk::PersonProviderRecord>, ChainSdkError> {
-        self.sdk.person_providers_with_roots(roots).await
     }
 
     async fn get_anchor_attested(

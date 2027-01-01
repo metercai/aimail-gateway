@@ -502,9 +502,9 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_address_host_bindings_one_active
             ON address_host_bindings(email_address) WHERE state = 'active';
         -- Phase 1 external-address binding: short-lived public applications and the
-        -- address authority's record of the external Host/Person binding. The
+        -- address authority's record of the external Host/address binding. The
         -- AddressHostBinding itself is stored in address_host_bindings; this table
-        -- adds the Person/address key facts that internal workspace bindings do not
+        -- adds the Host/address key facts that internal workspace bindings do not
         -- carry. No AIMail workspace row and no activation code are created here.
         CREATE TABLE IF NOT EXISTS external_binding_applications (
             application_id                    TEXT PRIMARY KEY,
@@ -515,14 +515,9 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             challenge                         TEXT,
             created_at                        INTEGER NOT NULL,
             expires_at                        INTEGER NOT NULL,
-            person_confirmed_at               INTEGER,
+            host_confirmed_at                 INTEGER,
             host_id                           TEXT,
             host_key_binding_hash             TEXT,
-            person_id                         TEXT,
-            person_authority                  TEXT,
-            person_host_binding_json          TEXT,
-            person_identity_credential_json   TEXT,
-            provider_id                       TEXT,
             header_secret_hash                TEXT,
             header_secret_expires_at          INTEGER,
             address_host_binding_claims_json  TEXT,
@@ -535,9 +530,6 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         CREATE TABLE IF NOT EXISTS external_address_bindings (
             email_address             TEXT PRIMARY KEY,
             name                      TEXT NOT NULL,
-            person_id                 TEXT NOT NULL,
-            person_authority          TEXT NOT NULL,
-            provider_id               TEXT NOT NULL,
             host_id                   TEXT NOT NULL,
             host_key_binding_hash     TEXT NOT NULL,
             mail_signing_did          TEXT NOT NULL,
@@ -554,8 +546,6 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_external_address_bindings_host
             ON external_address_bindings(host_id, state);
-        CREATE INDEX IF NOT EXISTS idx_external_address_bindings_person
-            ON external_address_bindings(person_id, state);
         -- The pre-v2 address↔anchor table is no longer part of the protocol. Drop it on open
         -- (direct switch; no data migration and no compatibility read path).
         DROP TABLE IF EXISTS address_anchor;
@@ -1201,14 +1191,9 @@ pub struct ExternalBindingApplicationRecord {
     pub challenge: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
-    pub person_confirmed_at: Option<i64>,
+    pub host_confirmed_at: Option<i64>,
     pub host_id: Option<String>,
     pub host_key_binding_hash: Option<String>,
-    pub person_id: Option<String>,
-    pub person_authority: Option<String>,
-    pub person_host_binding_json: Option<String>,
-    pub person_identity_credential_json: Option<String>,
-    pub provider_id: Option<String>,
     pub header_secret_hash: Option<String>,
     pub header_secret_expires_at: Option<i64>,
     pub address_host_binding_claims_json: Option<String>,
@@ -1222,9 +1207,6 @@ pub struct ExternalBindingApplicationRecord {
 pub struct ExternalAddressBindingRecord {
     pub email_address: String,
     pub name: String,
-    pub person_id: String,
-    pub person_authority: String,
-    pub provider_id: String,
     pub host_id: String,
     pub host_key_binding_hash: String,
     pub mail_signing_did: String,
@@ -1247,9 +1229,6 @@ pub struct ExternalAddressBindingCommit {
     pub header_secret_hash: String,
     pub email_address: String,
     pub name: String,
-    pub person_id: String,
-    pub person_authority: String,
-    pub provider_id: String,
     pub host_id: String,
     pub host_key_binding_hash: String,
     pub mail_signing_did: String,
@@ -1272,11 +1251,6 @@ pub struct ExternalBindingApplicationConfirm {
     pub challenge: String,
     pub host_id: String,
     pub host_key_binding_hash: String,
-    pub person_id: String,
-    pub person_authority: String,
-    pub person_host_binding_json: String,
-    pub person_identity_credential_json: String,
-    pub provider_id: String,
     pub header_secret_hash: String,
     pub header_secret_expires_at: i64,
     pub address_host_binding_claims_json: String,
@@ -1456,20 +1430,15 @@ fn external_binding_application_row(
         challenge: r.get(5)?,
         created_at: r.get(6)?,
         expires_at: r.get(7)?,
-        person_confirmed_at: r.get(8)?,
+        host_confirmed_at: r.get(8)?,
         host_id: r.get(9)?,
         host_key_binding_hash: r.get(10)?,
-        person_id: r.get(11)?,
-        person_authority: r.get(12)?,
-        person_host_binding_json: r.get(13)?,
-        person_identity_credential_json: r.get(14)?,
-        provider_id: r.get(15)?,
-        header_secret_hash: r.get(16)?,
-        header_secret_expires_at: r.get(17)?,
-        address_host_binding_claims_json: r.get(18)?,
-        mail_sent_at: r.get(19)?,
-        completed_at: r.get(20)?,
-        updated_at: r.get(21)?,
+        header_secret_hash: r.get(11)?,
+        header_secret_expires_at: r.get(12)?,
+        address_host_binding_claims_json: r.get(13)?,
+        mail_sent_at: r.get(14)?,
+        completed_at: r.get(15)?,
+        updated_at: r.get(16)?,
     })
 }
 
@@ -1479,35 +1448,31 @@ fn external_address_binding_row(
     Ok(ExternalAddressBindingRecord {
         email_address: r.get(0)?,
         name: r.get(1)?,
-        person_id: r.get(2)?,
-        person_authority: r.get(3)?,
-        provider_id: r.get(4)?,
-        host_id: r.get(5)?,
-        host_key_binding_hash: r.get(6)?,
-        mail_signing_did: r.get(7)?,
-        key_agreement_public_key: r.get(8)?,
-        address_host_binding_hash: r.get(9)?,
-        email_binding_anchor_id: r.get(10)?,
-        email_binding_vc_json: r.get(11)?,
-        valid_from: r.get(12)?,
-        valid_until: r.get(13)?,
-        state: r.get(14)?,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
-        unbound_at: r.get(17)?,
+        host_id: r.get(2)?,
+        host_key_binding_hash: r.get(3)?,
+        mail_signing_did: r.get(4)?,
+        key_agreement_public_key: r.get(5)?,
+        address_host_binding_hash: r.get(6)?,
+        email_binding_anchor_id: r.get(7)?,
+        email_binding_vc_json: r.get(8)?,
+        valid_from: r.get(9)?,
+        valid_until: r.get(10)?,
+        state: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        unbound_at: r.get(14)?,
     })
 }
 
 const EXTERNAL_BINDING_APPLICATION_COLUMNS: &str =
     "application_id, email_address, name, operation, state, challenge, created_at, expires_at, \
-     person_confirmed_at, host_id, host_key_binding_hash, person_id, person_authority, \
-     person_host_binding_json, person_identity_credential_json, provider_id, header_secret_hash, \
+     host_confirmed_at, host_id, host_key_binding_hash, header_secret_hash, \
      header_secret_expires_at, address_host_binding_claims_json, mail_sent_at, completed_at, \
      updated_at";
 
 const EXTERNAL_ADDRESS_BINDING_COLUMNS: &str =
-    "email_address, name, person_id, person_authority, provider_id, host_id, \
-     host_key_binding_hash, mail_signing_did, key_agreement_public_key, \
+    "email_address, name, host_id, host_key_binding_hash, mail_signing_did, \
+     key_agreement_public_key, \
      address_host_binding_hash, email_binding_anchor_id, email_binding_vc_json, \
      valid_from, valid_until, state, created_at, updated_at, unbound_at";
 
@@ -3501,13 +3466,11 @@ impl Database {
             conn.execute(
                 "INSERT INTO external_binding_applications
                     (application_id, email_address, name, operation, state, challenge,
-                     created_at, expires_at, person_confirmed_at, host_id,
-                     host_key_binding_hash, person_id, person_authority,
-                     person_host_binding_json, person_identity_credential_json, provider_id,
-                     header_secret_hash, header_secret_expires_at,
+                     created_at, expires_at, host_confirmed_at, host_id,
+                     host_key_binding_hash, header_secret_hash, header_secret_expires_at,
                      address_host_binding_claims_json, mail_sent_at, completed_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                         ?15, ?16, ?17)",
                 params![
                     record.application_id,
                     record.email_address,
@@ -3517,14 +3480,9 @@ impl Database {
                     record.challenge,
                     record.created_at,
                     record.expires_at,
-                    record.person_confirmed_at,
+                    record.host_confirmed_at,
                     record.host_id,
                     record.host_key_binding_hash,
-                    record.person_id,
-                    record.person_authority,
-                    record.person_host_binding_json,
-                    record.person_identity_credential_json,
-                    record.provider_id,
                     record.header_secret_hash,
                     record.header_secret_expires_at,
                     record.address_host_binding_claims_json,
@@ -3559,7 +3517,7 @@ impl Database {
         .await
     }
 
-    /// One-time transition after the App confirms the Person scope with a Host proof.
+    /// One-time transition after the App confirms the Host scope with a Host proof.
     ///
     /// Returns false when the challenge is wrong, already consumed, the application is
     /// not pending, or the 10-minute application window elapsed.
@@ -3570,26 +3528,19 @@ impl Database {
         self.call(move |conn| {
             let changed = conn.execute(
                 "UPDATE external_binding_applications
-                 SET state = 'awaiting_mail', challenge = NULL, person_confirmed_at = ?13,
-                     host_id = ?3, host_key_binding_hash = ?4, person_id = ?5,
-                     person_authority = ?6, person_host_binding_json = ?7,
-                     person_identity_credential_json = ?8, provider_id = ?9,
-                     header_secret_hash = ?10, header_secret_expires_at = ?11,
-                     address_host_binding_claims_json = ?12, updated_at = ?13
+                 SET state = 'awaiting_mail', challenge = NULL, host_confirmed_at = ?8,
+                     host_id = ?3, host_key_binding_hash = ?4,
+                     header_secret_hash = ?5, header_secret_expires_at = ?6,
+                     address_host_binding_claims_json = ?7, updated_at = ?8
                  WHERE application_id = ?1
-                   AND state = 'pending_person_confirmation'
+                   AND state = 'pending_host_confirmation'
                    AND challenge = ?2
-                   AND expires_at > ?13",
+                   AND expires_at > ?8",
                 params![
                     confirm.application_id,
                     confirm.challenge,
                     confirm.host_id,
                     confirm.host_key_binding_hash,
-                    confirm.person_id,
-                    confirm.person_authority,
-                    confirm.person_host_binding_json,
-                    confirm.person_identity_credential_json,
-                    confirm.provider_id,
                     confirm.header_secret_hash,
                     confirm.header_secret_expires_at,
                     confirm.address_host_binding_claims_json,
@@ -3640,8 +3591,8 @@ impl Database {
         .await
     }
 
-    /// Atomically consume a binding mail secret and commit the external AddressHostBinding,
-    /// EmailBinding anchor facts and the unique Host/Person constraints.
+    /// Atomically consume a binding mail secret and commit the external AddressHostBinding
+    /// and EmailBinding anchor facts.
     ///
     /// This is the one authoritative write for the final App confirmation. It does
     /// not create an AIMail workspace or activation code.
@@ -3712,8 +3663,6 @@ impl Database {
                     return Err(AppError::Conflict("renew_requires_active_binding".into()));
                 };
                 if bound.host_id != commit.host_id
-                    || bound.person_id != commit.person_id
-                    || bound.person_authority != commit.person_authority
                     || bound.mail_signing_did != commit.mail_signing_did
                     || bound.key_agreement_public_key != commit.key_agreement_public_key
                 {
@@ -3750,43 +3699,6 @@ impl Database {
                 }
             }
 
-            let host_other_person: Option<String> = tx
-                .query_row(
-                    "SELECT email_address FROM external_address_bindings
-                     WHERE state = 'active' AND valid_until > ?1
-                       AND host_id = ?2 AND person_id <> ?3 AND email_address <> ?4
-                     LIMIT 1",
-                    params![
-                        commit.now,
-                        commit.host_id,
-                        commit.person_id,
-                        commit.email_address
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if host_other_person.is_some() {
-                return Err(AppError::Conflict("host_already_has_active_person".into()));
-            }
-            let person_other_host: Option<String> = tx
-                .query_row(
-                    "SELECT email_address FROM external_address_bindings
-                     WHERE state = 'active' AND valid_until > ?1
-                       AND person_id = ?2 AND host_id <> ?3 AND email_address <> ?4
-                     LIMIT 1",
-                    params![
-                        commit.now,
-                        commit.person_id,
-                        commit.host_id,
-                        commit.email_address
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if person_other_host.is_some() {
-                return Err(AppError::Conflict("person_already_has_active_host".into()));
-            }
-
             // Expiry releases address control: old active rows for this address are
             // revoked (history stays in the anchor records) before the new one lands.
             tx.execute(
@@ -3799,19 +3711,15 @@ impl Database {
             if existing.is_some() {
                 tx.execute(
                     "UPDATE external_address_bindings
-                     SET name = ?2, person_id = ?3, person_authority = ?4, provider_id = ?5,
-                         host_id = ?6, host_key_binding_hash = ?7, mail_signing_did = ?8,
-                         key_agreement_public_key = ?9, address_host_binding_hash = ?10,
-                         email_binding_anchor_id = ?11, email_binding_vc_json = ?12,
-                         valid_from = ?13, valid_until = ?14, state = 'active',
-                         updated_at = ?15, unbound_at = NULL
+                     SET name = ?2, host_id = ?3, host_key_binding_hash = ?4,
+                         mail_signing_did = ?5, key_agreement_public_key = ?6,
+                         address_host_binding_hash = ?7, email_binding_anchor_id = ?8,
+                         email_binding_vc_json = ?9, valid_from = ?10, valid_until = ?11,
+                         state = 'active', updated_at = ?12, unbound_at = NULL
                      WHERE email_address = ?1",
                     params![
                         commit.email_address,
                         commit.name,
-                        commit.person_id,
-                        commit.person_authority,
-                        commit.provider_id,
                         commit.host_id,
                         commit.host_key_binding_hash,
                         commit.mail_signing_did,
@@ -3827,19 +3735,15 @@ impl Database {
             } else {
                 tx.execute(
                     "INSERT INTO external_address_bindings
-                        (email_address, name, person_id, person_authority, provider_id,
-                         host_id, host_key_binding_hash, mail_signing_did,
+                        (email_address, name, host_id, host_key_binding_hash, mail_signing_did,
                          key_agreement_public_key, address_host_binding_hash,
                          email_binding_anchor_id, email_binding_vc_json, valid_from,
                          valid_until, state, created_at, updated_at, unbound_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                             'active', ?15, ?15, NULL)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                             'active', ?12, ?12, NULL)",
                     params![
                         commit.email_address,
                         commit.name,
-                        commit.person_id,
-                        commit.person_authority,
-                        commit.provider_id,
                         commit.host_id,
                         commit.host_key_binding_hash,
                         commit.mail_signing_did,
@@ -3932,50 +3836,6 @@ impl Database {
             )
             .optional()
             .map_err(Into::into)
-        })
-        .await
-    }
-
-    /// Check the one-active-Person-per-Host and one-active-Host-per-Person
-    /// invariants across the currently valid external address bindings.
-    pub async fn check_external_binding_ownership(
-        &self,
-        email: &str,
-        host_id: &str,
-        person_id: &str,
-        now: i64,
-    ) -> AppResult<()> {
-        let email = email.trim().to_lowercase();
-        let host_id = host_id.to_string();
-        let person_id = person_id.to_string();
-        self.call(move |conn| {
-            let host_conflict: Option<String> = conn
-                .query_row(
-                    "SELECT email_address FROM external_address_bindings
-                     WHERE state = 'active' AND valid_until > ?1
-                       AND host_id = ?2 AND person_id <> ?3 AND email_address <> ?4
-                     LIMIT 1",
-                    params![now, host_id, person_id, email],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if host_conflict.is_some() {
-                return Err(AppError::Conflict("host_already_has_active_person".into()));
-            }
-            let person_conflict: Option<String> = conn
-                .query_row(
-                    "SELECT email_address FROM external_address_bindings
-                     WHERE state = 'active' AND valid_until > ?1
-                       AND person_id = ?2 AND host_id <> ?3 AND email_address <> ?4
-                     LIMIT 1",
-                    params![now, person_id, host_id, email],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if person_conflict.is_some() {
-                return Err(AppError::Conflict("person_already_has_active_host".into()));
-            }
-            Ok(())
         })
         .await
     }

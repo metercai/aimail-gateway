@@ -8,13 +8,13 @@
 //! 2. `POST /api/v1/public/external-bindings/applications` consumes that ticket
 //!    and creates a 10-minute application/session with a one-time challenge and a
 //!    Host-free QR payload.
-//! 3. The App confirms the Person scope with a HostExecutionProof,
-//!    PersonHostBinding and PersonIdentityCredential. Only after this succeeds
-//!    does the Gateway queue the binding mail with its one-time header secret.
+//! 3. The App confirms the Host scope with a HostExecutionProof and the
+//!    self-signed HostKeyBinding. Only after this succeeds does the Gateway
+//!    queue the binding mail with its one-time header secret.
 //! 4. The App final-confirms with the header secret, HostRef/HostKeyBinding and
 //!    HostExecutionProof, an AddressHostBinding host-acceptance proof, the
-//!    PersonHostBinding again, a mail-signing DID and an X25519 key-agreement
-//!    public key plus the DID's possession proof. The Gateway issues
+//!    mail-signing DID and an X25519 key-agreement public key plus the DID's
+//!    possession proof. The Gateway issues
 //!    AddressHostBinding + EmailBinding v2 + EmailBindingVC in one round.
 //! 5. `POST /api/v1/public/external-bindings/unbind` requires the current Host's
 //!    proof, the historical name and the exact binding hash, plus an explicit
@@ -40,10 +40,6 @@ use chain_sdk::did_sdk::host::{
 };
 use chain_sdk::{AnchorCreateOptions, AnchorSubject, AnchorType, ChainSdkError};
 use chrono::Utc;
-use did_sdk::host::HostRef as PersonHostRef;
-use did_sdk::person::{
-    PersonAssurance, PersonHostBinding, PersonIdentityCredential, PersonProviderPolicy,
-};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -51,10 +47,6 @@ use crate::core::api::email_verify;
 use crate::core::api::types::{ErrorResponse, HttpState};
 use crate::core::errors::AppError;
 use crate::core::host_authority::HostAuthority;
-use crate::core::person_trust::{
-    require_current_person_host, verify_person_identity, CurrentPersonHostRequest,
-    PersonCurrentnessError, PersonTrustError,
-};
 use crate::core::storage::{
     ExternalAddressBindingCommit, ExternalBindingApplicationConfirm,
     ExternalBindingApplicationRecord,
@@ -76,10 +68,10 @@ pub const EXTERNAL_BINDING_PROOF_MAX_FUTURE_SECS: u64 = 60;
 /// Mail header carrying the one-time external-binding secret. The App reads this
 /// header from the current mailbox; the body never carries a secret fallback.
 pub const EXTERNAL_BINDING_SECRET_HEADER: &str = "X-AIMail-External-Binding-Secret";
-/// QR profile for the App scanner (no HostID/PersonID/Address in the QR).
+/// QR profile for the App scanner (no HostID/Address in the QR).
 pub const EXTERNAL_BINDING_QR_PROFILE: &str = "aimail.external-binding-qr/v1";
 
-/// HostExecutionProof purpose for the App Person-scope confirmation.
+/// HostExecutionProof purpose for the App Host-scope confirmation.
 pub const EXTERNAL_APPLICATION_CONFIRM_PURPOSE: &str =
     "aimail.external-binding.application-confirm/v1";
 /// HostExecutionProof purpose for the final one-round confirmation.
@@ -111,12 +103,10 @@ pub struct CreateExternalBindingApplicationRequest {
 pub struct ConfirmExternalBindingApplicationRequest {
     /// One-time challenge from the QR payload.
     pub challenge: String,
-    /// Person-scope Host confirmation over the canonical application payload.
+    /// Full current HostKeyBinding (self-signed by the HostID key).
+    pub host_key_binding: HostKeyBinding,
+    /// Host-scope confirmation proof over the canonical application payload.
     pub host_execution_proof: HostExecutionProof,
-    /// PersonHostBinding for the current Host/Person (did-sdk typed validation).
-    pub person_host_binding: PersonHostBinding,
-    /// PersonIdentityCredential accepted by the Gateway Provider policy.
-    pub person_identity_credential: PersonIdentityCredential,
 }
 
 /// `POST /api/v1/public/external-bindings/confirm` request.
@@ -135,8 +125,6 @@ pub struct ConfirmExternalBindingRequest {
     pub host_execution_proof: HostExecutionProof,
     /// Host acceptance proof for the Gateway's AddressHostBinding claims offer.
     pub host_acceptance: HostExecutionProof,
-    /// PersonHostBinding proof for the unique Host/Person.
-    pub person_host_binding: PersonHostBinding,
     /// Candidate address mail-signing Ed25519 did:key.
     pub mail_signing_did: String,
     /// Canonical unpadded base64url X25519 public key.
@@ -165,13 +153,6 @@ pub struct UnbindExternalBindingRequest {
     pub confirmed: bool,
 }
 
-/// Public view of the Gateway's Person Provider trust policy.
-#[derive(Debug, Clone, Serialize)]
-pub struct ExternalBindingProviderPolicyView {
-    pub accepted_provider_ids: Vec<String>,
-    pub minimum_assurance: String,
-}
-
 // ── Error helpers ────────────────────────────────────────────────────────
 
 fn api_error(status: StatusCode, code: &str, detail: impl Into<String>) -> ApiError {
@@ -195,88 +176,6 @@ fn db_error(error: AppError) -> ApiError {
             StatusCode::INTERNAL_SERVER_ERROR,
             "external_binding_storage_error",
             other.to_string(),
-        ),
-    }
-}
-
-fn map_person_trust_error(error: PersonTrustError) -> ApiError {
-    match error {
-        PersonTrustError::AnchorSourceUnavailable | PersonTrustError::DidSdkConfigUnavailable => {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "person_verification_unavailable",
-                error.to_string(),
-            )
-        }
-        PersonTrustError::Chain(error) => match error {
-            ChainSdkError::ChainUnavailable(_) | ChainSdkError::NetworkError(_) => api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "person_provider_registry_unavailable",
-                error.to_string(),
-            ),
-            ChainSdkError::AnchorNotFound(_) => api_error(
-                StatusCode::FORBIDDEN,
-                "person_identity_rejected",
-                error.to_string(),
-            ),
-            other => api_error(
-                StatusCode::BAD_GATEWAY,
-                "person_identity_anchor_read_failed",
-                other.to_string(),
-            ),
-        },
-        PersonTrustError::ProviderPolicy(_)
-        | PersonTrustError::ProviderNotFound
-        | PersonTrustError::ProviderAmbiguous
-        | PersonTrustError::Anchor(_)
-        | PersonTrustError::AnchorVerification(_)
-        | PersonTrustError::DidSdk(_)
-        | PersonTrustError::Verification(_) => api_error(
-            StatusCode::FORBIDDEN,
-            "person_identity_rejected",
-            error.to_string(),
-        ),
-        PersonTrustError::Wire(_) => api_error(
-            StatusCode::BAD_GATEWAY,
-            "person_identity_wire_invalid",
-            error.to_string(),
-        ),
-    }
-}
-
-fn map_person_currentness_error(error: PersonCurrentnessError) -> ApiError {
-    match error {
-        PersonCurrentnessError::SourceUnavailable
-        | PersonCurrentnessError::TrustRootsUnavailable => api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "person_currentness_unavailable",
-            error.to_string(),
-        ),
-        PersonCurrentnessError::Chain(ChainSdkError::ChainUnavailable(_))
-        | PersonCurrentnessError::Chain(ChainSdkError::NetworkError(_)) => api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "person_currentness_unavailable",
-            error.to_string(),
-        ),
-        PersonCurrentnessError::Chain(other) => api_error(
-            StatusCode::BAD_GATEWAY,
-            "person_currentness_failed",
-            other.to_string(),
-        ),
-        PersonCurrentnessError::Rejected(_) => api_error(
-            StatusCode::FORBIDDEN,
-            "person_not_current",
-            error.to_string(),
-        ),
-        PersonCurrentnessError::HostProof(_) => api_error(
-            StatusCode::FORBIDDEN,
-            "person_host_proof_rejected",
-            error.to_string(),
-        ),
-        PersonCurrentnessError::Credential(_) => api_error(
-            StatusCode::FORBIDDEN,
-            "host_current_credential_rejected",
-            error.to_string(),
         ),
     }
 }
@@ -335,34 +234,6 @@ fn gateway_service_id(state: &HttpState) -> Result<String, ApiError> {
             )
         })?;
     Ok(service_id)
-}
-
-fn person_policy(state: &HttpState) -> Result<PersonProviderPolicy, ApiError> {
-    let config = &state.config.external_bindings;
-    let minimum =
-        PersonAssurance::new(config.minimum_assurance.trim().to_string()).map_err(|error| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "external_bindings_policy_invalid",
-                format!("invalid [external_bindings].minimum_assurance: {error}"),
-            )
-        })?;
-    PersonProviderPolicy::new(config.accepted_provider_ids.iter().cloned(), minimum).map_err(
-        |error| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "external_bindings_policy_invalid",
-                format!("invalid [external_bindings] Provider policy: {error}"),
-            )
-        },
-    )
-}
-
-fn policy_view(state: &HttpState) -> ExternalBindingProviderPolicyView {
-    ExternalBindingProviderPolicyView {
-        accepted_provider_ids: state.config.external_bindings.accepted_provider_ids.clone(),
-        minimum_assurance: state.config.external_bindings.minimum_assurance.clone(),
-    }
 }
 
 fn address_authority(state: &HttpState) -> Result<Arc<HostAuthority>, ApiError> {
@@ -517,6 +388,105 @@ fn validate_host_key_binding(
     Ok(())
 }
 
+/// Validate the self-signed HostKeyBinding and the HostExecutionProof bound to it.
+///
+/// The proof must target the supplied HostRef, carry the operation purpose, be
+/// fresh, and sign the exact canonical payload with the HostKeyBinding key.
+fn validate_host_proof(
+    host_ref: &HostRef,
+    host_key_binding: &HostKeyBinding,
+    host_execution_proof: &HostExecutionProof,
+    purpose: &str,
+    payload: &[u8],
+    now: u64,
+) -> Result<(), ApiError> {
+    validate_host_key_binding(host_ref, host_key_binding, now)?;
+    if host_execution_proof.purpose != purpose {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "host_execution_proof_purpose_invalid",
+            "HostExecutionProof purpose does not match the external binding operation",
+        ));
+    }
+    host_proof_fresh(host_execution_proof, now)?;
+    if host_execution_proof.host_ref() != *host_ref {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "host_ref_mismatch",
+            "HostExecutionProof does not match HostRef",
+        ));
+    }
+    host_execution_proof
+        .verify(payload, host_key_binding)
+        .map_err(|error| {
+            api_error(
+                StatusCode::FORBIDDEN,
+                "host_execution_proof_invalid",
+                error.to_string(),
+            )
+        })?;
+    Ok(())
+}
+
+/// Require the external Host's chain-owner HostIdentityStatus to be Active and
+/// to name the exact request HostID/HostKeyBinding.
+///
+/// The read uses a fresh nonce and verifies the chain-owner attestation against
+/// the Gateway's pinned AnchorProof trust roots. Missing trust roots, an
+/// unavailable chain-owner or an unverifiable/mismatched status fails closed.
+async fn require_current_external_host_identity(
+    state: &HttpState,
+    host_ref: &HostRef,
+    host_key_binding: &HostKeyBinding,
+    now: u64,
+) -> Result<(), ApiError> {
+    let client = anchor_source(state)?;
+    let trust_roots = client.anchor_proof_roots();
+    if trust_roots.is_empty() {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chain_owner_trust_roots_unavailable",
+            "the Gateway has no pinned chain-owner trust roots for Host currentness",
+        ));
+    }
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let attested = client
+        .get_host_identity_status(&host_ref.host_id, &nonce)
+        .await
+        .map_err(|error| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_identity_currentness_unavailable",
+                format!("chain-owner HostIdentityStatus read failed: {error}"),
+            )
+        })?;
+    let status = chain_sdk::did_sdk::host::verify_current_active_host_identity(
+        &attested,
+        &nonce,
+        &host_ref.host_id,
+        &trust_roots,
+        now,
+    )
+    .map_err(|error| {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "host_identity_not_current",
+            error.to_string(),
+        )
+    })?;
+    if status.host_id != host_ref.host_id
+        || status.host_key_binding_hash != host_ref.host_key_binding_hash
+        || !status.matches_binding(host_key_binding)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "host_identity_not_current",
+            "chain-owner Host identity current status does not match the request Host key",
+        ));
+    }
+    Ok(())
+}
+
 async fn address_is_gateway_hosted(state: &HttpState, email: &str) -> Result<bool, ApiError> {
     let db = &state.factories.email.env_factory.db;
     if db
@@ -544,20 +514,16 @@ fn application_confirmation_payload(
     challenge: &str,
     host_id: &str,
     host_key_binding_hash: &str,
-    person_id: &str,
-    person_authority: &str,
 ) -> String {
     format!(
-        "AimailExternalBindingApplication-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "AimailExternalBindingApplication-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         application.application_id,
         challenge,
         application.email_address,
         application.name,
         application.operation,
         host_id,
-        host_key_binding_hash,
-        person_id,
-        person_authority
+        host_key_binding_hash
     )
 }
 
@@ -568,21 +534,17 @@ fn finalize_payload(
     email: &str,
     host_id: &str,
     host_key_binding_hash: &str,
-    person_id: &str,
-    person_authority: &str,
     mail_signing_did: &str,
     key_agreement_public_key: &str,
     address_host_binding_hash: &str,
 ) -> String {
     format!(
-        "AimailExternalBindingFinalize-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "AimailExternalBindingFinalize-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         application_id,
         secret,
         email,
         host_id,
         host_key_binding_hash,
-        person_id,
-        person_authority,
         mail_signing_did,
         key_agreement_public_key,
         address_host_binding_hash
@@ -595,20 +557,16 @@ fn key_agreement_payload(
     email: &str,
     host_id: &str,
     host_key_binding_hash: &str,
-    person_id: &str,
-    person_authority: &str,
     mail_signing_did: &str,
     key_agreement_public_key: &str,
 ) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
         EXTERNAL_KEY_AGREEMENT_PROOF_FIRST_LINE,
         application_id,
         email,
         host_id,
         host_key_binding_hash,
-        person_id,
-        person_authority,
         mail_signing_did,
         key_agreement_public_key
     )
@@ -708,7 +666,7 @@ fn qr_value(
         "service_id": gateway_service_id(state)?,
         "application_id": application.application_id,
         "challenge": challenge,
-        "scope": "person",
+        "scope": "host",
         "email": application.email_address,
         "name": application.name,
         "operation": application.operation,
@@ -721,7 +679,7 @@ fn effective_application_state(
 ) -> &'static str {
     let now = now as i64;
     match application.state.as_str() {
-        "pending_person_confirmation" if application.expires_at <= now => "expired",
+        "pending_host_confirmation" if application.expires_at <= now => "expired",
         "awaiting_mail" | "mail_sent"
             if application
                 .header_secret_expires_at
@@ -729,17 +687,13 @@ fn effective_application_state(
         {
             "expired"
         }
-        "pending_person_confirmation" => "pending_person_confirmation",
+        "pending_host_confirmation" => "pending_host_confirmation",
         "awaiting_mail" => "awaiting_mail",
         "mail_sent" => "mail_sent",
         "completed" => "completed",
         "failed" => "failed",
         _ => "failed",
     }
-}
-
-fn application_policy_json(state: &HttpState) -> serde_json::Value {
-    serde_json::to_value(policy_view(state)).unwrap_or(serde_json::Value::Null)
 }
 
 // ── Public endpoint: create application ──────────────────────────────────
@@ -753,7 +707,6 @@ pub async fn create_external_binding_application(
     let _anchor = anchor_source(&state)?;
     let _service_id = gateway_service_id(&state)?;
     let _authority = address_authority(&state)?;
-    let _policy = person_policy(&state)?;
 
     let email = normalize_email(&request.email)?;
     let name = normalize_name(&request.name)?;
@@ -785,7 +738,7 @@ pub async fn create_external_binding_application(
                 return Err(api_error(
                     StatusCode::CONFLICT,
                     "address_already_bound",
-                    "this external address already has an active Host/Person binding",
+                    "this external address already has an active external Host binding",
                 ));
             }
             if active_host_binding.is_some() {
@@ -843,18 +796,13 @@ pub async fn create_external_binding_application(
         email_address: email.clone(),
         name: name.clone(),
         operation: operation.to_string(),
-        state: "pending_person_confirmation".into(),
+        state: "pending_host_confirmation".into(),
         challenge: Some(challenge.clone()),
         created_at: now as i64,
         expires_at: now.saturating_add(EXTERNAL_BINDING_APPLICATION_TTL_SECS) as i64,
-        person_confirmed_at: None,
+        host_confirmed_at: None,
         host_id: None,
         host_key_binding_hash: None,
-        person_id: None,
-        person_authority: None,
-        person_host_binding_json: None,
-        person_identity_credential_json: None,
-        provider_id: None,
         header_secret_hash: None,
         header_secret_expires_at: None,
         address_host_binding_claims_json: None,
@@ -874,11 +822,10 @@ pub async fn create_external_binding_application(
             "email": email,
             "name": name,
             "operation": operation,
-            "state": "pending_person_confirmation",
+            "state": "pending_host_confirmation",
             "expires_at": application.expires_at,
             "challenge": challenge,
             "qr": qr,
-            "person_provider_policy": application_policy_json(&state),
         })),
     ))
 }
@@ -919,14 +866,10 @@ pub async fn get_external_binding_application(
         "application_expires_at".into(),
         serde_json::json!(application.expires_at),
     );
-    response.insert(
-        "person_provider_policy".into(),
-        application_policy_json(&state),
-    );
     if let Some(until) = application.header_secret_expires_at {
         response.insert("header_secret_expires_at".into(), serde_json::json!(until));
     }
-    if effective_state == "pending_person_confirmation" {
+    if effective_state == "pending_host_confirmation" {
         if let Some(challenge) = application.challenge.as_deref() {
             response.insert("challenge".into(), serde_json::json!(challenge));
             response.insert(
@@ -951,7 +894,6 @@ pub async fn get_external_binding_application(
                 "address_host_binding_hash".into(),
                 serde_json::json!(binding.address_host_binding_hash),
             );
-            response.insert("person_id".into(), serde_json::json!(binding.person_id));
             response.insert("host_id".into(), serde_json::json!(binding.host_id));
             response.insert("valid_until".into(), serde_json::json!(binding.valid_until));
         }
@@ -1013,7 +955,7 @@ async fn enqueue_binding_email(
     Ok(id)
 }
 
-// ── Public endpoint: App Person-scope confirmation ───────────────────────
+// ── Public endpoint: App Host-scope confirmation ─────────────────────────
 
 /// `POST /api/v1/public/external-bindings/applications/{application_id}/confirm`
 pub async fn confirm_external_binding_application(
@@ -1022,9 +964,7 @@ pub async fn confirm_external_binding_application(
     Json(request): Json<ConfirmExternalBindingApplicationRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_enabled(&state)?;
-    let client = anchor_source(&state)?;
     let authority = address_authority(&state)?;
-    let policy = person_policy(&state)?;
     let db = &state.factories.email.env_factory.db;
     let application = db
         .get_external_binding_application(&application_id)
@@ -1038,7 +978,7 @@ pub async fn confirm_external_binding_application(
             )
         })?;
     let now = now_secs();
-    if application.state != "pending_person_confirmation" {
+    if application.state != "pending_host_confirmation" {
         return Err(api_error(
             StatusCode::CONFLICT,
             "external_binding_application_not_pending",
@@ -1059,68 +999,23 @@ pub async fn confirm_external_binding_application(
             "challenge does not match the application",
         ));
     }
-    if request.host_execution_proof.purpose != EXTERNAL_APPLICATION_CONFIRM_PURPOSE {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "host_execution_proof_purpose_invalid",
-            "HostExecutionProof purpose must be the external application confirmation purpose",
-        ));
-    }
-    host_proof_fresh(&request.host_execution_proof, now)?;
     let proof_host = request.host_execution_proof.host_ref();
-    if request.person_host_binding.host_id() != proof_host.host_id
-        || request.person_host_binding.host_key_binding_hash() != proof_host.host_key_binding_hash
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "person_host_binding_host_mismatch",
-            "HostExecutionProof HostRef does not match the PersonHostBinding",
-        ));
-    }
     let payload = application_confirmation_payload(
         &application,
         &request.challenge,
         &proof_host.host_id,
         &proof_host.host_key_binding_hash,
-        request.person_host_binding.person_id(),
-        request.person_host_binding.person_authority(),
     );
-    request
-        .host_execution_proof
-        .verify_payload(payload.as_bytes())
-        .map_err(|error| {
-            api_error(
-                StatusCode::FORBIDDEN,
-                "host_execution_proof_invalid",
-                error.to_string(),
-            )
-        })?;
-
-    let expected_host = PersonHostRef {
-        host_id: proof_host.host_id.clone(),
-        host_key_binding_hash: proof_host.host_key_binding_hash.clone(),
-    };
-    let verified = verify_person_identity(
-        client.as_ref(),
-        &policy,
-        &request.person_identity_credential,
-        &request.person_host_binding,
-        Some(&expected_host),
+    validate_host_proof(
+        &proof_host,
+        &request.host_key_binding,
+        &request.host_execution_proof,
+        EXTERNAL_APPLICATION_CONFIRM_PURPOSE,
+        payload.as_bytes(),
         now,
-    )
-    .await
-    .map_err(map_person_trust_error)?;
-    let person_id = verified.person_id().as_str().to_string();
-    let person_authority = verified.person_authority().to_string();
-    if person_id != request.person_host_binding.person_id()
-        || person_authority != request.person_host_binding.person_authority()
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "person_identity_mismatch",
-            "verified Person identity does not match the PersonHostBinding",
-        ));
-    }
+    )?;
+    require_current_external_host_identity(&state, &proof_host, &request.host_key_binding, now)
+        .await?;
 
     let existing_external = db
         .get_external_address_binding(&application.email_address)
@@ -1139,7 +1034,7 @@ pub async fn confirm_external_binding_application(
                 return Err(api_error(
                     StatusCode::CONFLICT,
                     "address_already_bound",
-                    "this external address already has an active Host/Person binding",
+                    "this external address already has an active external Host binding",
                 ));
             }
             if active_host_binding.is_some() {
@@ -1158,15 +1053,11 @@ pub async fn confirm_external_binding_application(
                     "renew requires an active external-address binding",
                 ));
             };
-            if bound.host_id != proof_host.host_id
-                || bound.person_id != person_id
-                || bound.person_authority != person_authority
-                || bound.name != application.name
-            {
+            if bound.host_id != proof_host.host_id || bound.name != application.name {
                 return Err(api_error(
                     StatusCode::FORBIDDEN,
                     "renew_binding_mismatch",
-                    "renew must be confirmed by the binding's current Host and Person",
+                    "renew must be confirmed by the binding's current Host",
                 ));
             }
             if active_host_binding
@@ -1189,31 +1080,6 @@ pub async fn confirm_external_binding_application(
             ))
         }
     }
-    db.check_external_binding_ownership(
-        &application.email_address,
-        &proof_host.host_id,
-        &person_id,
-        now as i64,
-    )
-    .await
-    .map_err(db_error)?;
-    require_current_person_host(
-        client.as_ref(),
-        &CurrentPersonHostRequest {
-            person_id: &person_id,
-            expected_person_authority: Some(&person_authority),
-            expected_hia_id: None,
-            host_ref: &proof_host,
-            host_key_binding: None,
-            host_proof: &request.host_execution_proof,
-            proof_purpose: EXTERNAL_APPLICATION_CONFIRM_PURPOSE,
-            proof_payload: payload.as_bytes(),
-            now,
-        },
-    )
-    .await
-    .map_err(map_person_currentness_error)?;
-
     let issuer = authority
         .address_issuer_did()
         .ok_or_else(|| {
@@ -1287,26 +1153,6 @@ pub async fn confirm_external_binding_application(
         challenge: request.challenge.clone(),
         host_id: proof_host.host_id.clone(),
         host_key_binding_hash: proof_host.host_key_binding_hash.clone(),
-        person_id: person_id.clone(),
-        person_authority: person_authority.clone(),
-        person_host_binding_json: serde_json::to_string(&request.person_host_binding).map_err(
-            |error| {
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "serialization_error",
-                    error.to_string(),
-                )
-            },
-        )?,
-        person_identity_credential_json: serde_json::to_string(&request.person_identity_credential)
-            .map_err(|error| {
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "serialization_error",
-                    error.to_string(),
-                )
-            })?,
-        provider_id: verified.provider_id.clone(),
         header_secret_hash: secret_hash(&secret),
         header_secret_expires_at,
         address_host_binding_claims_json: claims_json.clone(),
@@ -1356,9 +1202,7 @@ pub async fn confirm_external_binding_application(
         "email": application.email_address,
         "operation": application.operation,
         "state": "mail_sent",
-        "person_provider_id": verified.provider_id,
         "host_id": proof_host.host_id,
-        "person_id": person_id,
         "header_secret_expires_at": header_secret_expires_at,
         "address_host_binding_claims": claims,
         "next": "read the X-AIMail-External-Binding-Secret header from the bound mailbox and call POST /api/v1/public/external-bindings/confirm",
@@ -1375,7 +1219,6 @@ pub async fn confirm_external_binding(
     ensure_enabled(&state)?;
     let client = anchor_source(&state)?;
     let authority = address_authority(&state)?;
-    let policy = person_policy(&state)?;
     let db = &state.factories.email.env_factory.db;
     let now = now_secs();
     let application = db
@@ -1422,20 +1265,6 @@ pub async fn confirm_external_binding(
     }
     let email = application.email_address.clone();
     let name = application.name.clone();
-    let person_id = application.person_id.clone().ok_or_else(|| {
-        api_error(
-            StatusCode::CONFLICT,
-            "external_binding_application_incomplete",
-            "application has no confirmed Person",
-        )
-    })?;
-    let person_authority = application.person_authority.clone().ok_or_else(|| {
-        api_error(
-            StatusCode::CONFLICT,
-            "external_binding_application_incomplete",
-            "application has no confirmed Person authority",
-        )
-    })?;
     let stored_host_id = application.host_id.clone().ok_or_else(|| {
         api_error(
             StatusCode::CONFLICT,
@@ -1450,26 +1279,6 @@ pub async fn confirm_external_binding(
             "application has no confirmed HostKeyBinding pin",
         )
     })?;
-    let stored_credential_json = application
-        .person_identity_credential_json
-        .as_deref()
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::CONFLICT,
-                "external_binding_application_incomplete",
-                "application has no confirmed PersonIdentityCredential",
-            )
-        })?;
-    let stored_binding_json = application
-        .person_host_binding_json
-        .as_deref()
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::CONFLICT,
-                "external_binding_application_incomplete",
-                "application has no confirmed PersonHostBinding",
-            )
-        })?;
     let stored_claims_json = application
         .address_host_binding_claims_json
         .as_deref()
@@ -1489,37 +1298,6 @@ pub async fn confirm_external_binding(
             "HostRef does not match the Host confirmed for this application",
         ));
     }
-    validate_host_key_binding(&request.host_ref, &request.host_key_binding, now)?;
-    if request.person_host_binding.person_id() != person_id
-        || request.person_host_binding.person_authority() != person_authority
-        || request.person_host_binding.host_id() != stored_host_id
-        || request.person_host_binding.host_key_binding_hash() != stored_host_key_hash
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "person_host_binding_host_mismatch",
-            "PersonHostBinding does not match the confirmed Person/Host",
-        ));
-    }
-    if serde_json::to_string(&request.person_host_binding)
-        .ok()
-        .as_deref()
-        != Some(stored_binding_json)
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "person_host_binding_changed",
-            "PersonHostBinding differs from the one confirmed in the QR step",
-        ));
-    }
-    let credential: PersonIdentityCredential = serde_json::from_str(stored_credential_json)
-        .map_err(|error| {
-            api_error(
-                StatusCode::CONFLICT,
-                "external_binding_application_incomplete",
-                format!("stored PersonIdentityCredential is invalid: {error}"),
-            )
-        })?;
     let claims: HostBindingClaims = serde_json::from_str(stored_claims_json).map_err(|error| {
         api_error(
             StatusCode::CONFLICT,
@@ -1531,21 +1309,6 @@ pub async fn confirm_external_binding(
     let claims_input = claims.signing_input().map_err(map_host_binding_error)?;
     let claims_binding_hash = claims.binding_hash().map_err(map_host_binding_error)?;
 
-    if request.host_execution_proof.purpose != EXTERNAL_FINALIZE_PURPOSE {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "host_execution_proof_purpose_invalid",
-            "HostExecutionProof purpose must be the external final-confirmation purpose",
-        ));
-    }
-    host_proof_fresh(&request.host_execution_proof, now)?;
-    if request.host_execution_proof.host_ref() != request.host_ref {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "host_ref_mismatch",
-            "HostExecutionProof does not match HostRef",
-        ));
-    }
     let secret = request.secret.trim();
     let key_agreement_public_key = request.key_agreement_public_key.trim().to_string();
     chain_sdk::did_sdk::decode_key_agreement_public_key(&key_agreement_public_key).map_err(
@@ -1570,22 +1333,18 @@ pub async fn confirm_external_binding(
         &email,
         &request.host_ref.host_id,
         &request.host_ref.host_key_binding_hash,
-        &person_id,
-        &person_authority,
         &request.mail_signing_did,
         &key_agreement_public_key,
         &claims_binding_hash,
     );
-    request
-        .host_execution_proof
-        .verify(finalize.as_bytes(), &request.host_key_binding)
-        .map_err(|error| {
-            api_error(
-                StatusCode::FORBIDDEN,
-                "host_execution_proof_invalid",
-                error.to_string(),
-            )
-        })?;
+    validate_host_proof(
+        &request.host_ref,
+        &request.host_key_binding,
+        &request.host_execution_proof,
+        EXTERNAL_FINALIZE_PURPOSE,
+        finalize.as_bytes(),
+        now,
+    )?;
     if request.host_acceptance.purpose != HOST_BINDING_ACCEPT_PURPOSE
         || request.host_acceptance.host_id != request.host_ref.host_id
         || request.host_acceptance.host_key_binding_hash != request.host_ref.host_key_binding_hash
@@ -1611,8 +1370,6 @@ pub async fn confirm_external_binding(
         &email,
         &request.host_ref.host_id,
         &request.host_ref.host_key_binding_hash,
-        &person_id,
-        &person_authority,
         &request.mail_signing_did,
         &key_agreement_public_key,
     );
@@ -1622,46 +1379,13 @@ pub async fn confirm_external_binding(
         &agreement_payload,
     )?;
 
-    let expected_host = PersonHostRef {
-        host_id: request.host_ref.host_id.clone(),
-        host_key_binding_hash: request.host_ref.host_key_binding_hash.clone(),
-    };
-    let verified = verify_person_identity(
-        client.as_ref(),
-        &policy,
-        &credential,
-        &request.person_host_binding,
-        Some(&expected_host),
+    require_current_external_host_identity(
+        &state,
+        &request.host_ref,
+        &request.host_key_binding,
         now,
     )
-    .await
-    .map_err(map_person_trust_error)?;
-    if verified.person_id().as_str() != person_id
-        || verified.person_authority() != person_authority
-        || verified.host_id() != stored_host_id
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "person_identity_mismatch",
-            "re-verified Person identity does not match the application",
-        ));
-    }
-    require_current_person_host(
-        client.as_ref(),
-        &CurrentPersonHostRequest {
-            person_id: &person_id,
-            expected_person_authority: Some(&person_authority),
-            expected_hia_id: None,
-            host_ref: &request.host_ref,
-            host_key_binding: Some(&request.host_key_binding),
-            host_proof: &request.host_execution_proof,
-            proof_purpose: EXTERNAL_FINALIZE_PURPOSE,
-            proof_payload: finalize.as_bytes(),
-            now,
-        },
-    )
-    .await
-    .map_err(map_person_currentness_error)?;
+    .await?;
 
     let signer = authority.address_issuer().ok_or_else(|| {
         api_error(
@@ -1797,9 +1521,6 @@ pub async fn confirm_external_binding(
         header_secret_hash: secret_hash(secret),
         email_address: email.clone(),
         name,
-        person_id: person_id.clone(),
-        person_authority: person_authority.clone(),
-        provider_id: verified.provider_id.clone(),
         host_id: request.host_ref.host_id.clone(),
         host_key_binding_hash: request.host_ref.host_key_binding_hash.clone(),
         mail_signing_did: request.mail_signing_did.clone(),
@@ -1879,9 +1600,6 @@ pub async fn confirm_external_binding(
         "name": record.name,
         "host_id": record.host_id,
         "host_key_binding_hash": record.host_key_binding_hash,
-        "person_id": record.person_id,
-        "person_authority": record.person_authority,
-        "provider_id": record.provider_id,
         "address_host_binding": binding_value,
         "address_host_binding_hash": record.address_host_binding_hash,
         "email_binding": {
@@ -1970,22 +1688,6 @@ pub async fn unbind_external_binding(
             "name does not match the historical name recorded by the binding",
         ));
     }
-    validate_host_key_binding(&request.host_ref, &request.host_key_binding, now)?;
-    if request.host_execution_proof.purpose != EXTERNAL_UNBIND_PURPOSE {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "host_execution_proof_purpose_invalid",
-            "HostExecutionProof purpose must be the external unbind purpose",
-        ));
-    }
-    host_proof_fresh(&request.host_execution_proof, now)?;
-    if request.host_execution_proof.host_ref() != request.host_ref {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "host_ref_mismatch",
-            "HostExecutionProof does not match HostRef",
-        ));
-    }
     let payload = unbind_payload(
         &email,
         &name,
@@ -1993,32 +1695,21 @@ pub async fn unbind_external_binding(
         &request.host_ref.host_id,
         &request.host_ref.host_key_binding_hash,
     );
-    request
-        .host_execution_proof
-        .verify(payload.as_bytes(), &request.host_key_binding)
-        .map_err(|error| {
-            api_error(
-                StatusCode::FORBIDDEN,
-                "host_execution_proof_invalid",
-                error.to_string(),
-            )
-        })?;
-    require_current_person_host(
-        client.as_ref(),
-        &CurrentPersonHostRequest {
-            person_id: &bound.person_id,
-            expected_person_authority: Some(&bound.person_authority),
-            expected_hia_id: None,
-            host_ref: &request.host_ref,
-            host_key_binding: Some(&request.host_key_binding),
-            host_proof: &request.host_execution_proof,
-            proof_purpose: EXTERNAL_UNBIND_PURPOSE,
-            proof_payload: payload.as_bytes(),
-            now,
-        },
+    validate_host_proof(
+        &request.host_ref,
+        &request.host_key_binding,
+        &request.host_execution_proof,
+        EXTERNAL_UNBIND_PURPOSE,
+        payload.as_bytes(),
+        now,
+    )?;
+    require_current_external_host_identity(
+        &state,
+        &request.host_ref,
+        &request.host_key_binding,
+        now,
     )
-    .await
-    .map_err(map_person_currentness_error)?;
+    .await?;
 
     if let Err(error) =
         revoke_email_binding_anchor(client.as_ref(), &bound.email_binding_anchor_id).await
@@ -2061,23 +1752,13 @@ mod tests {
 
     use async_trait::async_trait;
     use chain_sdk::did_sdk::host::{
-        accept_principal_host_binding, HostBindingAuthorityProof, HOST_BINDING_ISSUE_PURPOSE,
-        HOST_PRINCIPAL_BINDING_PROFILE,
-    };
-    use chain_sdk::did_sdk::person_control::{
-        InitialRegistrationBody, PersonActiveHost, PersonControlState,
+        accept_principal_host_binding, AttestedHostIdentityStatus, HostContext, HostIdentityStatus,
+        HostIdentityStatusKind, HostIdentityStatusProof, HOST_IDENTITY_STATUS_PROFILE,
     };
     use chain_sdk::did_sdk::{AnchorProofRoots, AttestedAnchor, VerifiableCredential};
     use chain_sdk::{
         AnchorCreateOptions, AnchorRecord as ChainAnchorRecord, AnchorType, ChainSdkError,
-        PersonProviderRecord, PersonProviderState,
     };
-    use did_sdk::person::PersonIdentityCredentialIssueRequest;
-    use did_sdk::{
-        AnchorIntent, CredentialAnchorProvider, CredentialIssuer, DidSdk, DidSdkConfig,
-        DidSdkError, PersonIdentityCredential, Signature,
-    };
-    use secrecy::SecretString;
     use tempfile::TempDir;
 
     use crate::base::strategy::BaseSystemStore;
@@ -2090,11 +1771,7 @@ mod tests {
     use crate::core::host_authority::test_support::{host_authority, host_context};
     use crate::core::strategy::ExtensionProviders;
 
-    const PROVIDER_ID: &str = "phase1-simple";
-    const PROVIDER_SEED: [u8; 32] = [0x44; 32];
-    const PERSON_SEED: [u8; 32] = [0x55; 32];
     const ROOT_SEED: [u8; 32] = [0x62; 32];
-    const RECOVERY_SEED: [u8; 32] = [0x99; 32];
 
     fn now() -> u64 {
         now_secs()
@@ -2114,93 +1791,111 @@ mod tests {
     }
 
     fn did_from_seed(seed: &[u8; 32]) -> String {
-        did_sdk::crypto::encode_did_key(&did_sdk::crypto::ed25519::public_key_from_seed(seed))
+        chain_sdk::did_sdk::crypto::encode_did_key(
+            &chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(seed),
+        )
     }
 
-    fn person_control_state_for(
-        person_id: &str,
-        host: &chain_sdk::did_sdk::host::HostContext,
-        person_authority: &str,
-        recovery_authority: &str,
-        hia_id: &str,
-    ) -> PersonControlState {
-        let body = InitialRegistrationBody {
-            provider_id: PROVIDER_ID.into(),
-            person_id: person_id.into(),
-            canonical_nickname: "alice".into(),
-            active_host: PersonActiveHost {
-                host_id: host.host_id().to_string(),
-                host_key_binding_hash: host.current_host_key_binding().binding_hash(),
-                hia_id: hia_id.into(),
-                person_authority: person_authority.into(),
-            },
-            recovery_authority: recovery_authority.into(),
-        };
-        PersonControlState::initial(&body).unwrap()
+    fn test_roots() -> AnchorProofRoots {
+        AnchorProofRoots::from_dids([did_from_seed(&ROOT_SEED)]).unwrap()
     }
 
-    fn provider_record(provider_did: &str) -> PersonProviderRecord {
-        PersonProviderRecord {
-            provider_id: PROVIDER_ID.into(),
-            display_name: "Phase 1 Simple Provider".into(),
-            service_id: provider_did.to_string(),
-            verification_method: format!("{provider_did}#key-1"),
-            assurance: vec!["phase1-simple".into()],
-            auth_endpoint: "https://provider.example/enroll".into(),
-            auth_metadata: None,
-            state: PersonProviderState::Active,
-            is_default: true,
-            revision: 1,
-            valid_from: 1,
+    fn host_identity_status(host: &HostContext) -> HostIdentityStatus {
+        let hkb = host.current_host_key_binding();
+        HostIdentityStatus {
+            profile: HOST_IDENTITY_STATUS_PROFILE.into(),
+            host_id: host.host_id().to_string(),
+            host_key_binding_hash: hkb.binding_hash(),
+            current_anchor_id: "anchor-external-host-current".into(),
+            status: HostIdentityStatusKind::Active,
+            issued_at: now().max(1),
             valid_until: None,
-            created_at: 1,
-            updated_at: 1,
+        }
+    }
+
+    fn assert_no_identity_scope_keys(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let lower = key.to_ascii_lowercase();
+                    assert!(
+                        !lower.contains("person"),
+                        "external-binding JSON must not expose a Person field: {key}"
+                    );
+                    assert!(
+                        !lower.contains("provider"),
+                        "external-binding JSON must not expose a provider field: {key}"
+                    );
+                    assert_no_identity_scope_keys(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_identity_scope_keys(item);
+                }
+            }
+            _ => {}
         }
     }
 
     struct FakeAnchorSource {
         participant: String,
         service_id: String,
-        roots: AnchorProofRoots,
+        roots: Mutex<AnchorProofRoots>,
         anchors: Mutex<HashMap<String, ChainAnchorRecord>>,
-        providers: Vec<PersonProviderRecord>,
-        person_config: DidSdkConfig,
-        gateway_host: Mutex<Option<chain_sdk::did_sdk::host::HostContext>>,
-        person_control_states: Mutex<HashMap<String, PersonControlState>>,
+        gateway_host: Mutex<Option<HostContext>>,
+        host_identity_statuses: Mutex<HashMap<String, HostIdentityStatus>>,
+        host_identity_unavailable: Mutex<bool>,
+        host_identity_nonces: Mutex<Vec<String>>,
     }
 
     impl FakeAnchorSource {
-        fn new(dir: &std::path::Path, providers: Vec<PersonProviderRecord>) -> Self {
-            let root_did = did_from_seed(&ROOT_SEED);
+        fn new() -> Self {
             Self {
                 participant: did_from_seed(&[0x71; 32]),
                 service_id: "did:web:gateway.test".into(),
-                roots: AnchorProofRoots::from_dids([root_did]).unwrap(),
+                roots: Mutex::new(test_roots()),
                 anchors: Mutex::new(HashMap::new()),
-                providers,
                 gateway_host: Mutex::new(None),
-                person_control_states: Mutex::new(HashMap::new()),
-                person_config: DidSdkConfig {
-                    store_root: dir.join("person-verifier-store"),
-                    resolved_password: Some(SecretString::from("test".to_string())),
-                    ..Default::default()
-                },
+                host_identity_statuses: Mutex::new(HashMap::new()),
+                host_identity_unavailable: Mutex::new(false),
+                host_identity_nonces: Mutex::new(Vec::new()),
             }
         }
 
-        fn set_gateway_host(&self, host: chain_sdk::did_sdk::host::HostContext) {
+        fn set_gateway_host(&self, host: HostContext) {
             *self.gateway_host.lock().unwrap() = Some(host);
         }
 
-        fn set_person_control_state(&self, lookup_person_id: &str, state: PersonControlState) {
-            self.person_control_states
-                .lock()
-                .unwrap()
-                .insert(lookup_person_id.to_string(), state);
+        fn set_host_identity_status(&self, host: &HostContext) {
+            self.set_host_identity_status_value(host.host_id(), host_identity_status(host));
         }
 
-        fn clear_person_control_states(&self) {
-            self.person_control_states.lock().unwrap().clear();
+        fn set_host_identity_status_value(&self, host_id: &str, status: HostIdentityStatus) {
+            self.host_identity_statuses
+                .lock()
+                .unwrap()
+                .insert(host_id.to_string(), status);
+        }
+
+        fn clear_host_identity_statuses(&self) {
+            self.host_identity_statuses.lock().unwrap().clear();
+        }
+
+        fn set_host_identity_unavailable(&self, unavailable: bool) {
+            *self.host_identity_unavailable.lock().unwrap() = unavailable;
+        }
+
+        fn set_trust_roots_empty(&self) {
+            *self.roots.lock().unwrap() = AnchorProofRoots::new();
+        }
+
+        fn reset_trust_roots(&self) {
+            *self.roots.lock().unwrap() = test_roots();
+        }
+
+        fn host_identity_nonces(&self) -> Vec<String> {
+            self.host_identity_nonces.lock().unwrap().clone()
         }
 
         fn store_anchor(&self, record: ChainAnchorRecord) {
@@ -2222,35 +1917,50 @@ mod tests {
         }
 
         fn anchor_proof_roots(&self) -> AnchorProofRoots {
-            self.roots.clone()
+            self.roots.lock().unwrap().clone()
         }
 
-        fn person_did_sdk_config(&self) -> Option<DidSdkConfig> {
-            Some(self.person_config.clone())
-        }
-
-        async fn person_providers_with_roots(
+        async fn get_host_identity_status(
             &self,
-            _roots: &AnchorProofRoots,
-        ) -> Result<Vec<PersonProviderRecord>, ChainSdkError> {
-            Ok(self.providers.clone())
-        }
-
-        async fn get_person_control_state(
-            &self,
-            person_id: &str,
-            _nonce: &str,
-        ) -> Result<PersonControlState, ChainSdkError> {
-            self.person_control_states
+            host_id: &str,
+            nonce: &str,
+        ) -> Result<AttestedHostIdentityStatus, ChainSdkError> {
+            if *self.host_identity_unavailable.lock().unwrap() {
+                return Err(ChainSdkError::ChainUnavailable(
+                    "test chain-owner HostIdentityStatus unavailable".into(),
+                ));
+            }
+            let status = self
+                .host_identity_statuses
                 .lock()
                 .unwrap()
-                .get(person_id)
+                .get(host_id)
                 .cloned()
-                .ok_or_else(|| {
-                    ChainSdkError::AttestationInvalid(
-                        "test source has no current PersonControlState".into(),
-                    )
-                })
+                .ok_or_else(|| ChainSdkError::HostIdentityNotFound(host_id.to_string()))?;
+            self.host_identity_nonces
+                .lock()
+                .unwrap()
+                .push(nonce.to_string());
+            let status_json = serde_json::to_string(&status).unwrap();
+            let attested_at = now().max(1);
+            let input = chain_sdk::did_sdk::keyvault_core::signing_input::host_identity_status_v1(
+                nonce,
+                attested_at,
+                &status_json,
+            );
+            let signature = hex::encode(chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(
+                &ROOT_SEED, &input,
+            ));
+            Ok(AttestedHostIdentityStatus {
+                status_json,
+                proof: HostIdentityStatusProof {
+                    version: 1,
+                    nonce: nonce.to_string(),
+                    attested_at,
+                    signer: did_from_seed(&ROOT_SEED),
+                    signature,
+                },
+            })
         }
 
         async fn create_anchor(
@@ -2393,188 +2103,26 @@ mod tests {
         }
     }
 
-    struct SeedIssuer {
-        did: String,
-        seed: [u8; 32],
-    }
-
-    #[async_trait]
-    impl CredentialIssuer for SeedIssuer {
-        fn issuer_did(&self) -> &str {
-            &self.did
-        }
-
-        async fn sign_credential(&self, signing_input: &[u8]) -> Result<Signature, DidSdkError> {
-            Ok(Signature(
-                did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&self.seed, signing_input),
-            ))
-        }
-    }
-
-    struct TestAnchorProvider {
-        source: Arc<FakeAnchorSource>,
-        anchor_id: String,
-        issuer_did: String,
-    }
-
-    #[async_trait]
-    impl CredentialAnchorProvider for TestAnchorProvider {
-        fn anchor_intent(&self) -> AnchorIntent {
-            AnchorIntent {
-                anchor_type: serde_json::json!({"kind": "IssuedVc"}),
-                valid_until: now() + EXTERNAL_BINDING_TTL_SECS,
-                subject: None,
-                public_payload: None,
-                service_id: None,
-                idempotency_key: None,
-            }
-        }
-
-        async fn create_anchor(
-            &self,
-            _intent: &AnchorIntent,
-            payload_hash: &str,
-        ) -> Result<String, DidSdkError> {
-            self.source.store_anchor(ChainAnchorRecord {
-                anchor_id: self.anchor_id.clone(),
-                anchor_type: AnchorType::IssuedVc,
-                submitter_id: 1,
-                issuer_did: self.issuer_did.clone(),
-                delegated_by_did: None,
-                payload_hash: payload_hash.to_string(),
-                revoked: false,
-                created_at: now(),
-                valid_until: now() + EXTERNAL_BINDING_TTL_SECS,
-                subject: None,
-                public_payload: None,
-                service_id: None,
-                profile: None,
-                issuer_host: None,
-                issuer_host_proof: None,
-                subject_host: None,
-            });
-            Ok(self.anchor_id.clone())
-        }
-    }
-
     struct Fixture {
         state: HttpState,
-        dir: std::path::PathBuf,
+        _dir: std::path::PathBuf,
         _gateway_host_dir: TempDir,
         _app_host_dir: TempDir,
         source: Arc<FakeAnchorSource>,
-        app_host: chain_sdk::did_sdk::host::HostContext,
-        person: did_sdk::Person,
-        person_authority_seed: [u8; 32],
-        credential: PersonIdentityCredential,
-        person_host_binding: PersonHostBinding,
-        _issuer_dir: TempDir,
-        _issuer_sdk: Arc<DidSdk>,
+        app_host: HostContext,
     }
 
     async fn fixture(tag: &str) -> Fixture {
         let dir = dir_fixture(tag);
-        let provider_did = did_from_seed(&PROVIDER_SEED);
-        let source = Arc::new(FakeAnchorSource::new(
-            &dir,
-            vec![provider_record(&provider_did)],
-        ));
+        let source = Arc::new(FakeAnchorSource::new());
         let (authority, gateway_host_dir) = host_authority().await;
         source.set_gateway_host(authority.host_context().clone());
         let (app_host, app_host_dir) = host_context().await;
-
-        let issuer_dir = tempfile::tempdir().unwrap();
-        let issuer_sdk = did_sdk::build_did_sdk_with_vault(
-            &DidSdkConfig {
-                store_root: issuer_dir.path().join("issuer-store"),
-                resolved_password: Some(SecretString::from("test".to_string())),
-                ..Default::default()
-            },
-            Arc::new(did_sdk::keyvault_core::MemoryKeystore::new()),
-        )
-        .unwrap();
-        issuer_sdk.set_request_handler(Arc::new(did_sdk::AutoConfirmHandler));
-
-        let person_authority = did_from_seed(&PERSON_SEED);
-        let person = did_sdk::Person::with_new_id(&person_authority).unwrap();
-        let anchor_id = "anchor-person-fixture".to_string();
-        let credential = issuer_sdk
-            .issue_person_identity_credential(
-                Arc::new(SeedIssuer {
-                    did: provider_did.clone(),
-                    seed: PROVIDER_SEED,
-                }),
-                PersonIdentityCredentialIssueRequest {
-                    person_id: person.person_id.clone(),
-                    person_authority: person_authority.clone(),
-                    host_id: app_host.host_id().to_string(),
-                    assurance: PersonAssurance::phase1_simple(),
-                    display_name: Some("Alice".into()),
-                    recovery_authority: Some(did_from_seed(&RECOVERY_SEED)),
-                    recovery_transition_digest: None,
-                    expiration_date: None,
-                },
-                Arc::new(TestAnchorProvider {
-                    source: source.clone(),
-                    anchor_id,
-                    issuer_did: provider_did,
-                }),
-            )
-            .await
-            .unwrap();
-
-        let valid_from = now();
-        let claims = HostBindingClaims {
-            issuer: person_authority.clone(),
-            subject_kind: "person".into(),
-            subject_id: person.person_id.as_str().to_string(),
-            host_id: app_host.host_id().to_string(),
-            role: None,
-            scope: None,
-            workspace: None,
-            valid_from,
-            valid_until: Some(valid_from + EXTERNAL_BINDING_TTL_SECS),
-            binding_state: HostBindingState::Active,
-            initial_host_key_binding_hash: app_host.current_host_key_binding().binding_hash(),
-            issuer_host: app_host.host_ref(),
-        };
-        claims.validate().unwrap();
-        let claims_input = claims.signing_input().unwrap();
-        let host_acceptance = accept_principal_host_binding(&app_host, &claims).unwrap();
-        let issuer_host_proof = app_host
-            .sign_execution(HOST_BINDING_ISSUE_PURPOSE, &claims_input)
-            .unwrap();
-        let authority_signature =
-            chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(&PERSON_SEED, &claims_input);
-        let principal = chain_sdk::did_sdk::host::PrincipalHostBinding {
-            profile: HOST_PRINCIPAL_BINDING_PROFILE.into(),
-            claims,
-            authority_proof: HostBindingAuthorityProof::did_key_ed25519(
-                &person_authority,
-                &hex::encode(authority_signature),
-            ),
-            issuer_host_proof,
-            host_acceptance,
-        };
-        let person_host_binding: PersonHostBinding =
-            serde_json::from_value(serde_json::to_value(&principal).unwrap()).unwrap();
-        person_host_binding.verify_claims().await.unwrap();
-        source.set_person_control_state(
-            person.person_id.as_str(),
-            person_control_state_for(
-                person.person_id.as_str(),
-                &app_host,
-                &person_authority,
-                &did_from_seed(&RECOVERY_SEED),
-                "hia-app-host",
-            ),
-        );
+        source.set_host_identity_status(&app_host);
 
         let mut config = Config::default();
         config.storage.path = dir.clone();
         config.external_bindings.enabled = true;
-        config.external_bindings.accepted_provider_ids = vec![PROVIDER_ID.to_string()];
-        config.external_bindings.minimum_assurance = "phase1-simple".into();
         let (trigger_tx, _trigger_rx) = tokio::sync::mpsc::channel(32);
         let db =
             Arc::new(crate::core::storage::Database::open(dir.join("aimail.db"), 4, None).unwrap());
@@ -2598,17 +2146,11 @@ mod tests {
         };
         Fixture {
             state,
-            dir,
+            _dir: dir,
             _gateway_host_dir: gateway_host_dir,
             _app_host_dir: app_host_dir,
             source,
             app_host,
-            person,
-            person_authority_seed: PERSON_SEED,
-            credential,
-            person_host_binding,
-            _issuer_dir: issuer_dir,
-            _issuer_sdk: issuer_sdk,
         }
     }
 
@@ -2624,83 +2166,6 @@ mod tests {
                 })
                 .expect("binding mail must be queued")
         })
-    }
-
-    async fn issue_person_credential_for_host(
-        issuer_sdk: &Arc<DidSdk>,
-        source: &Arc<FakeAnchorSource>,
-        host_id: &str,
-        person: &did_sdk::Person,
-        anchor_id: &str,
-    ) -> PersonIdentityCredential {
-        issuer_sdk
-            .issue_person_identity_credential(
-                Arc::new(SeedIssuer {
-                    did: did_from_seed(&PROVIDER_SEED),
-                    seed: PROVIDER_SEED,
-                }),
-                PersonIdentityCredentialIssueRequest {
-                    person_id: person.person_id.clone(),
-                    person_authority: person.person_authority.clone(),
-                    host_id: host_id.to_string(),
-                    assurance: PersonAssurance::phase1_simple(),
-                    display_name: Some("Second Person".into()),
-                    recovery_authority: None,
-                    recovery_transition_digest: None,
-                    expiration_date: None,
-                },
-                Arc::new(TestAnchorProvider {
-                    source: source.clone(),
-                    anchor_id: anchor_id.to_string(),
-                    issuer_did: did_from_seed(&PROVIDER_SEED),
-                }),
-            )
-            .await
-            .unwrap()
-    }
-
-    async fn make_person_host_binding(
-        host: &chain_sdk::did_sdk::host::HostContext,
-        person: &did_sdk::Person,
-        authority_seed: &[u8; 32],
-    ) -> PersonHostBinding {
-        let valid_from = now();
-        let claims = HostBindingClaims {
-            issuer: person.person_authority.clone(),
-            subject_kind: "person".into(),
-            subject_id: person.person_id.as_str().to_string(),
-            host_id: host.host_id().to_string(),
-            role: None,
-            scope: None,
-            workspace: None,
-            valid_from,
-            valid_until: Some(valid_from + EXTERNAL_BINDING_TTL_SECS),
-            binding_state: HostBindingState::Active,
-            initial_host_key_binding_hash: host.current_host_key_binding().binding_hash(),
-            issuer_host: host.host_ref(),
-        };
-        claims.validate().unwrap();
-        let claims_input = claims.signing_input().unwrap();
-        let host_acceptance = accept_principal_host_binding(host, &claims).unwrap();
-        let issuer_host_proof = host
-            .sign_execution(HOST_BINDING_ISSUE_PURPOSE, &claims_input)
-            .unwrap();
-        let authority_signature =
-            chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(authority_seed, &claims_input);
-        let principal = chain_sdk::did_sdk::host::PrincipalHostBinding {
-            profile: HOST_PRINCIPAL_BINDING_PROFILE.into(),
-            claims,
-            authority_proof: HostBindingAuthorityProof::did_key_ed25519(
-                &person.person_authority,
-                &hex::encode(authority_signature),
-            ),
-            issuer_host_proof,
-            host_acceptance,
-        };
-        let binding: PersonHostBinding =
-            serde_json::from_value(serde_json::to_value(&principal).unwrap()).unwrap();
-        binding.verify_claims().await.unwrap();
-        binding
     }
 
     async fn open_application(
@@ -2729,13 +2194,32 @@ mod tests {
         )
     }
 
+    fn confirmation_request(
+        fx: &Fixture,
+        app_row: &ExternalBindingApplicationRecord,
+        challenge: &str,
+    ) -> ConfirmExternalBindingApplicationRequest {
+        let payload = application_confirmation_payload(
+            app_row,
+            challenge,
+            fx.app_host.host_id(),
+            &fx.app_host.current_host_key_binding().binding_hash(),
+        );
+        ConfirmExternalBindingApplicationRequest {
+            challenge: challenge.to_string(),
+            host_key_binding: fx.app_host.current_host_key_binding(),
+            host_execution_proof: fx
+                .app_host
+                .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, payload.as_bytes())
+                .unwrap(),
+        }
+    }
+
     async fn confirm_application_for(
         fx: &Fixture,
         app_id: &str,
         challenge: &str,
-        host: &chain_sdk::did_sdk::host::HostContext,
-        person_host_binding: &PersonHostBinding,
-        credential: &PersonIdentityCredential,
+        host: &HostContext,
     ) -> serde_json::Value {
         let app_row = fx
             .state
@@ -2752,8 +2236,6 @@ mod tests {
             challenge,
             host.host_id(),
             &host.current_host_key_binding().binding_hash(),
-            person_host_binding.person_id(),
-            person_host_binding.person_authority(),
         );
         let proof = host
             .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, payload.as_bytes())
@@ -2763,9 +2245,8 @@ mod tests {
             Path(app_id.to_string()),
             Json(ConfirmExternalBindingApplicationRequest {
                 challenge: challenge.to_string(),
+                host_key_binding: host.current_host_key_binding(),
                 host_execution_proof: proof,
-                person_host_binding: person_host_binding.clone(),
-                person_identity_credential: credential.clone(),
             }),
         )
         .await
@@ -2776,8 +2257,7 @@ mod tests {
     fn final_request_for(
         app_id: &str,
         secret: &str,
-        host: &chain_sdk::did_sdk::host::HostContext,
-        person_host_binding: &PersonHostBinding,
+        host: &HostContext,
         claims: &HostBindingClaims,
     ) -> ConfirmExternalBindingRequest {
         let host_ref = host.host_ref();
@@ -2793,8 +2273,6 @@ mod tests {
             claims.subject_id.as_str(),
             &host_ref.host_id,
             &host_ref.host_key_binding_hash,
-            person_host_binding.person_id(),
-            person_host_binding.person_authority(),
             &mail_signing_did,
             &key_agreement_public_key,
         );
@@ -2811,8 +2289,6 @@ mod tests {
             &claims.subject_id,
             &host_ref.host_id,
             &host_ref.host_key_binding_hash,
-            person_host_binding.person_id(),
-            person_host_binding.person_authority(),
             &mail_signing_did,
             &key_agreement_public_key,
             &claims_hash,
@@ -2827,7 +2303,6 @@ mod tests {
             host_key_binding,
             host_execution_proof: finalize_proof,
             host_acceptance,
-            person_host_binding: person_host_binding.clone(),
             mail_signing_did,
             key_agreement_public_key,
             key_agreement_proof,
@@ -2852,24 +2327,14 @@ mod tests {
         fx: &Fixture,
         email: &str,
         name: &str,
-        host: &chain_sdk::did_sdk::host::HostContext,
-        person_host_binding: &PersonHostBinding,
-        credential: &PersonIdentityCredential,
+        host: &HostContext,
     ) -> serde_json::Value {
         let (app_id, challenge, _created) = open_application(fx, email, name, "bind").await;
-        let confirmed = confirm_application_for(
-            fx,
-            &app_id,
-            &challenge,
-            host,
-            person_host_binding,
-            credential,
-        )
-        .await;
+        let confirmed = confirm_application_for(fx, &app_id, &challenge, host).await;
         let claims: HostBindingClaims =
             serde_json::from_value(confirmed["address_host_binding_claims"].clone()).unwrap();
         let secret = mail_secret_for(fx, email, &app_id);
-        let request = final_request_for(&app_id, &secret, host, person_host_binding, &claims);
+        let request = final_request_for(&app_id, &secret, host, &claims);
         let Json(bound) = confirm_external_binding(State(fx.state.clone()), Json(request))
             .await
             .unwrap();
@@ -2905,210 +2370,195 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn unique_host_person_and_same_person_multiple_addresses() {
-        let fx = fixture("unique").await;
-        let bound = bind_external_full(
-            &fx,
-            "alice@external.example",
-            "Alice",
-            &fx.app_host,
-            &fx.person_host_binding,
-            &fx.credential,
-        )
-        .await;
-        assert_eq!(bound["status"], "bound");
-
-        // Same Person + same Host may add another Address.
-        let second = bind_external_full(
-            &fx,
-            "alice-second@external.example",
-            "Alice",
-            &fx.app_host,
-            &fx.person_host_binding,
-            &fx.credential,
-        )
-        .await;
-        assert_eq!(second["status"], "bound");
-        assert_eq!(second["person_id"], fx.person.person_id.as_str());
-
-        // A second Person cannot use the Host that already has an active Person.
-        let second_person_seed = [0x88u8; 32];
-        let second_person =
-            did_sdk::Person::with_new_id(did_from_seed(&second_person_seed)).unwrap();
-        let second_credential = issue_person_credential_for_host(
-            &fx._issuer_sdk,
-            &fx.source,
-            fx.app_host.host_id(),
-            &second_person,
-            "anchor-person-host-conflict",
-        )
-        .await;
-        let second_binding =
-            make_person_host_binding(&fx.app_host, &second_person, &second_person_seed).await;
-        let (conflict_app, conflict_challenge, _) =
-            open_application(&fx, "bob@external.example", "Bob", "bind").await;
-        let conflict_row = fx
-            .state
-            .factories
-            .email
-            .env_factory
-            .db
-            .get_external_binding_application(&conflict_app)
-            .await
-            .unwrap()
-            .unwrap();
-        let payload = application_confirmation_payload(
-            &conflict_row,
-            &conflict_challenge,
-            fx.app_host.host_id(),
-            &fx.app_host.current_host_key_binding().binding_hash(),
-            second_binding.person_id(),
-            second_binding.person_authority(),
+    #[test]
+    fn frozen_ttls_and_host_only_payload_contract() {
+        assert_eq!(EXTERNAL_BINDING_APPLICATION_TTL_SECS, 600);
+        assert_eq!(EXTERNAL_BINDING_HEADER_SECRET_TTL_SECS, 1800);
+        assert_eq!(EXTERNAL_BINDING_TTL_SECS, 365 * 24 * 60 * 60);
+        assert_eq!(
+            EXTERNAL_BINDING_SECRET_HEADER,
+            "X-AIMail-External-Binding-Secret"
         );
-        let conflict_proof = fx
-            .app_host
-            .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, payload.as_bytes())
-            .unwrap();
-        let host_conflict = confirm_external_binding_application(
-            State(fx.state.clone()),
-            Path(conflict_app),
-            Json(ConfirmExternalBindingApplicationRequest {
-                challenge: conflict_challenge,
-                host_execution_proof: conflict_proof,
-                person_host_binding: second_binding,
-                person_identity_credential: second_credential,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(host_conflict.1.error, "host_already_has_active_person");
-
-        // The same Person cannot move to a second Host without releasing/expiring.
-        let (other_host, _other_host_dir) = host_context().await;
-        let other_credential = issue_person_credential_for_host(
-            &fx._issuer_sdk,
-            &fx.source,
-            other_host.host_id(),
-            &fx.person,
-            "anchor-person-person-conflict",
-        )
-        .await;
-        let other_binding = make_person_host_binding(&other_host, &fx.person, &PERSON_SEED).await;
-        let (person_app, person_challenge, _) =
-            open_application(&fx, "carol@external.example", "Carol", "bind").await;
-        let person_row = fx
-            .state
-            .factories
-            .email
-            .env_factory
-            .db
-            .get_external_binding_application(&person_app)
-            .await
-            .unwrap()
-            .unwrap();
-        let payload = application_confirmation_payload(
-            &person_row,
-            &person_challenge,
-            other_host.host_id(),
-            &other_host.current_host_key_binding().binding_hash(),
-            other_binding.person_id(),
-            other_binding.person_authority(),
+        assert_eq!(
+            EXTERNAL_APPLICATION_CONFIRM_PURPOSE,
+            "aimail.external-binding.application-confirm/v1"
         );
-        let proof = other_host
-            .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, payload.as_bytes())
-            .unwrap();
-        let person_conflict = confirm_external_binding_application(
-            State(fx.state.clone()),
-            Path(person_app),
-            Json(ConfirmExternalBindingApplicationRequest {
-                challenge: person_challenge,
-                host_execution_proof: proof,
-                person_host_binding: other_binding,
-                person_identity_credential: other_credential,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(person_conflict.1.error, "person_already_has_active_host");
+        assert_eq!(
+            EXTERNAL_FINALIZE_PURPOSE,
+            "aimail.external-binding.finalize/v1"
+        );
+        assert_eq!(EXTERNAL_UNBIND_PURPOSE, "aimail.external-binding.unbind/v1");
+        assert_eq!(
+            EXTERNAL_KEY_AGREEMENT_PROOF_FIRST_LINE,
+            "AimailExternalBindingKeyAgreement-v1"
+        );
+
+        let application = ExternalBindingApplicationRecord {
+            application_id: "extapp_contract".into(),
+            email_address: "alice@external.example".into(),
+            name: "Alice".into(),
+            operation: "bind".into(),
+            state: "pending_host_confirmation".into(),
+            challenge: Some("challenge".into()),
+            created_at: 1,
+            expires_at: 601,
+            host_confirmed_at: None,
+            host_id: None,
+            host_key_binding_hash: None,
+            header_secret_hash: None,
+            header_secret_expires_at: None,
+            address_host_binding_claims_json: None,
+            mail_sent_at: None,
+            completed_at: None,
+            updated_at: 1,
+        };
+        assert_eq!(
+            application_confirmation_payload(
+                &application,
+                "challenge",
+                "did:key:host",
+                "blake2b:hostkey"
+            ),
+            "AimailExternalBindingApplication-v1\nextapp_contract\nchallenge\nalice@external.example\nAlice\nbind\ndid:key:host\nblake2b:hostkey"
+        );
+        assert_eq!(
+            finalize_payload(
+                "extapp_contract",
+                "secret",
+                "alice@external.example",
+                "did:key:host",
+                "blake2b:hostkey",
+                "did:key:mail",
+                "keyagreement",
+                "blake2b:claims"
+            ),
+            "AimailExternalBindingFinalize-v1\nextapp_contract\nsecret\nalice@external.example\ndid:key:host\nblake2b:hostkey\ndid:key:mail\nkeyagreement\nblake2b:claims"
+        );
+        assert_eq!(
+            key_agreement_payload(
+                "extapp_contract",
+                "alice@external.example",
+                "did:key:host",
+                "blake2b:hostkey",
+                "did:key:mail",
+                "keyagreement"
+            ),
+            "AimailExternalBindingKeyAgreement-v1\nextapp_contract\nalice@external.example\ndid:key:host\nblake2b:hostkey\ndid:key:mail\nkeyagreement"
+        );
+    }
+
+    #[test]
+    fn frozen_ttls_and_deny_unknown_legacy_request_fields() {
+        let mut create = serde_json::to_value(CreateExternalBindingApplicationRequest {
+            email: "alice@external.example".into(),
+            name: "Alice".into(),
+            operation: "bind".into(),
+            email_verify_ticket: "ticket".into(),
+        })
+        .unwrap();
+        assert!(
+            serde_json::from_value::<CreateExternalBindingApplicationRequest>(create.clone())
+                .is_ok()
+        );
+        for legacy in ["host_did", "client_proof", "active_client_id"] {
+            let mut value = create.clone();
+            value[legacy] = serde_json::json!("legacy");
+            assert!(
+                serde_json::from_value::<CreateExternalBindingApplicationRequest>(value).is_err(),
+                "{legacy} must be rejected by deny_unknown_fields"
+            );
+        }
+        // No creation request may carry an internal activation code.
+        create["activation_code"] = serde_json::json!("legacy");
+        assert!(serde_json::from_value::<CreateExternalBindingApplicationRequest>(create).is_err());
     }
 
     #[tokio::test]
-    async fn renewal_is_current_host_only_and_replaces_binding_validity() {
-        let fx = fixture("renew").await;
-        let email = "renew@external.example";
-        let name = "Renew Person";
-        let first = bind_external_full(
-            &fx,
-            email,
-            name,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &fx.credential,
+    async fn external_binding_request_contract_is_host_only_and_requires_proofs() {
+        let fx = fixture("request-contract").await;
+        let host_ref = serde_json::to_value(fx.app_host.host_ref()).unwrap();
+        let hkb = serde_json::to_value(fx.app_host.current_host_key_binding()).unwrap();
+        let app_proof = serde_json::to_value(
+            fx.app_host
+                .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, b"request")
+                .unwrap(),
         )
-        .await;
-        let old_hash = first["address_host_binding_hash"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let old_anchor = first["email_binding"]["anchor_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let old_valid_until = first["valid_until"].as_i64().unwrap();
-        // Ensure the renewal's valid_from/valid_until is strictly newer.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        .unwrap();
+        let acceptance = serde_json::to_value(
+            fx.app_host
+                .sign_execution(HOST_BINDING_ACCEPT_PURPOSE, b"request")
+                .unwrap(),
+        )
+        .unwrap();
 
-        let (app_id, challenge, created) = open_application(&fx, email, name, "renew").await;
-        assert_eq!(created["operation"], "renew");
-        let confirmed = confirm_application_for(
-            &fx,
-            &app_id,
-            &challenge,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &fx.credential,
-        )
-        .await;
-        let claims: HostBindingClaims =
-            serde_json::from_value(confirmed["address_host_binding_claims"].clone()).unwrap();
-        assert_ne!(claims.binding_hash().unwrap(), old_hash);
-        let secret = mail_secret_for(&fx, email, &app_id);
-        let request = final_request_for(
-            &app_id,
-            &secret,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &claims,
-        );
-        let Json(renewed) = confirm_external_binding(State(fx.state.clone()), Json(request))
-            .await
-            .unwrap();
-        assert_eq!(renewed["status"], "renewed");
-        assert_eq!(renewed["email"], email);
-        assert_eq!(renewed["host_id"], first["host_id"]);
-        assert_eq!(renewed["person_id"], first["person_id"]);
-        assert_eq!(renewed["person_authority"], first["person_authority"]);
-        assert_ne!(renewed["address_host_binding_hash"], old_hash.as_str());
-        assert_ne!(renewed["email_binding"]["anchor_id"], old_anchor.as_str());
-        assert!(renewed["valid_until"].as_i64().unwrap() > old_valid_until);
-        assert_eq!(
-            fx.state
-                .factories
-                .email
-                .env_factory
-                .db
-                .get_address_host_binding(&old_hash)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
-            "revoked"
-        );
+        let application = serde_json::json!({
+            "challenge": "challenge",
+            "host_key_binding": hkb.clone(),
+            "host_execution_proof": app_proof.clone(),
+        });
         assert!(
-            fx.source.get_anchor(&old_anchor).await.unwrap().revoked,
-            "renewal revokes the previous EmailBinding anchor"
+            serde_json::from_value::<ConfirmExternalBindingApplicationRequest>(application.clone())
+                .is_ok()
         );
+        for missing in ["host_key_binding", "host_execution_proof"] {
+            let mut value = application.clone();
+            value.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<ConfirmExternalBindingApplicationRequest>(value).is_err(),
+                "{missing} must be required for Host confirmation"
+            );
+        }
+        for legacy in ["person_host_binding", "person_identity_credential"] {
+            let mut value = application.clone();
+            value[legacy] = serde_json::json!({});
+            assert!(
+                serde_json::from_value::<ConfirmExternalBindingApplicationRequest>(value).is_err(),
+                "{legacy} must be rejected by deny_unknown_fields"
+            );
+        }
+
+        let finalize = serde_json::json!({
+            "application_id": "extapp_contract",
+            "secret": "secret",
+            "host_ref": host_ref.clone(),
+            "host_key_binding": hkb.clone(),
+            "host_execution_proof": app_proof.clone(),
+            "host_acceptance": acceptance,
+            "mail_signing_did": "did:key:mail",
+            "key_agreement_public_key": "keyagreement",
+            "key_agreement_proof": "proof",
+        });
+        assert!(serde_json::from_value::<ConfirmExternalBindingRequest>(finalize.clone()).is_ok());
+        for missing in [
+            "host_ref",
+            "host_key_binding",
+            "host_execution_proof",
+            "host_acceptance",
+        ] {
+            let mut value = finalize.clone();
+            value.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<ConfirmExternalBindingRequest>(value).is_err(),
+                "{missing} must be required for final confirmation"
+            );
+        }
+        let mut with_person = finalize.clone();
+        with_person["person_host_binding"] = serde_json::json!({});
+        assert!(serde_json::from_value::<ConfirmExternalBindingRequest>(with_person).is_err());
+
+        let unbind = serde_json::json!({
+            "email": "alice@external.example",
+            "name": "Alice",
+            "binding_hash": format!("blake2b:{}", "00".repeat(32)),
+            "host_ref": host_ref,
+            "host_key_binding": hkb,
+            "host_execution_proof": app_proof,
+            "confirmed": true,
+        });
+        assert!(serde_json::from_value::<UnbindExternalBindingRequest>(unbind.clone()).is_ok());
+        let mut with_person = unbind;
+        with_person["person_host_binding"] = serde_json::json!({});
+        assert!(serde_json::from_value::<UnbindExternalBindingRequest>(with_person).is_err());
     }
 
     #[tokio::test]
@@ -3130,18 +2580,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(created["state"], "pending_person_confirmation");
+        assert_eq!(created["state"], "pending_host_confirmation");
         let app_id = created["application_id"].as_str().unwrap().to_string();
         let challenge = created["challenge"].as_str().unwrap().to_string();
-        assert_eq!(created["qr"]["scope"], "person");
+        assert_eq!(created["qr"]["scope"], "host");
         assert!(created["qr"].get("host_id").is_none());
         assert!(created["qr"].get("person_id").is_none());
         assert!(created["qr"].get("address").is_none());
         assert!(created["qr"].get("secret").is_none());
-        assert_eq!(
-            created["person_provider_policy"]["accepted_provider_ids"][0],
-            PROVIDER_ID
-        );
+        assert!(created.get("person_provider_policy").is_none());
+        assert_no_identity_scope_keys(&created);
 
         let app_row = fx
             .state
@@ -3158,8 +2606,6 @@ mod tests {
             &challenge,
             fx.app_host.host_id(),
             &fx.app_host.current_host_key_binding().binding_hash(),
-            fx.person.person_id.as_str(),
-            &fx.person.person_authority,
         );
         let app_proof = fx
             .app_host
@@ -3173,15 +2619,16 @@ mod tests {
             Path(app_id.clone()),
             Json(ConfirmExternalBindingApplicationRequest {
                 challenge: challenge.clone(),
-                host_execution_proof: app_proof.clone(),
-                person_host_binding: fx.person_host_binding.clone(),
-                person_identity_credential: fx.credential.clone(),
+                host_key_binding: fx.app_host.current_host_key_binding(),
+                host_execution_proof: app_proof,
             }),
         )
         .await
         .unwrap();
         assert_eq!(confirmed["state"], "mail_sent");
+        assert_eq!(confirmed["host_id"], fx.app_host.host_id());
         assert!(confirmed.get("secret").is_none());
+        assert_no_identity_scope_keys(&confirmed);
         let claims: HostBindingClaims =
             serde_json::from_value(confirmed["address_host_binding_claims"].clone()).unwrap();
 
@@ -3199,60 +2646,9 @@ mod tests {
         );
 
         let host_ref = fx.app_host.host_ref();
-        let host_key_binding = fx.app_host.current_host_key_binding();
-        let host_acceptance = accept_principal_host_binding(&fx.app_host, &claims).unwrap();
-        let mail_did_seed = [0x66u8; 32];
-        let mail_signing_did = did_from_seed(&mail_did_seed);
-        use base64::Engine as _;
-        let key_agreement_public_key =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x77u8; 32]);
-        let agreement = key_agreement_payload(
-            &app_id,
-            email,
-            &host_ref.host_id,
-            &host_ref.host_key_binding_hash,
-            fx.person.person_id.as_str(),
-            &fx.person.person_authority,
-            &mail_signing_did,
-            &key_agreement_public_key,
-        );
-        let agreement_signature = chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(
-            &mail_did_seed,
-            agreement.as_bytes(),
-        );
-        let key_agreement_proof =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(agreement_signature);
-        let claims_hash = claims.binding_hash().unwrap();
-        let finalize = finalize_payload(
-            &app_id,
-            &secret,
-            email,
-            &host_ref.host_id,
-            &host_ref.host_key_binding_hash,
-            fx.person.person_id.as_str(),
-            &fx.person.person_authority,
-            &mail_signing_did,
-            &key_agreement_public_key,
-            &claims_hash,
-        );
-        let finalize_proof = fx
-            .app_host
-            .sign_execution(EXTERNAL_FINALIZE_PURPOSE, finalize.as_bytes())
-            .unwrap();
-        let final_request = ConfirmExternalBindingRequest {
-            application_id: app_id.clone(),
-            secret: secret.clone(),
-            host_ref: host_ref.clone(),
-            host_key_binding,
-            host_execution_proof: finalize_proof,
-            host_acceptance,
-            person_host_binding: fx.person_host_binding.clone(),
-            mail_signing_did: mail_signing_did.clone(),
-            key_agreement_public_key: key_agreement_public_key.clone(),
-            key_agreement_proof,
-        };
+        let final_request = final_request_for(&app_id, &secret, &fx.app_host, &claims);
         // A missing/incorrect header secret never falls back to a body value.
-        let mut wrong_secret = final_request.clone();
+        let mut wrong_secret = final_request_for(&app_id, &secret, &fx.app_host, &claims);
         wrong_secret.secret = "0".repeat(64);
         let wrong_secret = confirm_external_binding(State(fx.state.clone()), Json(wrong_secret))
             .await
@@ -3265,7 +2661,10 @@ mod tests {
         assert_eq!(bound["binding_kind"], "external");
         assert_eq!(bound["email"], email);
         assert_eq!(bound["host_id"], host_ref.host_id);
-        assert_eq!(bound["person_id"], fx.person.person_id.as_str());
+        assert!(bound.get("person_id").is_none());
+        assert!(bound.get("person_authority").is_none());
+        assert!(bound.get("provider_id").is_none());
+        assert_no_identity_scope_keys(&bound);
         assert_eq!(
             bound["address_host_binding"]["claims"]["subject_kind"],
             "address"
@@ -3308,39 +2707,28 @@ mod tests {
                 .state,
             "active"
         );
+
+        let Json(completed) =
+            get_external_binding_application(State(fx.state.clone()), Path(app_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(completed["state"], "completed");
+        assert_eq!(completed["host_id"], host_ref.host_id);
+        assert!(completed.get("person_id").is_none());
+        assert_no_identity_scope_keys(&completed);
+
         // One-time final confirmation: a replay is refused before any new artifact.
-        let replay = confirm_external_binding(
-            State(fx.state.clone()),
-            Json(ConfirmExternalBindingRequest {
-                application_id: app_id.clone(),
-                secret,
-                host_ref: host_ref.clone(),
-                host_key_binding: fx.app_host.current_host_key_binding(),
-                host_execution_proof: fx
-                    .app_host
-                    .sign_execution(EXTERNAL_FINALIZE_PURPOSE, finalize.as_bytes())
-                    .unwrap(),
-                host_acceptance: accept_principal_host_binding(&fx.app_host, &claims).unwrap(),
-                person_host_binding: fx.person_host_binding.clone(),
-                mail_signing_did,
-                key_agreement_public_key,
-                key_agreement_proof: String::new(),
-            }),
-        )
-        .await
-        .unwrap_err();
+        let replay_request = final_request_for(&app_id, &secret, &fx.app_host, &claims);
+        let replay = confirm_external_binding(State(fx.state.clone()), Json(replay_request))
+            .await
+            .unwrap_err();
         assert_eq!(replay.1.error, "external_binding_already_completed");
 
         // Application challenge replay is refused as well.
         let replay_application = confirm_external_binding_application(
             State(fx.state.clone()),
             Path(app_id),
-            Json(ConfirmExternalBindingApplicationRequest {
-                challenge,
-                host_execution_proof: app_proof,
-                person_host_binding: fx.person_host_binding.clone(),
-                person_identity_credential: fx.credential.clone(),
-            }),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
         )
         .await
         .unwrap_err();
@@ -3350,63 +2738,20 @@ mod tests {
         );
 
         // User-initiated unbind requires confirmation, name and the current Host proof.
-        let wrong_confirm = unbind_external_binding(
-            State(fx.state.clone()),
-            Json(UnbindExternalBindingRequest {
-                email: email.into(),
-                name: name.into(),
-                binding_hash: binding_hash.clone(),
-                host_ref: host_ref.clone(),
-                host_key_binding: fx.app_host.current_host_key_binding(),
-                host_execution_proof: fx
-                    .app_host
-                    .sign_execution(
-                        EXTERNAL_UNBIND_PURPOSE,
-                        unbind_payload(
-                            email,
-                            name,
-                            &binding_hash,
-                            &host_ref.host_id,
-                            &host_ref.host_key_binding_hash,
-                        )
-                        .as_bytes(),
-                    )
-                    .unwrap(),
-                confirmed: false,
-            }),
-        )
-        .await
-        .unwrap_err();
+        let mut wrong_confirm = unbind_request_for(&fx, email, name, &binding_hash);
+        wrong_confirm.confirmed = false;
+        let wrong_confirm = unbind_external_binding(State(fx.state.clone()), Json(wrong_confirm))
+            .await
+            .unwrap_err();
         assert_eq!(wrong_confirm.1.error, "unbind_confirmation_required");
-        let unbind_proof = fx
-            .app_host
-            .sign_execution(
-                EXTERNAL_UNBIND_PURPOSE,
-                unbind_payload(
-                    email,
-                    name,
-                    &binding_hash,
-                    &host_ref.host_id,
-                    &host_ref.host_key_binding_hash,
-                )
-                .as_bytes(),
-            )
-            .unwrap();
         let Json(unbound) = unbind_external_binding(
             State(fx.state.clone()),
-            Json(UnbindExternalBindingRequest {
-                email: email.into(),
-                name: name.into(),
-                binding_hash: binding_hash.clone(),
-                host_ref,
-                host_key_binding: fx.app_host.current_host_key_binding(),
-                host_execution_proof: unbind_proof,
-                confirmed: true,
-            }),
+            Json(unbind_request_for(&fx, email, name, &binding_hash)),
         )
         .await
         .unwrap();
         assert_eq!(unbound["status"], "unbound");
+        assert_no_identity_scope_keys(&unbound);
         assert!(fx
             .state
             .factories
@@ -3417,16 +2762,89 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(fx.source.get_anchor_attested("x", "n").await.is_err());
-        let _ = fx.person_authority_seed;
-        let _ = fx.dir;
+        let nonces = fx.source.host_identity_nonces();
+        assert_eq!(nonces.len(), 3);
+        assert!(nonces.iter().all(|nonce| !nonce.is_empty()));
+        assert_ne!(nonces[0], nonces[1]);
+        assert_ne!(nonces[1], nonces[2]);
     }
 
     #[tokio::test]
-    async fn external_binding_application_confirm_requires_current_pcs_host() {
-        let fx = fixture("pcs-app-confirm").await;
-        let email = "pcs-app-confirm@external.example";
-        let (app_id, challenge, _) = open_application(&fx, email, "PCS App Confirm", "bind").await;
+    async fn same_host_can_bind_multiple_external_addresses() {
+        let fx = fixture("multi-address").await;
+        let first = bind_external_full(&fx, "alice@external.example", "Alice", &fx.app_host).await;
+        let second =
+            bind_external_full(&fx, "alice-second@external.example", "Alice", &fx.app_host).await;
+        assert_eq!(first["status"], "bound");
+        assert_eq!(second["status"], "bound");
+        assert_eq!(first["host_id"], second["host_id"]);
+        assert_no_identity_scope_keys(&first);
+        assert_no_identity_scope_keys(&second);
+    }
+
+    #[tokio::test]
+    async fn renewal_is_current_host_only_and_replaces_binding_validity() {
+        let fx = fixture("renew").await;
+        let email = "renew@external.example";
+        let name = "Renew Host";
+        let first = bind_external_full(&fx, email, name, &fx.app_host).await;
+        let old_hash = first["address_host_binding_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let old_anchor = first["email_binding"]["anchor_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let old_valid_until = first["valid_until"].as_i64().unwrap();
+        // Ensure the renewal's valid_from/valid_until is strictly newer.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let (app_id, challenge, created) = open_application(&fx, email, name, "renew").await;
+        assert_eq!(created["operation"], "renew");
+        let confirmed = confirm_application_for(&fx, &app_id, &challenge, &fx.app_host).await;
+        let claims: HostBindingClaims =
+            serde_json::from_value(confirmed["address_host_binding_claims"].clone()).unwrap();
+        assert_ne!(claims.binding_hash().unwrap(), old_hash);
+        let secret = mail_secret_for(&fx, email, &app_id);
+        let request = final_request_for(&app_id, &secret, &fx.app_host, &claims);
+        let Json(renewed) = confirm_external_binding(State(fx.state.clone()), Json(request))
+            .await
+            .unwrap();
+        assert_eq!(renewed["status"], "renewed");
+        assert_eq!(renewed["email"], email);
+        assert_eq!(renewed["host_id"], first["host_id"]);
+        assert!(renewed.get("person_id").is_none());
+        assert!(renewed.get("person_authority").is_none());
+        assert!(renewed.get("provider_id").is_none());
+        assert_no_identity_scope_keys(&renewed);
+        assert_ne!(renewed["address_host_binding_hash"], old_hash.as_str());
+        assert_ne!(renewed["email_binding"]["anchor_id"], old_anchor.as_str());
+        assert!(renewed["valid_until"].as_i64().unwrap() > old_valid_until);
+        assert_eq!(
+            fx.state
+                .factories
+                .email
+                .env_factory
+                .db
+                .get_address_host_binding(&old_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+        assert!(
+            fx.source.get_anchor(&old_anchor).await.unwrap().revoked,
+            "renewal revokes the previous EmailBinding anchor"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_binding_application_confirm_requires_current_host_hia() {
+        let fx = fixture("hia-app").await;
+        let email = "hia-app@external.example";
+        let (app_id, challenge, _) = open_application(&fx, email, "HIA App Confirm", "bind").await;
         let app_row = fx
             .state
             .factories
@@ -3438,20 +2856,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // The old Host still has a valid Person credential, PersonHostBinding
-        // and active old anchor. PCS now names a different Host for this Person,
-        // so the old Host cannot confirm the high-risk write.
-        let (new_host, _new_host_dir) = host_context().await;
-        fx.source.set_person_control_state(
-            fx.person.person_id.as_str(),
-            person_control_state_for(
-                fx.person.person_id.as_str(),
-                &new_host,
-                &fx.person.person_authority,
-                &did_from_seed(&RECOVERY_SEED),
-                "hia-new-host",
-            ),
-        );
+        let mut mismatched = host_identity_status(&fx.app_host);
+        mismatched.host_key_binding_hash = format!("blake2b:{}", "11".repeat(32));
+        fx.source
+            .set_host_identity_status_value(fx.app_host.host_id(), mismatched);
         let rejected = confirm_external_binding_application(
             State(fx.state.clone()),
             Path(app_id.clone()),
@@ -3460,7 +2868,46 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(rejected.0, StatusCode::FORBIDDEN);
-        assert_eq!(rejected.1.error, "person_not_current");
+        assert_eq!(rejected.1.error, "host_identity_not_current");
+
+        let mut retired = host_identity_status(&fx.app_host);
+        retired.status = HostIdentityStatusKind::Retired;
+        fx.source
+            .set_host_identity_status_value(fx.app_host.host_id(), retired);
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::FORBIDDEN);
+        assert_eq!(rejected.1.error, "host_identity_not_current");
+
+        fx.source.set_host_identity_status(&fx.app_host);
+        fx.source.set_host_identity_unavailable(true);
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rejected.1.error, "host_identity_currentness_unavailable");
+
+        fx.source.set_host_identity_unavailable(false);
+        fx.source.set_trust_roots_empty();
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rejected.1.error, "chain_owner_trust_roots_unavailable");
+
         let after = fx
             .state
             .factories
@@ -3472,79 +2919,51 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            after.state, "pending_person_confirmation",
-            "a rejected currentness check must not consume the application"
+            after.state, "pending_host_confirmation",
+            "a rejected Host currentness check must not consume the application"
         );
+
+        fx.source.reset_trust_roots();
+        let Json(confirmed) = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed["state"], "mail_sent");
     }
 
     #[tokio::test]
-    async fn external_binding_final_and_unbind_require_current_pcs_host() {
-        let fx = fixture("pcs-final-unbind").await;
-        let first_email = "pcs-final-first@external.example";
-        let first_name = "PCS Final First";
-        let first = bind_external_full(
-            &fx,
-            first_email,
-            first_name,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &fx.credential,
-        )
-        .await;
+    async fn external_binding_final_and_unbind_require_current_host_hia() {
+        let fx = fixture("hia-final-unbind").await;
+        let first_email = "hia-final-first@external.example";
+        let first_name = "HIA Final First";
+        let first = bind_external_full(&fx, first_email, first_name, &fx.app_host).await;
         assert_eq!(first["status"], "bound");
         let first_hash = first["address_host_binding_hash"]
             .as_str()
             .unwrap()
             .to_string();
 
-        let second_email = "pcs-final-second@external.example";
+        let second_email = "hia-final-second@external.example";
         let (app_id, challenge, _) =
-            open_application(&fx, second_email, "PCS Final Second", "bind").await;
-        let confirmed = confirm_application_for(
-            &fx,
-            &app_id,
-            &challenge,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &fx.credential,
-        )
-        .await;
+            open_application(&fx, second_email, "HIA Final Second", "bind").await;
+        let confirmed = confirm_application_for(&fx, &app_id, &challenge, &fx.app_host).await;
         let claims: HostBindingClaims =
             serde_json::from_value(confirmed["address_host_binding_claims"].clone()).unwrap();
         let secret = mail_secret_for(&fx, second_email, &app_id);
 
-        // The HostKey proofs, Person credential, addresses and secrets are all
-        // still valid; PCS now says another Host is current for this Person.
-        let (new_host, _new_host_dir) = host_context().await;
-        fx.source.set_person_control_state(
-            fx.person.person_id.as_str(),
-            person_control_state_for(
-                fx.person.person_id.as_str(),
-                &new_host,
-                &fx.person.person_authority,
-                &did_from_seed(&RECOVERY_SEED),
-                "hia-new-host",
-            ),
-        );
-        let final_request = final_request_for(
-            &app_id,
-            &secret,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &claims,
-        );
+        let mut mismatched = host_identity_status(&fx.app_host);
+        mismatched.host_key_binding_hash = format!("blake2b:{}", "22".repeat(32));
+        fx.source
+            .set_host_identity_status_value(fx.app_host.host_id(), mismatched);
+        let final_request = final_request_for(&app_id, &secret, &fx.app_host, &claims);
         let final_error = confirm_external_binding(State(fx.state.clone()), Json(final_request))
             .await
             .unwrap_err();
         assert_eq!(final_error.0, StatusCode::FORBIDDEN);
-        assert_eq!(final_error.1.error, "person_not_current");
-        let db = &fx.state.factories.email.env_factory.db;
-        assert!(db
-            .get_external_address_binding(second_email)
-            .await
-            .unwrap()
-            .is_none());
-
+        assert_eq!(final_error.1.error, "host_identity_not_current");
         let unbind_error = unbind_external_binding(
             State(fx.state.clone()),
             Json(unbind_request_for(
@@ -3557,7 +2976,14 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(unbind_error.0, StatusCode::FORBIDDEN);
-        assert_eq!(unbind_error.1.error, "person_not_current");
+        assert_eq!(unbind_error.1.error, "host_identity_not_current");
+
+        let db = &fx.state.factories.email.env_factory.db;
+        assert!(db
+            .get_external_address_binding(second_email)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(
             db.get_external_address_binding(first_email)
                 .await
@@ -3567,28 +2993,51 @@ mod tests {
             "active"
         );
 
-        // Restoring PCS to the current Host makes both operations succeed.
-        fx.source.set_person_control_state(
-            fx.person.person_id.as_str(),
-            person_control_state_for(
-                fx.person.person_id.as_str(),
-                &fx.app_host,
-                &fx.person.person_authority,
-                &did_from_seed(&RECOVERY_SEED),
-                "hia-app-host",
-            ),
+        fx.source.set_host_identity_status(&fx.app_host);
+        fx.source.set_host_identity_unavailable(true);
+        let final_request = final_request_for(&app_id, &secret, &fx.app_host, &claims);
+        let final_error = confirm_external_binding(State(fx.state.clone()), Json(final_request))
+            .await
+            .unwrap_err();
+        assert_eq!(final_error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(final_error.1.error, "host_identity_currentness_unavailable");
+        let unbind_error = unbind_external_binding(
+            State(fx.state.clone()),
+            Json(unbind_request_for(
+                &fx,
+                first_email,
+                first_name,
+                &first_hash,
+            )),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unbind_error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unbind_error.1.error,
+            "host_identity_currentness_unavailable"
         );
-        let final_request = final_request_for(
-            &app_id,
-            &secret,
-            &fx.app_host,
-            &fx.person_host_binding,
-            &claims,
+        assert!(db
+            .get_external_address_binding(second_email)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_external_address_binding(first_email)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
         );
+
+        fx.source.set_host_identity_unavailable(false);
+        let final_request = final_request_for(&app_id, &secret, &fx.app_host, &claims);
         let Json(bound) = confirm_external_binding(State(fx.state.clone()), Json(final_request))
             .await
             .unwrap();
         assert_eq!(bound["status"], "bound");
+        assert_no_identity_scope_keys(&bound);
         let Json(unbound) = unbind_external_binding(
             State(fx.state.clone()),
             Json(unbind_request_for(
@@ -3601,87 +3050,157 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unbound["status"], "unbound");
+        assert_no_identity_scope_keys(&unbound);
     }
 
     #[tokio::test]
-    async fn external_binding_reads_do_not_require_person_currentness() {
-        let fx = fixture("pcs-read").await;
+    async fn external_binding_confirm_application_rejects_invalid_or_mismatched_host_key_binding() {
+        let fx = fixture("hkb-invalid").await;
+        let email = "hkb-invalid@external.example";
+        let (app_id, challenge, _) = open_application(&fx, email, "Invalid HKB", "bind").await;
+        let app_row = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_binding_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut invalid = confirmation_request(&fx, &app_row, &challenge);
+        invalid.host_key_binding.signature = vec![0u8; 64];
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(invalid),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::FORBIDDEN);
+        assert_eq!(rejected.1.error, "host_key_binding_invalid");
+
+        let (other_host, _other_host_dir) = host_context().await;
+        fx.source.set_host_identity_status(&other_host);
+        let mut mismatched = confirmation_request(&fx, &app_row, &challenge);
+        mismatched.host_key_binding = other_host.current_host_key_binding();
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(mismatched),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::FORBIDDEN);
+        assert_eq!(rejected.1.error, "host_ref_mismatch");
+
+        let after = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_binding_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, "pending_host_confirmation");
+        let Json(confirmed) = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed["state"], "mail_sent");
+    }
+
+    #[tokio::test]
+    async fn external_binding_renew_requires_the_binding_host() {
+        let fx = fixture("renew-host").await;
+        let email = "renew-host@external.example";
+        let name = "Renew Host";
+        let bound = bind_external_full(&fx, email, name, &fx.app_host).await;
+        assert_eq!(bound["status"], "bound");
+        let (app_id, challenge, _) = open_application(&fx, email, name, "renew").await;
+        let app_row = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_binding_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (other_host, _other_host_dir) = host_context().await;
+        fx.source.set_host_identity_status(&other_host);
+        let payload = application_confirmation_payload(
+            &app_row,
+            &challenge,
+            other_host.host_id(),
+            &other_host.current_host_key_binding().binding_hash(),
+        );
+        let proof = other_host
+            .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, payload.as_bytes())
+            .unwrap();
+        let rejected = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id.clone()),
+            Json(ConfirmExternalBindingApplicationRequest {
+                challenge: challenge.clone(),
+                host_key_binding: other_host.current_host_key_binding(),
+                host_execution_proof: proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::FORBIDDEN);
+        assert_eq!(rejected.1.error, "renew_binding_mismatch");
+        let after = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_binding_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, "pending_host_confirmation");
+        let Json(confirmed) = confirm_external_binding_application(
+            State(fx.state.clone()),
+            Path(app_id),
+            Json(confirmation_request(&fx, &app_row, &challenge)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed["state"], "mail_sent");
+    }
+
+    #[tokio::test]
+    async fn external_binding_reads_do_not_require_host_currentness() {
+        let fx = fixture("read-host").await;
         let (app_id, challenge, _) =
-            open_application(&fx, "pcs-read@external.example", "PCS Read", "bind").await;
-        fx.source.clear_person_control_states();
+            open_application(&fx, "read@external.example", "Read", "bind").await;
+        fx.source.clear_host_identity_statuses();
+        fx.source.set_host_identity_unavailable(true);
         let Json(view) =
             get_external_binding_application(State(fx.state.clone()), Path(app_id.clone()))
                 .await
                 .unwrap();
         assert_eq!(view["application_id"], app_id);
         assert_eq!(view["challenge"], challenge);
-        assert_eq!(view["state"], "pending_person_confirmation");
-    }
-
-    fn confirmation_request(
-        fx: &Fixture,
-        app_row: &ExternalBindingApplicationRecord,
-        challenge: &str,
-    ) -> ConfirmExternalBindingApplicationRequest {
-        let payload = application_confirmation_payload(
-            app_row,
-            challenge,
-            fx.app_host.host_id(),
-            &fx.app_host.current_host_key_binding().binding_hash(),
-            fx.person.person_id.as_str(),
-            &fx.person.person_authority,
-        );
-        ConfirmExternalBindingApplicationRequest {
-            challenge: challenge.to_string(),
-            host_execution_proof: fx
-                .app_host
-                .sign_execution(EXTERNAL_APPLICATION_CONFIRM_PURPOSE, payload.as_bytes())
-                .unwrap(),
-            person_host_binding: fx.person_host_binding.clone(),
-            person_identity_credential: fx.credential.clone(),
-        }
-    }
-
-    #[test]
-    fn frozen_ttls_and_deny_unknown_legacy_request_fields() {
-        assert_eq!(EXTERNAL_BINDING_APPLICATION_TTL_SECS, 600);
-        assert_eq!(EXTERNAL_BINDING_HEADER_SECRET_TTL_SECS, 1800);
-        assert_eq!(EXTERNAL_BINDING_TTL_SECS, 365 * 24 * 60 * 60);
-        assert_eq!(
-            EXTERNAL_BINDING_SECRET_HEADER,
-            "X-AIMail-External-Binding-Secret"
-        );
-
-        let mut create = serde_json::to_value(CreateExternalBindingApplicationRequest {
-            email: "alice@external.example".into(),
-            name: "Alice".into(),
-            operation: "bind".into(),
-            email_verify_ticket: "ticket".into(),
-        })
-        .unwrap();
-        assert!(
-            serde_json::from_value::<CreateExternalBindingApplicationRequest>(create.clone())
-                .is_ok()
-        );
-        for legacy in ["host_did", "client_proof", "active_client_id"] {
-            let mut value = create.clone();
-            value[legacy] = serde_json::json!("legacy");
-            assert!(
-                serde_json::from_value::<CreateExternalBindingApplicationRequest>(value).is_err(),
-                "{legacy} must be rejected by deny_unknown_fields"
-            );
-        }
-        // No creation request may carry an internal activation code.
-        create["activation_code"] = serde_json::json!("legacy");
-        assert!(serde_json::from_value::<CreateExternalBindingApplicationRequest>(create).is_err());
-
-        let filter = serde_json::json!({"email": "a@b.example", "name": "A", "operation": "bind"});
-        assert!(filter.get("activation_code").is_none());
+        assert_eq!(view["state"], "pending_host_confirmation");
+        assert_eq!(view["qr"]["scope"], "host");
+        assert!(view.get("person_provider_policy").is_none());
+        assert_no_identity_scope_keys(&view);
     }
 
     #[tokio::test]
     async fn external_binding_negative_paths_are_fail_closed() {
-        let mut fx = fixture("negative").await;
+        let fx = fixture("negative").await;
         let email = "negative@external.example";
         let name = "Negative Case";
 
@@ -3711,7 +3230,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(replay.1.error, "email_verification_ticket_invalid");
 
-        // Wrong QR challenge, wrong Host proof purpose, and wrong operation are closed.
+        // Wrong QR challenge and wrong Host proof purpose are closed.
         let app_id = first["application_id"].as_str().unwrap().to_string();
         let challenge = first["challenge"].as_str().unwrap().to_string();
         let app_row = fx
@@ -3767,47 +3286,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(invalid_operation.1.error, "invalid_operation");
 
-        // Provider policy is a Service policy, not Registry availability.
-        let ticket = email_verify::issue_ticket("policy@external.example", "Policy");
-        let (_, Json(policy_app)) = create_external_binding_application(
-            State(fx.state.clone()),
-            Json(CreateExternalBindingApplicationRequest {
-                email: "policy@external.example".into(),
-                name: "Policy".into(),
-                operation: "bind".into(),
-                email_verify_ticket: ticket,
-            }),
-        )
-        .await
-        .unwrap();
-        let policy_app_id = policy_app["application_id"].as_str().unwrap().to_string();
-        let policy_row = fx
-            .state
-            .factories
-            .email
-            .env_factory
-            .db
-            .get_external_binding_application(&policy_app_id)
-            .await
-            .unwrap()
-            .unwrap();
-        fx.state.config.external_bindings.accepted_provider_ids =
-            vec!["some-other-provider".into()];
-        let policy_rejected = confirm_external_binding_application(
-            State(fx.state.clone()),
-            Path(policy_app_id),
-            Json(confirmation_request(
-                &fx,
-                &policy_row,
-                policy_app["challenge"].as_str().unwrap(),
-            )),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(policy_rejected.1.error, "person_identity_rejected");
-
         // Expired application rows are not usable even with an otherwise valid proof.
-        fx.state.config.external_bindings.accepted_provider_ids = vec![PROVIDER_ID.into()];
         let expired_id = "extapp_expired_negative";
         let expired_challenge = "expired-challenge";
         let now = now();
@@ -3821,18 +3300,13 @@ mod tests {
                 email_address: "expired@external.example".into(),
                 name: "Expired".into(),
                 operation: "bind".into(),
-                state: "pending_person_confirmation".into(),
+                state: "pending_host_confirmation".into(),
                 challenge: Some(expired_challenge.into()),
                 created_at: now as i64 - 601,
                 expires_at: now as i64 - 1,
-                person_confirmed_at: None,
+                host_confirmed_at: None,
                 host_id: None,
                 host_key_binding_hash: None,
-                person_id: None,
-                person_authority: None,
-                person_host_binding_json: None,
-                person_identity_credential_json: None,
-                provider_id: None,
                 header_secret_hash: None,
                 header_secret_expires_at: None,
                 address_host_binding_claims_json: None,
@@ -3870,6 +3344,5 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
-        let _ = fx.dir;
     }
 }

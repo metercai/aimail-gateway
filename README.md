@@ -372,11 +372,11 @@ limits.
 ### Phase 1 external-address binding
 
 The public §6 flow is under `/api/v1/public/external-bindings`: email-verification ticket →
-10-minute QR/session → Person-scope Host confirmation → binding mail with a one-time
+10-minute QR/session → Host-scope confirmation → binding mail with a one-time
 `X-AIMail-External-Binding-Secret` header (30 minutes) → one-round final confirmation
 (AddressHostBinding + EmailBinding v2 + EmailBindingVC, 365 days) → user-initiated unbind.
-It is disabled by default and requires an explicit `[external_bindings]` Provider trust
-policy plus `chain_anchor` and `host`. No AIMail workspace, internal activation code, App
+It is disabled by default and requires `chain_anchor` and `host`. External address bindings
+are Host/address-scoped; Person remains an App/App-trust concept. No AIMail workspace, internal activation code, App
 Link, HostDID/client-rebind field or body-secret fallback is involved. See
 [docs/external-address-binding.md](./docs/external-address-binding.md) for the frozen JSON,
 signed payloads, TTLs and failure behavior.
