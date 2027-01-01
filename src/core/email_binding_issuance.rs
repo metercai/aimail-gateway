@@ -138,18 +138,12 @@ impl IssuancePolicy for EmailBindingIssuancePolicy {
 
         match context.issuance_reason {
             IssuanceReason::Fresh => {
-                if context.predecessor.is_some()
-                    || context.migration_id.is_some()
-                    || context.authorization_digest.is_some()
-                    || context.expected_new_host.is_some()
-                {
+                if context.predecessor.is_some() || context.authorization_digest.is_some() {
                     return deny("Fresh EmailBinding issuance must not carry reissue metadata");
                 }
             }
-            IssuanceReason::HostMigrationReissue
-            | IssuanceReason::ClaimUpgrade
-            | IssuanceReason::Renewal
-            | IssuanceReason::Ordinary => {
+            _ => {
+                // Renewal, Ordinary and any unknown legacy/future reason stay fail-closed.
                 return deny("EmailBinding policy v1 only supports Fresh issuance");
             }
         }
@@ -255,16 +249,15 @@ mod tests {
         );
         let ordinary = policy().evaluate(&context(IssuanceReason::Ordinary, claims(SUBJECT_HOST)));
         assert!(matches!(ordinary, IssuancePolicyDecision::Deny { .. }));
-        for reason in [
-            IssuanceReason::HostMigrationReissue,
-            IssuanceReason::ClaimUpgrade,
-            IssuanceReason::Renewal,
-        ] {
-            assert!(matches!(
-                policy().evaluate(&context(reason, claims(SUBJECT_HOST))),
-                IssuancePolicyDecision::Deny { .. }
-            ));
-        }
+        let renewal = policy().evaluate(&context(IssuanceReason::Renewal, claims(SUBJECT_HOST)));
+        assert!(matches!(renewal, IssuancePolicyDecision::Deny { .. }));
+
+        let mut fresh_with_digest = context(IssuanceReason::Fresh, claims(SUBJECT_HOST));
+        fresh_with_digest.authorization_digest = Some(format!("blake2b:{}", "ab".repeat(32)));
+        assert!(matches!(
+            policy().evaluate(&fresh_with_digest),
+            IssuancePolicyDecision::Deny { .. }
+        ));
     }
 
     #[test]
