@@ -8,8 +8,9 @@ activation code and **no** client-rebind relationship. It does not use an App Li
 The Gateway Address authority issues the final `AddressHostBinding` and the
 `EmailBinding` v2 anchor + `EmailBindingVC`. Person credential, PersonHostBinding and
 Provider-policy checks use the typed `did-sdk` Person API pinned in `Cargo.toml`
-(`did-sdk` branch `aimail-phase1`, commit `adbdda03`), and the chain-owner Person
-Provider Registry read provided by chain-sdk (`chain-sdk` branch `aimail-phase1`).
+(`did-sdk` `aimail-phase1`), and the chain-owner Person Provider Registry read provided by
+chain-sdk. The high-risk confirm/final/unbind entries additionally require a fresh
+chain-owner-attested `PersonControlState` for the Person/active Host as described below.
 
 ## Configuration
 
@@ -146,7 +147,8 @@ typed `PersonHostBinding::verify_claims` / `verify_active` → PersonIdentityCre
 proof/date → its top-level `IssuedVc` anchor proof, lifecycle and VC binding → Provider
 Registry issuer/assurance equality and Service policy → same `person_id`,
 `person_authority` and `host_id` in certificate and binding → unique Host/Person/address
-constraints. `expected_host` also requires the binding's `issuer_host` to be the exact
+constraints → fresh chain-owner-attested PCS currentness for the verified Person/active Host/A0.
+`expected_host` also requires the binding's `issuer_host` to be the exact
 HostRef/HostKeyBinding pin from the proof.
 
 Only after this succeeds does the Gateway:
@@ -239,8 +241,8 @@ stored Host/Person binding matches the QR-confirmed facts → exact PersonHostBi
 (unchanged) → full typed Person chain re-verification with the Gateway Provider policy →
 HostExecutionProof freshness/signature over the finalize payload → Host acceptance of the
 stored claims → key-agreement possession proof → optional chain-owner HostIdentityStatus
-currentness (required when the anchor source supports it) → atomically consume the secret
-and commit.
+currentness when the anchor source supports it → fresh chain-owner-attested PCS currentness for
+the stored Person/active Host → atomically consume the secret and commit.
 
 The Gateway then issues in one round:
 
@@ -312,7 +314,9 @@ On success the Gateway revokes the current AddressHostBinding record and marks t
 external binding `unbound`; it also revokes the current EmailBinding anchor and the
 `did_bindings` mail-signing row. Old anchors remain readable history but can no longer
 authorize. Wrong/missing confirmation, historical name mismatch, stale binding hash or a
-different Host fail closed.
+different Host fail closed. Unbind also requires fresh chain-owner-attested PCS currentness for
+the bound `person_id`/`person_authority` and the request HostKey proof; an HIA-only check is not
+used.
 
 ## TTL and invariant summary
 
@@ -357,6 +361,13 @@ different Host fail closed.
 - HostIdentityStatus currentness is checked when the anchor source implements it; a Host
   with no registered HostIdentityAnchor is rejected with
   `host_identity_not_registered` rather than silently trusted.
+- The legacy grant-based `POST /api/v1/public/external-bindings/address-migration-reissue` route
+  is not mounted (404), and its grant-based EmailBindingVC reissue helpers and migration ledger
+  were removed. There is no grant-based Person/Host migration path.
+- The high-risk external-binding confirm/final/unbind entries require fresh PCS currentness.
+  Application status reads and ordinary mail send are not Person-authenticated; the shared
+  ordinary Person verifier exists but no Gateway endpoint calls it yet. A `HostCurrentCredential`
+  is never accepted as a bearer token.
 - This is Phase 1 (“phase1-simple” acceptance) identity; it is not statutory real-name
   verification and introduces no Person registry or relationship anchor type.
 
@@ -368,9 +379,9 @@ through did-sdk's unified issuance-v2 policy context:
 
 - policy id: `aimail.gateway.email-binding-issuance-policy`
 - policy version: `1`
-- covered reason: `Fresh` only. `HostMigrationReissue`, `ClaimUpgrade`,
-  `Renewal`, legacy `Ordinary`, wrong issuer / issuer Host, wrong profile/type,
-  non-future or missing expiry are denied.
+- covered reason: `Fresh` only. `Renewal`, legacy `Ordinary`, wrong issuer / issuer Host, wrong
+  profile/type, non-future or missing expiry are denied. Removed legacy issuance reasons are not
+  part of the current did-sdk reason enum.
 - allowed validity is capped at now + 365 days.
 - the registry is issuer-process-local; v2 issuance fails closed without an
   active policy for the exact EmailBindingVC profile.
