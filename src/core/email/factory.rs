@@ -693,6 +693,18 @@ impl MailFactories {
         self
     }
 
+    /// Attach the frozen 04 Profile runtime to the shared env factory.
+    #[must_use]
+    pub fn with_profile_runtime(
+        mut self,
+        runtime: std::sync::Arc<crate::core::profile::ProfileRuntime>,
+    ) -> Self {
+        if let Some(email) = std::sync::Arc::get_mut(&mut self.email) {
+            email.env_factory.set_profile_runtime(runtime);
+        }
+        self
+    }
+
     /// Attach the Gateway process Host authority to the shared env factory.
     #[must_use]
     pub fn with_host_authority(

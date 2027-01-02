@@ -335,8 +335,23 @@ fn init_connection(conn: &Connection) -> AppResult<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    run_migrations(conn)?;
+    // Frozen 04 §8.1: schema v2 is fresh-only. Check the version BEFORE any DDL so a v1
+    // database is rejected without ALTER/backfill or mixed-mode mutation.
     check_schema_version(conn)?;
+    // Existing v2 databases must have the complete fresh schema before any DDL runs. A fresh
+    // empty database has no application tables yet and is created below.
+    let has_application_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='address_workspace_binding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if has_application_tables > 0 {
+        verify_v2_required_schema(conn)?;
+    }
+    run_migrations(conn)?;
+    verify_v2_required_schema(conn)?;
     Ok(())
 }
 
@@ -386,7 +401,7 @@ fn migrate_to_encrypted(path: &Path, key: &str) -> AppResult<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Retention window (days) for `delivered` pending_deliveries rows, kept as an
 /// audit trail before purge.
@@ -418,6 +433,115 @@ fn check_schema_version(conn: &Connection) -> AppResult<()> {
             "Database schema version mismatch: DB has v{}, program expects v{}. Please migrate or reset the database.",
             current, SCHEMA_VERSION
         )));
+    }
+    Ok(())
+}
+
+/// Fail closed if a v2 database is missing a required frozen-04 table/column. This is
+/// deliberately a shape check only: there is no migration/backfill and no mixed legacy mode.
+fn verify_v2_required_schema(conn: &Connection) -> AppResult<()> {
+    const REQUIRED_TABLES: &[&str] = &[
+        "host_retirements",
+        "host_cleanup_jobs",
+        "host_cleanup_actions",
+        "host_retirement_audit",
+        "client_host_bindings",
+        "host_sessions",
+        "host_session_nonces",
+        "host_proof_nonces",
+        "email_binding_references",
+        "mailbox_reset_events",
+    ];
+    for table in REQUIRED_TABLES {
+        let present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if present == 0 {
+            return Err(crate::core::errors::AppError::Config(format!(
+                "Database schema v2 is missing required table `{table}`; rebuild the pre-release database"
+            )));
+        }
+    }
+    let required_columns: &[(&str, &[&str])] = &[
+        (
+            "address_workspace_binding",
+            &[
+                "owner_host_id",
+                "mailbox_generation",
+                "mailbox_state",
+                "mailbox_reset_required",
+            ],
+        ),
+        (
+            "aimail_client_addresses",
+            &[
+                "owner_host_id",
+                "mailbox_generation",
+                "client_host_binding_id",
+            ],
+        ),
+        ("address_host_bindings", &["owner_host_id", "binding_kind"]),
+        (
+            "external_address_bindings",
+            &["owner_host_id", "revoked_at", "revoked_reason"],
+        ),
+        (
+            "external_binding_applications",
+            &["owner_host_id", "cancel_reason"],
+        ),
+        (
+            "pending_deliveries",
+            &[
+                "owner_host_id",
+                "mailbox_generation",
+                "cancelled_at",
+                "cancel_reason",
+            ],
+        ),
+        (
+            "emails",
+            &[
+                "owner_host_id",
+                "mailbox_generation",
+                "cancelled_at",
+                "cancel_reason",
+            ],
+        ),
+        (
+            "api_keys",
+            &["owner_host_id", "client_host_binding_id", "revoked_at"],
+        ),
+        ("did_bindings", &["owner_host_id", "binding_kind"]),
+        ("agent_state", &["owner_host_id", "mailbox_generation"]),
+        ("whitelists", &["owner_host_id", "mailbox_generation"]),
+        (
+            "attachment_permissions",
+            &["owner_host_id", "mailbox_generation"],
+        ),
+        (
+            "activation_codes",
+            &["owner_host_id", "mailbox_generation", "revoked_at"],
+        ),
+    ];
+    for (table, columns) in required_columns {
+        for column in *columns {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if present == 0 {
+                return Err(crate::core::errors::AppError::Config(format!(
+                    "Database schema v2 is missing required column `{table}.{column}`; rebuild the pre-release database"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -476,7 +600,15 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             -- workspace-binding claim; automatic delivery waits for this flag.
             welcome_ready      INTEGER NOT NULL DEFAULT 0 CHECK (welcome_ready IN (0, 1)),
             -- Lease for a claimed `sending` welcome, so a crash/restart can reclaim it.
-            welcome_lease_until TEXT
+            welcome_lease_until TEXT,
+            -- Frozen 04 §8.3 owner/generation mailbox model. owner_host_id is NULL only for
+            -- legacy ownerless service accounts; holder_host_id remains the Gateway holder.
+            owner_host_id       TEXT,
+            mailbox_generation  INTEGER NOT NULL DEFAULT 1 CHECK (mailbox_generation >= 1),
+            mailbox_state       TEXT NOT NULL DEFAULT 'active'
+                                CHECK (mailbox_state IN ('unassigned','active','quarantined')),
+            mailbox_reset_required INTEGER NOT NULL DEFAULT 0
+                                CHECK (mailbox_reset_required IN (0,1))
         );
         CREATE INDEX IF NOT EXISTS idx_address_workspace_binding_holder
             ON address_workspace_binding(holder_host_id);
@@ -495,7 +627,10 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             state           TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
             created_at      TEXT NOT NULL,
             updated_at      TEXT NOT NULL,
-            revoked_at      TEXT
+            revoked_at      TEXT,
+            owner_host_id   TEXT,
+            binding_kind    TEXT NOT NULL DEFAULT 'gateway_internal'
+                            CHECK (binding_kind IN ('external_address','gateway_internal'))
         );
         CREATE INDEX IF NOT EXISTS idx_address_host_bindings_email_state
             ON address_host_bindings(email_address, state);
@@ -523,7 +658,9 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             address_host_binding_claims_json  TEXT,
             mail_sent_at                      INTEGER,
             completed_at                      INTEGER,
-            updated_at                        INTEGER NOT NULL
+            updated_at                        INTEGER NOT NULL,
+            owner_host_id                     TEXT,
+            cancel_reason                     TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_external_binding_applications_email
             ON external_binding_applications(email_address);
@@ -539,10 +676,13 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             email_binding_vc_json     TEXT,
             valid_from                INTEGER NOT NULL,
             valid_until               INTEGER NOT NULL,
-            state                     TEXT NOT NULL CHECK (state IN ('active', 'unbound')),
+            state                     TEXT NOT NULL CHECK (state IN ('active', 'unbound', 'revoked')),
             created_at                INTEGER NOT NULL,
             updated_at                INTEGER NOT NULL,
-            unbound_at                INTEGER
+            unbound_at                INTEGER,
+            owner_host_id             TEXT,
+            revoked_at                INTEGER,
+            revoked_reason            TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_external_address_bindings_host
             ON external_address_bindings(host_id, state);
@@ -594,6 +734,9 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             active     INTEGER NOT NULL DEFAULT 1,
             revoked_at TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            owner_host_id TEXT,
+            binding_kind TEXT NOT NULL DEFAULT 'gateway_service'
+                         CHECK (binding_kind IN ('external_address','internal_client','gateway_service')),
             PRIMARY KEY (did, address)
         );
         DROP TABLE IF EXISTS did_anchors;
@@ -637,6 +780,8 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             category   TEXT NOT NULL DEFAULT 'system',
             api_key_id INTEGER,
+            owner_host_id TEXT,
+            mailbox_generation INTEGER,
             UNIQUE(system_id, domain_addr, value)
         );
         CREATE INDEX IF NOT EXISTS idx_whitelists_lookup ON whitelists(system_id, domain_addr, direction, is_active);
@@ -666,6 +811,9 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             activation_code_hash TEXT,
             activation_expires_at TEXT,
             claimed_at    TEXT,
+            owner_host_id TEXT,
+            client_host_binding_id TEXT,
+            revoked_at    TEXT,
             UNIQUE(system_id, domain_addr)
         );
         CREATE INDEX IF NOT EXISTS idx_api_keys_lookup ON api_keys(domain_addr, is_active);
@@ -682,7 +830,10 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             aimail_client_id  TEXT NOT NULL,
             system_id        TEXT NOT NULL,
             host_id           TEXT NOT NULL DEFAULT '',
-            created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+            owner_host_id    TEXT,
+            mailbox_generation INTEGER NOT NULL DEFAULT 1,
+            client_host_binding_id TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_aimail_client_addresses_owner
             ON aimail_client_addresses(aimail_client_id);
@@ -733,7 +884,10 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             is_frozen INTEGER NOT NULL DEFAULT 0,
             is_shipped INTEGER NOT NULL DEFAULT 0,
             created_by TEXT,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            owner_host_id TEXT,
+            mailbox_generation INTEGER,
+            revoked_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_activation_lookup ON activation_codes(claimed, is_frozen);
         CREATE INDEX IF NOT EXISTS idx_activation_codes_system ON activation_codes(system_id);
@@ -753,6 +907,8 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             state_value TEXT NOT NULL,
             created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            owner_host_id TEXT,
+            mailbox_generation INTEGER,
             UNIQUE(agent_addr, state_key)
         );
         CREATE INDEX IF NOT EXISTS idx_agent_state_lookup ON agent_state(agent_addr, state_key);
@@ -765,7 +921,11 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             headers     TEXT NOT NULL,
             payload     TEXT NOT NULL,
             status      TEXT NOT NULL DEFAULT 'pending',
-            created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+            created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            owner_host_id TEXT,
+            mailbox_generation INTEGER NOT NULL DEFAULT 1,
+            cancelled_at INTEGER,
+            cancel_reason TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_pending_system ON pending_deliveries(system_id, created_at);
         -- The aggregate pull joins on `email` while every row of a deployment shares ONE system_id,
@@ -782,6 +942,8 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             attachment_id TEXT NOT NULL,
             user_email    TEXT NOT NULL,
             created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            owner_host_id TEXT,
+            mailbox_generation INTEGER,
             UNIQUE(attachment_id, user_email)
         );
         CREATE INDEX IF NOT EXISTS idx_attachment_perm ON attachment_permissions(attachment_id, user_email);
@@ -810,7 +972,11 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             -- insert_email(). The config default is config::default_max_attempts() = 3.
             max_attempts    INTEGER NOT NULL DEFAULT 5,
             created_at      TEXT NOT NULL DEFAULT (datetime('now')),
-            sender_signature  TEXT
+            sender_signature  TEXT,
+            owner_host_id   TEXT,
+            mailbox_generation INTEGER,
+            cancelled_at    INTEGER,
+            cancel_reason   TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_emails_scheduler ON emails(next_retry_at, send_count);
         CREATE INDEX IF NOT EXISTS idx_emails_system ON emails(system_id);
@@ -823,9 +989,267 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             content_type TEXT,
             sender_email TEXT NOT NULL,
             mail_id      TEXT,
-            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+            owner_host_id TEXT,
+            mailbox_generation INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_attachments_meta_created ON attachments_meta(created_at);
+
+        -- ── Frozen 04 §8.2: Host retirement/cleanup/B3 durable facts ──────────────
+        CREATE TABLE IF NOT EXISTS host_retirements (
+            host_id                  TEXT PRIMARY KEY,
+            retirement_id            TEXT NOT NULL,
+            retired_at               INTEGER,
+            hia_id                   TEXT NOT NULL,
+            hia_state                TEXT CHECK (hia_state IN ('active','retired','revoked','expired')),
+            attestation_state        TEXT NOT NULL CHECK (attestation_state IN ('verified','awaiting','not_applicable')),
+            attestation_json         TEXT,
+            retirement_state_version INTEGER,
+            retirement_audit_id      INTEGER,
+            fence_state_version      INTEGER NOT NULL,
+            fence_audit_id           INTEGER NOT NULL,
+            host_key_binding_hash    TEXT NOT NULL,
+            first_fenced_at          INTEGER NOT NULL,
+            updated_at               INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS host_cleanup_jobs (
+            host_id                  TEXT PRIMARY KEY REFERENCES host_retirements(host_id),
+            state                    TEXT NOT NULL CHECK (state IN ('pending','running','retry_wait','blocked','completed')),
+            phase                    TEXT NOT NULL CHECK (phase IN ('external_anchors','external_applications','external_bindings','client_sessions','client_records','pending_deliveries','mailbox_quarantine','final_sweep','done')),
+            attempts                 INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at          INTEGER,
+            lease_owner              TEXT,
+            lease_expires_at         INTEGER,
+            last_error_code          TEXT,
+            last_error_detail        TEXT,
+            mailbox_reset_required   INTEGER NOT NULL DEFAULT 0 CHECK (mailbox_reset_required IN (0,1)),
+            created_at               INTEGER NOT NULL,
+            updated_at               INTEGER NOT NULL,
+            completed_at             INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS host_cleanup_actions (
+            action_key               TEXT PRIMARY KEY,
+            host_id                  TEXT NOT NULL,
+            kind                     TEXT NOT NULL,
+            target                   TEXT NOT NULL,
+            state                    TEXT NOT NULL CHECK (state IN ('pending','done','failed')),
+            attempts                 INTEGER NOT NULL DEFAULT 0,
+            last_error_code          TEXT,
+            updated_at               INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_host_cleanup_actions_host ON host_cleanup_actions(host_id, state);
+        CREATE TABLE IF NOT EXISTS host_retirement_audit (
+            id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+            host_id                  TEXT NOT NULL,
+            event                    TEXT NOT NULL,
+            actor_kind               TEXT NOT NULL CHECK (actor_kind IN ('admin','worker','service','system')),
+            actor                    TEXT NOT NULL,
+            detail_json              TEXT,
+            created_at               INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_host_retirement_audit_host ON host_retirement_audit(host_id, id);
+        CREATE TABLE IF NOT EXISTS client_host_bindings (
+            binding_id               TEXT PRIMARY KEY,
+            profile                  TEXT NOT NULL CHECK (profile = 'aimail.client-host-binding/v1'),
+            gateway_service_id       TEXT NOT NULL,
+            issuer                   TEXT NOT NULL,
+            client_did               TEXT NOT NULL,
+            owner_host_id            TEXT NOT NULL,
+            host_key_binding_hash    TEXT NOT NULL,
+            hia_id                   TEXT NOT NULL,
+            purpose                  TEXT NOT NULL,
+            scopes_json              TEXT NOT NULL,
+            nonce                    TEXT NOT NULL,
+            issued_at                INTEGER NOT NULL,
+            valid_from               INTEGER NOT NULL,
+            valid_until              INTEGER NOT NULL,
+            state                    TEXT NOT NULL CHECK (state IN ('active','revoked','expired')),
+            revoked_at               INTEGER,
+            revocation_reason        TEXT,
+            object_json              TEXT NOT NULL,
+            signature                TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS chb_one_active_per_client
+            ON client_host_bindings(client_did) WHERE state = 'active';
+        CREATE INDEX IF NOT EXISTS idx_chb_owner ON client_host_bindings(owner_host_id, state);
+        CREATE TABLE IF NOT EXISTS host_sessions (
+            session_id               TEXT PRIMARY KEY,
+            profile                  TEXT NOT NULL CHECK (profile = 'aimail.host-session/v1'),
+            gateway_service_id       TEXT NOT NULL,
+            issuer                   TEXT NOT NULL,
+            subject_did              TEXT NOT NULL,
+            owner_host_id            TEXT NOT NULL,
+            client_host_binding_id   TEXT NOT NULL REFERENCES client_host_bindings(binding_id),
+            host_key_binding_hash    TEXT NOT NULL,
+            hia_id                   TEXT NOT NULL,
+            scopes_json              TEXT NOT NULL,
+            parent_session_id        TEXT,
+            nonce                    TEXT NOT NULL,
+            issued_at                INTEGER NOT NULL,
+            expires_at               INTEGER NOT NULL,
+            state                    TEXT NOT NULL CHECK (state IN ('active','revoked','expired')),
+            revoked_at               INTEGER,
+            revocation_reason        TEXT,
+            object_json              TEXT NOT NULL,
+            signature                TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_host_sessions_binding ON host_sessions(client_host_binding_id, state);
+        CREATE INDEX IF NOT EXISTS idx_host_sessions_owner ON host_sessions(owner_host_id, state);
+        CREATE TABLE IF NOT EXISTS host_session_nonces (
+            subject_did              TEXT NOT NULL,
+            nonce                    TEXT NOT NULL,
+            expires_at               INTEGER NOT NULL,
+            PRIMARY KEY (subject_did, nonce)
+        );
+        CREATE TABLE IF NOT EXISTS host_proof_nonces (
+            host_id                  TEXT NOT NULL,
+            nonce                    TEXT NOT NULL,
+            purpose                  TEXT NOT NULL,
+            expires_at               INTEGER NOT NULL,
+            PRIMARY KEY (host_id, nonce)
+        );
+        CREATE TABLE IF NOT EXISTS email_binding_references (
+            anchor_id                TEXT PRIMARY KEY,
+            address                  TEXT NOT NULL,
+            owner_host_id            TEXT,
+            binding_kind             TEXT NOT NULL CHECK (binding_kind IN ('external_address','internal_client','gateway_service')),
+            vc_hash                  TEXT,
+            valid_until              INTEGER,
+            state                    TEXT NOT NULL CHECK (state IN ('active','revoked','expired')),
+            revoked_at               INTEGER,
+            created_at               INTEGER NOT NULL,
+            updated_at               INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_email_binding_references_owner
+            ON email_binding_references(owner_host_id, state);
+        CREATE TABLE IF NOT EXISTS mailbox_reset_events (
+            id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+            address                  TEXT NOT NULL,
+            old_generation           INTEGER NOT NULL,
+            new_generation           INTEGER,
+            old_owner_host_id        TEXT,
+            new_owner_host_id        TEXT,
+            actor                    TEXT NOT NULL,
+            reason                   TEXT NOT NULL,
+            created_at               INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mailbox_reset_events_address ON mailbox_reset_events(address, id);
+
+        CREATE INDEX IF NOT EXISTS idx_awb_owner ON address_workspace_binding(owner_host_id, mailbox_state);
+        CREATE INDEX IF NOT EXISTS idx_ahb_owner ON address_host_bindings(owner_host_id, state);
+        CREATE INDEX IF NOT EXISTS idx_external_bindings_owner ON external_address_bindings(owner_host_id, state);
+        CREATE INDEX IF NOT EXISTS idx_external_applications_owner ON external_binding_applications(owner_host_id, state);
+        CREATE INDEX IF NOT EXISTS idx_did_bindings_owner ON did_bindings(owner_host_id, binding_kind, active);
+        CREATE INDEX IF NOT EXISTS idx_pending_owner ON pending_deliveries(owner_host_id, mailbox_generation, email, status);
+        CREATE INDEX IF NOT EXISTS idx_emails_owner ON emails(owner_host_id, mailbox_generation, status);
+        CREATE INDEX IF NOT EXISTS idx_api_keys_owner ON api_keys(owner_host_id, is_active);
+
+        -- Owner fence enforcement at the storage boundary. Application gates still perform the
+        -- required pre-chain check and return 410; these triggers make the in-transaction fence
+        -- recheck indivisible for Profile-owned row mutations that do not carry explicit SQL gates.
+        CREATE TRIGGER IF NOT EXISTS trg_aw_owner_fence_ins
+        BEFORE INSERT ON address_workspace_binding
+        WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_aw_owner_fence_upd
+        BEFORE UPDATE ON address_workspace_binding
+        WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_member_owner_fence_ins
+        BEFORE INSERT ON aimail_client_addresses
+        WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_chb_owner_fence_ins
+        BEFORE INSERT ON client_host_bindings
+        WHEN EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_hs_owner_fence_ins
+        BEFORE INSERT ON host_sessions
+        WHEN EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_email_owner_fence_ins
+        BEFORE INSERT ON emails
+        WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_pending_owner_fence_ins
+        BEFORE INSERT ON pending_deliveries
+        WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+
+        -- Derive Profile ownership/generation only from the explicit current owner membership
+        -- row, never from the legacy holder `host_id` column. Ownerless legacy rows stay NULL.
+        CREATE TRIGGER IF NOT EXISTS trg_agent_state_owner_fill
+        AFTER INSERT ON agent_state
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM aimail_client_addresses a
+            WHERE lower(a.address)=lower(NEW.agent_addr) AND a.owner_host_id IS NOT NULL
+        )
+        BEGIN
+            UPDATE agent_state SET
+                owner_host_id=(SELECT a.owner_host_id FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.agent_addr) LIMIT 1),
+                mailbox_generation=(SELECT a.mailbox_generation FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.agent_addr) LIMIT 1)
+            WHERE rowid=NEW.rowid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_whitelists_owner_fill
+        AFTER INSERT ON whitelists
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM aimail_client_addresses a
+            WHERE lower(a.address)=lower(NEW.domain_addr) AND a.owner_host_id IS NOT NULL
+        )
+        BEGIN
+            UPDATE whitelists SET
+                owner_host_id=(SELECT a.owner_host_id FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.domain_addr) LIMIT 1),
+                mailbox_generation=(SELECT a.mailbox_generation FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.domain_addr) LIMIT 1)
+            WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_attachment_permissions_owner_fill
+        AFTER INSERT ON attachment_permissions
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM aimail_client_addresses a
+            WHERE lower(a.address)=lower(NEW.user_email) AND a.owner_host_id IS NOT NULL
+        )
+        BEGIN
+            UPDATE attachment_permissions SET
+                owner_host_id=(SELECT a.owner_host_id FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.user_email) LIMIT 1),
+                mailbox_generation=(SELECT a.mailbox_generation FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.user_email) LIMIT 1)
+            WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_pending_owner_fill
+        AFTER INSERT ON pending_deliveries
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM aimail_client_addresses a
+            WHERE lower(a.address)=lower(NEW.email) AND a.owner_host_id IS NOT NULL
+        )
+        BEGIN
+            UPDATE pending_deliveries SET
+                owner_host_id=(SELECT a.owner_host_id FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.email) LIMIT 1),
+                mailbox_generation=(SELECT a.mailbox_generation FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.email) LIMIT 1)
+            WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_email_owner_fill
+        AFTER INSERT ON emails
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM aimail_client_addresses a
+            WHERE lower(a.address)=lower(NEW.sender) AND a.owner_host_id IS NOT NULL
+        )
+        BEGIN
+            UPDATE emails SET
+                owner_host_id=(SELECT a.owner_host_id FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.sender) LIMIT 1),
+                mailbox_generation=(SELECT a.mailbox_generation FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.sender) LIMIT 1)
+            WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_activation_codes_owner_fill
+        AFTER INSERT ON activation_codes
+        WHEN NEW.owner_host_id IS NULL AND NEW.email_address IS NOT NULL AND EXISTS (
+            SELECT 1 FROM aimail_client_addresses a
+            WHERE lower(a.address)=lower(NEW.email_address) AND a.owner_host_id IS NOT NULL
+        )
+        BEGIN
+            UPDATE activation_codes SET
+                owner_host_id=(SELECT a.owner_host_id FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.email_address) LIMIT 1),
+                mailbox_generation=(SELECT a.mailbox_generation FROM aimail_client_addresses a WHERE lower(a.address)=lower(NEW.email_address) LIMIT 1)
+            WHERE id=NEW.id;
+        END;
 
         -- Schema convergence (V2 self-service cleanup): the pilot-era
         -- email_verifications and mock_inbox tables were dev-only fixtures
@@ -2923,11 +3347,42 @@ impl Database {
         let purpose = purpose.to_string();
         let anchor_id = anchor_id.to_string();
         self.call(move |conn| {
-            let changed = conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let old_anchor: Option<String> = tx
+                .query_row(
+                    "SELECT anchor_id FROM did_bindings
+                     WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
+                    params![did, address, purpose],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let changed = tx.execute(
                 "UPDATE did_bindings SET anchor_id = ?4
                  WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
                 params![did, address, purpose, anchor_id],
             )?;
+            if changed > 0 {
+                if let Some(old) = old_anchor {
+                    tx.execute(
+                        "UPDATE email_binding_references
+                         SET state = 'revoked', revoked_at = COALESCE(revoked_at, CAST(strftime('%s','now') AS INTEGER)),
+                             updated_at = CAST(strftime('%s','now') AS INTEGER)
+                         WHERE anchor_id = ?1 AND state = 'active'",
+                        params![old],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO email_binding_references
+                        (anchor_id, address, owner_host_id, binding_kind, vc_hash, valid_until,
+                         state, revoked_at, created_at, updated_at)
+                     SELECT anchor_id, address, owner_host_id, binding_kind, NULL, NULL,
+                            'active', NULL, CAST(strftime('%s','now') AS INTEGER),
+                            CAST(strftime('%s','now') AS INTEGER)
+                     FROM did_bindings WHERE anchor_id = ?1 AND active = 1",
+                    params![anchor_id],
+                )?;
+            }
+            tx.commit()?;
             Ok(changed > 0)
         })
         .await
@@ -3169,17 +3624,38 @@ impl Database {
         let anchor_id = anchor_id.to_string();
         self.call(move |conn| {
             conn.execute(
-                "INSERT INTO did_bindings (did, address, purpose, anchor_id, is_primary, active)
+                "INSERT INTO did_bindings (did, address, purpose, anchor_id, is_primary, active,
+                                           owner_host_id, binding_kind)
                  VALUES (
                     ?1, ?2, ?3, ?4,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM did_bindings
                         WHERE address = ?2 AND purpose = ?3 AND active = 1 AND is_primary = 1
                     ) THEN 0 ELSE 1 END,
-                    1
+                    1,
+                    (SELECT a.owner_host_id FROM aimail_client_addresses a
+                     WHERE lower(a.address)=lower(?2) LIMIT 1),
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM aimail_client_addresses a
+                        WHERE lower(a.address)=lower(?2) AND a.owner_host_id IS NOT NULL
+                    ) THEN 'internal_client' ELSE 'gateway_service' END
                  )
                  ON CONFLICT(did, address) DO NOTHING",
                 params![did, address, purpose, anchor_id],
+            )?;
+            // Keep the retirement cleanup ledger in step with every internal EmailBinding
+            // anchor. The DID row remains authoritative; this table lets cleanup enumerate
+            // anchors by owner even after a DID rotates.
+            conn.execute(
+                "INSERT OR IGNORE INTO email_binding_references
+                    (anchor_id, address, owner_host_id, binding_kind, vc_hash, valid_until,
+                     state, revoked_at, created_at, updated_at)
+                 SELECT anchor_id, address, owner_host_id, binding_kind, NULL, NULL,
+                        'active', NULL, CAST(strftime('%s','now') AS INTEGER),
+                        CAST(strftime('%s','now') AS INTEGER)
+                 FROM did_bindings
+                 WHERE anchor_id = ?1 AND active = 1",
+                params![anchor_id],
             )?;
             Ok(())
         })
@@ -3455,6 +3931,27 @@ impl Database {
         .await
     }
 
+    /// Attribute an already-created system mail to the owning Host. The sender is the Gateway
+    /// admin, so the generic trigger cannot infer ownership from the mailbox sender.
+    pub async fn set_email_owner_host(
+        &self,
+        id: &str,
+        owner_host_id: &str,
+        mailbox_generation: i64,
+    ) -> AppResult<()> {
+        let id = id.to_string();
+        let owner = owner_host_id.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE emails SET owner_host_id = ?2, mailbox_generation = ?3
+                 WHERE id = ?1 AND owner_host_id IS NULL",
+                params![id, owner, mailbox_generation],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     // ── Phase 1 external address binding ─────────────────────────────
 
     /// Insert one short-lived public external-binding application.
@@ -3529,7 +4026,7 @@ impl Database {
             let changed = conn.execute(
                 "UPDATE external_binding_applications
                  SET state = 'awaiting_mail', challenge = NULL, host_confirmed_at = ?8,
-                     host_id = ?3, host_key_binding_hash = ?4,
+                     host_id = ?3, owner_host_id = ?3, host_key_binding_hash = ?4,
                      header_secret_hash = ?5, header_secret_expires_at = ?6,
                      address_host_binding_claims_json = ?7, updated_at = ?8
                  WHERE application_id = ?1
@@ -3601,6 +4098,14 @@ impl Database {
         commit: ExternalAddressBindingCommit,
     ) -> AppResult<ExternalAddressBindingRecord> {
         let now_text = now_rfc3339();
+        let vc_hash: Option<String> = commit
+            .email_binding_vc_json
+            .as_deref()
+            .and_then(|raw| {
+                serde_json::from_str::<chain_sdk::did_sdk::VerifiableCredential>(raw).ok()
+            })
+            .and_then(|vc| did_sdk::vc_hash(&vc).ok())
+            .map(|hash| format!("blake2b:{hash}"));
         self.call_tx(move |tx| {
             let app = tx
                 .query_row(
@@ -3695,7 +4200,26 @@ impl Database {
                     .map(|row| row.binding_hash.as_str())
                     != Some(bound.address_host_binding_hash.as_str())
                 {
-                    return Err(AppError::Conflict("renew_binding_stale".into()));
+                    // Gateway service_issuer rotation: the old AddressHostBinding is retained
+                    // historical/revoked, the external address binding stays active, and the
+                    // same Host may reissue a new claims hash under the current issuer.
+                    let old_binding = tx
+                        .query_row(
+                            "SELECT binding_hash, email_address, host_id, issuer_did, claims_json,
+                                    valid_until, state, created_at, updated_at, revoked_at
+                             FROM address_host_bindings WHERE binding_hash = ?1",
+                            params![bound.address_host_binding_hash],
+                            address_host_binding_row,
+                        )
+                        .optional()?;
+                    let rotation_rebind = old_binding.as_ref().is_some_and(|row| {
+                        row.host_id == commit.host_id
+                            && row.email_address == commit.email_address
+                            && row.issuer_did != commit.address_host_binding_issuer_did
+                    });
+                    if !rotation_rebind {
+                        return Err(AppError::Conflict("renew_binding_stale".into()));
+                    }
                 }
             }
 
@@ -3715,7 +4239,8 @@ impl Database {
                          mail_signing_did = ?5, key_agreement_public_key = ?6,
                          address_host_binding_hash = ?7, email_binding_anchor_id = ?8,
                          email_binding_vc_json = ?9, valid_from = ?10, valid_until = ?11,
-                         state = 'active', updated_at = ?12, unbound_at = NULL
+                         state = 'active', updated_at = ?12, unbound_at = NULL,
+                         owner_host_id = ?3, revoked_at = NULL, revoked_reason = NULL
                      WHERE email_address = ?1",
                     params![
                         commit.email_address,
@@ -3738,9 +4263,9 @@ impl Database {
                         (email_address, name, host_id, host_key_binding_hash, mail_signing_did,
                          key_agreement_public_key, address_host_binding_hash,
                          email_binding_anchor_id, email_binding_vc_json, valid_from,
-                         valid_until, state, created_at, updated_at, unbound_at)
+                         valid_until, state, created_at, updated_at, unbound_at, owner_host_id)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                             'active', ?12, ?12, NULL)",
+                             'active', ?12, ?12, NULL, ?3)",
                     params![
                         commit.email_address,
                         commit.name,
@@ -3761,8 +4286,9 @@ impl Database {
             tx.execute(
                 "INSERT INTO address_host_bindings
                     (binding_hash, email_address, host_id, issuer_did, claims_json,
-                     valid_until, state, created_at, updated_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, NULL)",
+                     valid_until, state, created_at, updated_at, revoked_at, owner_host_id,
+                     binding_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, NULL, ?3, 'external_address')",
                 params![
                     commit.address_host_binding_hash,
                     commit.email_address,
@@ -3775,21 +4301,45 @@ impl Database {
             )?;
 
             tx.execute(
+                "INSERT INTO email_binding_references
+                    (anchor_id, address, owner_host_id, binding_kind, vc_hash, valid_until,
+                     state, revoked_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'external_address', ?4, ?5, 'active', NULL, ?6, ?6)
+                 ON CONFLICT(anchor_id) DO UPDATE SET
+                    owner_host_id = excluded.owner_host_id,
+                    vc_hash = excluded.vc_hash,
+                    valid_until = excluded.valid_until,
+                    updated_at = excluded.updated_at",
+                params![
+                    commit.email_binding_anchor_id,
+                    commit.email_address,
+                    commit.host_id,
+                    vc_hash,
+                    commit.valid_until,
+                    commit.now,
+                ],
+            )?;
+
+            tx.execute(
                 "UPDATE did_bindings SET is_primary = 0
                  WHERE address = ?1 AND purpose = 'mail-signing'",
                 params![commit.email_address],
             )?;
             tx.execute(
                 "INSERT INTO did_bindings
-                    (did, address, purpose, anchor_id, is_primary, active, revoked_at, created_at)
-                 VALUES (?1, ?2, 'mail-signing', ?3, 1, 1, NULL, datetime('now'))
+                    (did, address, purpose, anchor_id, is_primary, active, revoked_at, created_at,
+                     owner_host_id, binding_kind)
+                 VALUES (?1, ?2, 'mail-signing', ?3, 1, 1, NULL, datetime('now'), ?4, 'external_address')
                  ON CONFLICT(did, address) DO UPDATE SET
                     purpose = 'mail-signing', anchor_id = excluded.anchor_id,
-                    is_primary = 1, active = 1, revoked_at = NULL",
+                    is_primary = 1, active = 1, revoked_at = NULL,
+                    owner_host_id = excluded.owner_host_id,
+                    binding_kind = excluded.binding_kind",
                 params![
                     commit.mail_signing_did,
                     commit.email_address,
-                    commit.email_binding_anchor_id
+                    commit.email_binding_anchor_id,
+                    commit.host_id
                 ],
             )?;
 
@@ -5835,6 +6385,139 @@ impl Database {
         .await
     }
 
+    /// Frozen 04 HostSession owner-scoped pull: only current-generation owner memberships
+    /// are visible; cancelled/quarantined/legacy-ownerless rows are excluded.
+    pub async fn list_pending_for_owner_budgeted(
+        &self,
+        owner_host_id: &str,
+        limit: i64,
+        byte_budget: usize,
+    ) -> AppResult<Vec<PendingDeliveryRecord>> {
+        let owner = owner_host_id.to_string();
+        let lim = limit.clamp(1, 200);
+        let budget = byte_budget;
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.system_id, p.domain_addr, p.email, p.headers, p.payload,
+                        p.status, p.created_at
+                 FROM pending_deliveries p
+                 JOIN aimail_client_addresses a
+                   ON lower(a.address)=lower(p.email) AND a.system_id = p.system_id
+                 JOIN address_workspace_binding b
+                   ON b.email_address = lower(a.address)
+                 WHERE a.owner_host_id = ?1 AND b.owner_host_id = ?1
+                   AND p.owner_host_id = ?1
+                   AND p.status = 'pending' AND p.cancelled_at IS NULL
+                   AND p.mailbox_generation = a.mailbox_generation
+                   AND a.mailbox_generation = b.mailbox_generation
+                   AND b.mailbox_state = 'active' AND b.mailbox_reset_required = 0
+                   AND b.state = 'active' AND b.holder_host_id = a.host_id
+                   AND (b.valid_until IS NULL
+                        OR b.valid_until > strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                 ORDER BY p.id ASC LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![owner, lim])?;
+            let mut out: Vec<PendingDeliveryRecord> = Vec::new();
+            let mut used = 0usize;
+            while let Some(row) = rows.next()? {
+                let rec = PendingDeliveryRecord {
+                    id: row.get(0)?,
+                    system_id: row.get(1)?,
+                    domain_addr: row.get(2)?,
+                    email: row.get(3)?,
+                    headers: row.get(4)?,
+                    payload: row.get(5)?,
+                    status: row.get(6)?,
+                    created_at: row.get(7)?,
+                };
+                let size = rec.payload.len() + rec.headers.len();
+                if budget > 0 && !out.is_empty() && used + size > budget {
+                    break;
+                }
+                used += size;
+                out.push(rec);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn list_pending_for_owner(
+        &self,
+        owner_host_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<PendingDeliveryRecord>> {
+        let owner = owner_host_id.to_string();
+        let lim = limit.clamp(1, 200);
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.system_id, p.domain_addr, p.email, p.headers, p.payload,
+                        p.status, p.created_at
+                 FROM pending_deliveries p
+                 JOIN aimail_client_addresses a
+                   ON lower(a.address)=lower(p.email) AND a.system_id = p.system_id
+                 JOIN address_workspace_binding b
+                   ON b.email_address = lower(a.address)
+                 WHERE a.owner_host_id = ?1 AND b.owner_host_id = ?1
+                   AND p.owner_host_id = ?1
+                   AND p.status = 'pending' AND p.cancelled_at IS NULL
+                   AND p.mailbox_generation = a.mailbox_generation
+                   AND a.mailbox_generation = b.mailbox_generation
+                   AND b.mailbox_state = 'active' AND b.mailbox_reset_required = 0
+                   AND b.state = 'active' AND b.holder_host_id = a.host_id
+                 ORDER BY p.id ASC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![owner, lim], |r| {
+                    Ok(PendingDeliveryRecord {
+                        id: r.get(0)?,
+                        system_id: r.get(1)?,
+                        domain_addr: r.get(2)?,
+                        email: r.get(3)?,
+                        headers: r.get(4)?,
+                        payload: r.get(5)?,
+                        status: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn ack_pending_for_owner(
+        &self,
+        owner_host_id: &str,
+        ids: &[i64],
+    ) -> AppResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let owner = owner_host_id.to_string();
+        let id_list = ids.to_vec();
+        self.call(move |conn| {
+            let placeholders: Vec<String> =
+                (2..=id_list.len() + 1).map(|i| format!("?{}", i)).collect();
+            let sql = format!(
+                "DELETE FROM pending_deliveries
+                 WHERE id IN ({})
+                   AND owner_host_id = ?1
+                   AND status = 'pending' AND cancelled_at IS NULL",
+                placeholders.join(",")
+            );
+            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(owner)];
+            for id in id_list.iter() {
+                params.push(Box::new(*id));
+            }
+            let refs: Vec<&dyn rusqlite::types::ToSql> =
+                params.iter().map(|p| p.as_ref()).collect();
+            Ok(conn.execute(&sql, refs.as_slice())?)
+        })
+        .await
+    }
+
     /// AimailClientId-scoped ack: only rows whose address is owned by this
     /// AIMail Client instance can be deleted.
     pub async fn ack_pending_for_aimail_client(
@@ -6040,6 +6723,9 @@ mod tests {
         "is_shipped",
         "created_by",
         "created_at",
+        "owner_host_id",
+        "mailbox_generation",
+        "revoked_at",
     ];
 
     /// Column SET parity (not physical order): legacy databases gain the
@@ -6105,39 +6791,17 @@ mod tests {
             CREATE TABLE email_verifications (email TEXT PRIMARY KEY);
             CREATE TABLE mock_inbox (id INTEGER PRIMARY KEY);
             CREATE TABLE _schema_version (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
-            INSERT INTO _schema_version (id, version) VALUES (1, 1);",
+            INSERT INTO _schema_version (id, version) VALUES (1, 2);",
         );
         // Pre-seed a row in the fixture tables: dropping them is expected.
         seed.execute("INSERT INTO mock_inbox (id) VALUES (1)", [])
             .unwrap();
         drop(seed);
 
-        let db = Database::open(&path, 4, None).unwrap();
-        db.call(|conn| {
-            let tables = table_names(conn);
-            assert!(
-                !tables.contains(&"email_verifications".to_string()),
-                "legacy email_verifications must be dropped on upgrade"
-            );
-            assert!(
-                !tables.contains(&"mock_inbox".to_string()),
-                "legacy mock_inbox must be dropped on upgrade"
-            );
-            assert_advanced_aligned(conn);
-            // The applicant value must survive the RENAME COLUMN.
-            let kept: Option<String> = conn
-                .query_row(
-                    "SELECT applicant_email FROM activation_codes WHERE code_hash = 'h1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap();
-            assert_eq!(kept.as_deref(), Some("old-applicant@x.test"));
-            Ok(())
-        })
-        .await
-        .unwrap();
+        assert!(
+            Database::open(&path, 4, None).is_err(),
+            "frozen v2 is fresh-only and must reject a legacy schema shape"
+        );
     }
 
     #[tokio::test]
@@ -6159,25 +6823,14 @@ mod tests {
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
             );
             CREATE TABLE _schema_version (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
-            INSERT INTO _schema_version (id, version) VALUES (1, 1);",
+            INSERT INTO _schema_version (id, version) VALUES (1, 2);",
         );
         drop(_seed);
 
-        let db = Database::open(&path, 4, None).unwrap();
-        db.call(|conn| {
-            assert_advanced_aligned(conn);
-            let legacy: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM pragma_table_info('activation_codes') WHERE name = 'requester_email'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(legacy, 0, "requester_email must not be introduced");
-            Ok(())
-        })
-        .await
-        .unwrap();
+        assert!(
+            Database::open(&path, 4, None).is_err(),
+            "frozen v2 is fresh-only and must reject a legacy schema shape"
+        );
     }
 
     #[tokio::test]

@@ -156,7 +156,9 @@ pub async fn send_email_core(
     // ── 2.2 Address HostBinding (address Principal -> Host) action-entry gate ──
     // The workspace/membership gate above is the delivery authorization; the Address
     // HostBinding is the address Principal's Host-grounded authorization. Enable in production.
-    if state.config.host.require_address_host_binding {
+    if state.config.host.require_address_host_binding
+        && api_key.scheme != crate::core::authz::AuthScheme::HostSession
+    {
         let address_binding = env_factory
             .db
             .get_active_address_host_binding(api_key.email_address.as_str(), chrono::Utc::now())

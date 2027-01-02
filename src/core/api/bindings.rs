@@ -6,9 +6,12 @@
 
 use axum::{extract::State, http::StatusCode, Json};
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::core::api::address_host_binding::verify_address_host_binding_current;
 use crate::core::api::types::{ErrorResponse, HttpState};
+use crate::core::authz::AuthScheme;
+use crate::core::profile::ProfileRuntime;
 
 fn binding_error(
     status: StatusCode,
@@ -107,6 +110,89 @@ async fn require_binding_domain(
     )
     .await
     .map_err(|error| binding_error(StatusCode::FORBIDDEN, "domain_control_required", &error))
+}
+
+type ApiError = (StatusCode, Json<ErrorResponse>);
+
+fn profile_binding_error(error: crate::core::profile::types::ProfileError) -> ApiError {
+    (
+        error.status,
+        Json(ErrorResponse {
+            error: error.code,
+            detail: error.detail,
+        }),
+    )
+}
+
+struct DidAnchorContext {
+    subject_host: String,
+    current_issuer: Option<crate::core::profile::issuer::CurrentIssuer>,
+    profile: Option<Arc<ProfileRuntime>>,
+}
+
+async fn did_anchor_context(
+    state: &HttpState,
+    principal: &crate::core::authz::Principal,
+    address: &str,
+) -> Result<DidAnchorContext, ApiError> {
+    if principal.scheme == AuthScheme::HostSession {
+        let profile = state
+            .factories
+            .email
+            .env_factory
+            .profile_runtime()
+            .ok_or_else(|| {
+                binding_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway_authority_registry_unavailable",
+                    "Profile runtime is not configured",
+                )
+            })?;
+        let current = profile
+            .ensure_issuer_current()
+            .await
+            .map_err(profile_binding_error)?;
+        let subject_host = profile.address_holder_host_id().to_string();
+        if subject_host.is_empty() {
+            return Err(binding_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_issuer_unavailable",
+                "Gateway address-holder Host is not configured",
+            ));
+        }
+        return Ok(DidAnchorContext {
+            subject_host,
+            current_issuer: Some(current),
+            profile: Some(profile),
+        });
+    }
+    let Some(host_binding) = state
+        .factories
+        .email
+        .env_factory
+        .db
+        .get_active_address_host_binding(address, chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            binding_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &error.to_string(),
+            )
+        })?
+    else {
+        return Err(binding_error(
+            StatusCode::CONFLICT,
+            "address_host_binding_required",
+            "host-grounded Address anchors require an active AddressHostBinding",
+        ));
+    };
+    verify_address_host_binding_current(state, &host_binding).await?;
+    Ok(DidAnchorContext {
+        subject_host: host_binding.host_id,
+        current_issuer: None,
+        profile: None,
+    })
 }
 
 /// `POST /api/v1/did/bindings` — enroll a new DID for the authenticated address.
@@ -213,25 +299,16 @@ pub async fn enroll_did_binding(
             "M3 requires a chain_anchor source",
         ));
     };
-    let Some(host_binding) = db
-        .get_active_address_host_binding(&address, chrono::Utc::now())
-        .await
-        .map_err(|error| {
-            binding_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database_error",
-                &error.to_string(),
-            )
-        })?
-    else {
-        return Err(binding_error(
-            StatusCode::CONFLICT,
-            "address_host_binding_required",
-            "host-grounded Address anchors require an active AddressHostBinding",
-        ));
-    };
-    verify_address_host_binding_current(&state, &host_binding).await?;
-    let subject_host = host_binding.host_id;
+    let anchor_ctx = did_anchor_context(&state, &principal, &address).await?;
+    if let Some(current) = anchor_ctx.current_issuer.as_ref() {
+        let participant = client.participant_did();
+        if participant != current.key_did && participant != current.gateway_service_id {
+            return Err(profile_binding_error(
+                crate::core::profile::types::ProfileError::from_code("authority_key_retired"),
+            ));
+        }
+    }
+    let subject_host = anchor_ctx.subject_host.clone();
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(
         &did,
@@ -273,6 +350,34 @@ pub async fn enroll_did_binding(
                 &error.to_string(),
             )
         })?;
+    if let (Some(profile), Some(current)) = (
+        anchor_ctx.profile.as_ref(),
+        anchor_ctx.current_issuer.as_ref(),
+    ) {
+        let nonce = crate::core::profile::fresh_nonce64();
+        let record = profile
+            .reader
+            .anchor_attestation(&anchor_id, &nonce)
+            .await
+            .map_err(crate::core::api::external_bindings::anchor_read_api_error)?;
+        let active = chain_sdk::did_sdk::anchor::verify_anchor_active(&record, now_unix());
+        let expected_hash = aimail_protocol::anchor::payload_hash(&payload);
+        if record.anchor_id != anchor_id
+            || record.anchor_type != chain_sdk::AnchorType::EmailBinding
+            || record.payload_hash != expected_hash
+            || record.issuer_did != issuer
+            || record.subject_host.as_deref() != Some(subject_host.as_str())
+            || record.service_id.as_deref() != Some(current.gateway_service_id.as_str())
+            || active.is_err()
+        {
+            let _ = client.revoke_anchor(&anchor_id).await;
+            return Err(binding_error(
+                StatusCode::BAD_GATEWAY,
+                "binding_anchor_invalid",
+                "chain-owner signed EmailBinding anchor does not match the enrollment",
+            ));
+        }
+    }
     db.insert_did_binding(&did, &address, &purpose, &anchor_id)
         .await
         .map_err(|error| {
@@ -316,6 +421,26 @@ pub async fn enroll_did_binding(
                 &error.to_string(),
             )
         })?;
+    if let (Some(current), Some(vc_value)) = (
+        anchor_ctx.current_issuer.as_ref(),
+        email_binding_vc.as_ref(),
+    ) {
+        let vc: chain_sdk::did_sdk::VerifiableCredential = serde_json::from_value(vc_value.clone())
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "email_binding_vc_serialization_failed",
+                    &error.to_string(),
+                )
+            })?;
+        crate::core::api::external_bindings::verify_issued_email_binding_vc(
+            &vc,
+            &anchor_id,
+            &address,
+            &subject_host,
+            current,
+        )?;
+    }
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,
@@ -447,25 +572,16 @@ pub async fn renew_binding(
             "M3 requires a chain_anchor source",
         ));
     };
-    let Some(host_binding) = db
-        .get_active_address_host_binding(&address, chrono::Utc::now())
-        .await
-        .map_err(|error| {
-            binding_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database_error",
-                &error.to_string(),
-            )
-        })?
-    else {
-        return Err(binding_error(
-            StatusCode::CONFLICT,
-            "address_host_binding_required",
-            "host-grounded Address anchors require an active AddressHostBinding",
-        ));
-    };
-    verify_address_host_binding_current(&state, &host_binding).await?;
-    let subject_host = host_binding.host_id;
+    let anchor_ctx = did_anchor_context(&state, &principal, &address).await?;
+    if let Some(current) = anchor_ctx.current_issuer.as_ref() {
+        let participant = client.participant_did();
+        if participant != current.key_did && participant != current.gateway_service_id {
+            return Err(profile_binding_error(
+                crate::core::profile::types::ProfileError::from_code("authority_key_retired"),
+            ));
+        }
+    }
+    let subject_host = anchor_ctx.subject_host.clone();
     let issuer = client.participant_did().to_string();
     let payload = aimail_protocol::anchor::email_binding_preimage(
         &did,
@@ -506,6 +622,34 @@ pub async fn renew_binding(
                 &error.to_string(),
             )
         })?;
+    if let (Some(profile), Some(current)) = (
+        anchor_ctx.profile.as_ref(),
+        anchor_ctx.current_issuer.as_ref(),
+    ) {
+        let nonce = crate::core::profile::fresh_nonce64();
+        let record = profile
+            .reader
+            .anchor_attestation(&anchor_id, &nonce)
+            .await
+            .map_err(crate::core::api::external_bindings::anchor_read_api_error)?;
+        let active = chain_sdk::did_sdk::anchor::verify_anchor_active(&record, now_unix());
+        let expected_hash = aimail_protocol::anchor::payload_hash(&payload);
+        if record.anchor_id != anchor_id
+            || record.anchor_type != chain_sdk::AnchorType::EmailBinding
+            || record.payload_hash != expected_hash
+            || record.issuer_did != issuer
+            || record.subject_host.as_deref() != Some(subject_host.as_str())
+            || record.service_id.as_deref() != Some(current.gateway_service_id.as_str())
+            || active.is_err()
+        {
+            let _ = client.revoke_anchor(&anchor_id).await;
+            return Err(binding_error(
+                StatusCode::BAD_GATEWAY,
+                "binding_anchor_invalid",
+                "chain-owner signed EmailBinding anchor does not match the enrollment",
+            ));
+        }
+    }
     // A renewal replaces the active fact anchor. Invalidate the previous anchor
     // before switching the DB row so an old VC cannot outlive the binding it
     // replaces (AIMail R2 accepts any matching valid VC).
@@ -557,6 +701,26 @@ pub async fn renew_binding(
                 &error.to_string(),
             )
         })?;
+    if let (Some(current), Some(vc_value)) = (
+        anchor_ctx.current_issuer.as_ref(),
+        email_binding_vc.as_ref(),
+    ) {
+        let vc: chain_sdk::did_sdk::VerifiableCredential = serde_json::from_value(vc_value.clone())
+            .map_err(|error| {
+                binding_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "email_binding_vc_serialization_failed",
+                    &error.to_string(),
+                )
+            })?;
+        crate::core::api::external_bindings::verify_issued_email_binding_vc(
+            &vc,
+            &anchor_id,
+            &address,
+            &subject_host,
+            current,
+        )?;
+    }
     Ok(Json(serde_json::json!({
         "did": did,
         "address": address,

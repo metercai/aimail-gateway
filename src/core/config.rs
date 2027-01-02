@@ -43,6 +43,12 @@ pub struct Config {
     /// Phase 1 external-address binding. Disabled by default.
     #[serde(default)]
     pub external_bindings: ExternalBindingsConfig,
+    /// Frozen 04 Host lifecycle / retirement fence configuration.
+    #[serde(default)]
+    pub host_lifecycle: HostLifecycleConfig,
+    /// Frozen 04 Gateway address-authority configuration.
+    #[serde(default)]
+    pub gateway_address_authority: GatewayAddressAuthorityConfig,
 }
 
 /// How the Gateway Host main obtains its runtime.
@@ -99,6 +105,69 @@ pub struct M3Config {
 pub struct ExternalBindingsConfig {
     /// Expose the public external-binding flow.
     pub enabled: bool,
+}
+
+/// `[host_lifecycle]` — Host-only chain-owner currentness, retirement fence and cleanup.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct HostLifecycleConfig {
+    /// Chain-owner base URL. When empty, `[chain_anchor].endpoint` is used.
+    pub chain_owner_endpoint: String,
+    /// Pinned chain-owner HostProof attestation signer DIDs. Empty fails Profile paths closed.
+    pub chain_owner_attestation_signer_dids: Vec<String>,
+    /// Bounded chain-owner request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Periodic poll interval in seconds (1..=60 required for Profile use).
+    pub poll_interval_secs: u64,
+    /// Long-lived stream lifecycle revalidation interval (1..=15 required).
+    pub stream_revalidate_secs: u64,
+    /// Cleanup rescan interval in seconds.
+    pub cleanup_rescan_interval_secs: u64,
+    /// Default GatewayAddressEvidence lifetime in seconds (1..=300).
+    pub evidence_ttl_secs: u64,
+    /// Gateway address-holder HostID for internal mailboxes. Empty means the configured
+    /// Gateway process Host, when available.
+    pub address_holder_host_id: String,
+}
+
+impl Default for HostLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            chain_owner_endpoint: String::new(),
+            chain_owner_attestation_signer_dids: Vec::new(),
+            request_timeout_secs: 10,
+            poll_interval_secs: 15,
+            stream_revalidate_secs: 15,
+            cleanup_rescan_interval_secs: 60,
+            evidence_ttl_secs: 120,
+            address_holder_host_id: String::new(),
+        }
+    }
+}
+
+/// `[gateway_address_authority]` — Gateway ServiceIdentity issuer/AnchorProof trust roots.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct GatewayAddressAuthorityConfig {
+    /// Bare did:web Gateway ServiceID. Empty falls back to `[chain_anchor].service_id`.
+    pub gateway_service_id: String,
+    /// Exact ServiceIdentity issuer verification method. Empty means `<service_id>#issuer-mail`.
+    pub issuer_verification_method: String,
+    /// Exact configured non-empty issuer scope. Defaults to `mail`.
+    pub issuer_scope: String,
+    /// Separate pinned chain-owner AnchorProof roots. Never merged with HostProof roots.
+    pub chain_owner_anchor_proof_roots: Vec<String>,
+}
+
+impl Default for GatewayAddressAuthorityConfig {
+    fn default() -> Self {
+        Self {
+            gateway_service_id: String::new(),
+            issuer_verification_method: String::new(),
+            issuer_scope: "mail".into(),
+            chain_owner_anchor_proof_roots: Vec::new(),
+        }
+    }
 }
 
 /// Inbound DID result mode (M3.1/M3.1b).
@@ -735,6 +804,62 @@ impl Config {
             errors.push("http.max_requests_per_minute_per_ip must be > 0".to_string());
         }
 
+        // ── Profile 04 lifecycle and authority bounds ────────────
+        if self.host_lifecycle.request_timeout_secs == 0
+            || self.host_lifecycle.request_timeout_secs > 300
+        {
+            errors.push("host_lifecycle.request_timeout_secs must be in 1..=300".to_string());
+        }
+        if self.host_lifecycle.poll_interval_secs == 0
+            || self.host_lifecycle.poll_interval_secs > 60
+        {
+            errors.push("host_lifecycle.poll_interval_secs must be in 1..=60".to_string());
+        }
+        if self.host_lifecycle.stream_revalidate_secs == 0
+            || self.host_lifecycle.stream_revalidate_secs > 15
+        {
+            errors.push("host_lifecycle.stream_revalidate_secs must be in 1..=15".to_string());
+        }
+        if self.host_lifecycle.cleanup_rescan_interval_secs < 5
+            || self.host_lifecycle.cleanup_rescan_interval_secs > 300
+        {
+            errors
+                .push("host_lifecycle.cleanup_rescan_interval_secs must be in 5..=300".to_string());
+        }
+        if self.host_lifecycle.evidence_ttl_secs == 0 || self.host_lifecycle.evidence_ttl_secs > 300
+        {
+            errors.push("host_lifecycle.evidence_ttl_secs must be in 1..=300".to_string());
+        }
+        if !self.host_lifecycle.address_holder_host_id.trim().is_empty()
+            && !crate::core::client::valid_host_id(
+                self.host_lifecycle.address_holder_host_id.trim(),
+            )
+        {
+            errors.push("host_lifecycle.address_holder_host_id must be a valid HostID".to_string());
+        }
+        if !self
+            .gateway_address_authority
+            .gateway_service_id
+            .trim()
+            .is_empty()
+        {
+            if let Err(error) = chain_sdk::validate_service_id(
+                self.gateway_address_authority.gateway_service_id.trim(),
+            ) {
+                errors.push(format!(
+                    "gateway_address_authority.gateway_service_id must be a canonical bare did:web ServiceID: {error}"
+                ));
+            }
+        }
+        if self
+            .gateway_address_authority
+            .issuer_scope
+            .trim()
+            .is_empty()
+        {
+            errors.push("gateway_address_authority.issuer_scope must not be empty".to_string());
+        }
+
         // ── Admin bootstrap domains ──────────────────────────────
         let mut seen_domains = std::collections::HashSet::new();
         for (i, raw) in self.admin.domains.iter().enumerate() {
@@ -1361,5 +1486,32 @@ trust_roots_file = "/tmp/gateway-host-trust-roots.json"
             parsed.host.trust_roots_file,
             PathBuf::from("/tmp/gateway-host-trust-roots.json")
         );
+    }
+    #[test]
+    fn profile_lifecycle_config_bounds_fail_closed() {
+        let mut config = Config::default();
+        config.smtp.hostname = Some("gw.example.com".into());
+        config.validate().expect("Profile defaults are valid");
+
+        config.host_lifecycle.poll_interval_secs = 0;
+        config.host_lifecycle.stream_revalidate_secs = 16;
+        config.host_lifecycle.cleanup_rescan_interval_secs = 1;
+        config.host_lifecycle.evidence_ttl_secs = 301;
+        config.host_lifecycle.address_holder_host_id = "host_bad".into();
+        config.gateway_address_authority.gateway_service_id = "not-a-service-id".into();
+        let error = config
+            .validate()
+            .expect_err("out-of-range Profile settings must fail");
+        let text = error.to_string();
+        for expected in [
+            "poll_interval_secs",
+            "stream_revalidate_secs",
+            "cleanup_rescan_interval_secs",
+            "evidence_ttl_secs",
+            "address_holder_host_id",
+            "gateway_service_id",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
     }
 }

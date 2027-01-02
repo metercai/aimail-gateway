@@ -18,6 +18,7 @@ use crate::core::storage::ApiKeyRecord;
 pub enum AuthScheme {
     Hmac,
     Did,
+    HostSession,
 }
 
 /// Handler-facing authenticated identity.
@@ -65,6 +66,22 @@ impl Principal {
             scopes: vec!["agent".to_string()],
             category: "agent".to_string(),
             scheme: AuthScheme::Did,
+        }
+    }
+
+    /// Build the handler-compatible principal for a frozen 04 HostSession.
+    ///
+    /// The email address is the route's owner-address target; session scope/owner/membership
+    /// checks are enforced by the session middleware before this principal is attached.
+    pub fn host_session(system_id: String, target_address: String, scopes: Vec<String>) -> Self {
+        Self {
+            id: None,
+            system_id,
+            email_address: target_address,
+            key_prefix: "session".to_string(),
+            scopes,
+            category: "agent".to_string(),
+            scheme: AuthScheme::HostSession,
         }
     }
 }

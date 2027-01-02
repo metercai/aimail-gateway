@@ -13,7 +13,54 @@ use crate::core::scope::Scope;
 pub async fn whoami(
     key: crate::core::authz::Principal,
     State(state): State<HttpState>,
+    session: Option<
+        axum::extract::Extension<crate::core::profile::client_authority::SessionPrincipal>,
+    >,
 ) -> Response {
+    if let Some(axum::extract::Extension(session)) = session {
+        let Some(profile) = state.factories.email.env_factory.profile_runtime() else {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"gateway_authority_registry_unavailable"})),
+            )
+                .into_response();
+        };
+        let memberships = match profile.owner_memberships(&session.owner_host_id).await {
+            Ok(rows) => rows,
+            Err(error) => return error.into_response(),
+        };
+        let memberships: Vec<serde_json::Value> = memberships
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "address": row.address,
+                    "owner_host_id": row.owner_host_id,
+                    "mailbox_generation": row.mailbox_generation,
+                    "mailbox_state": row.mailbox_state,
+                })
+            })
+            .collect();
+        let body = Json(serde_json::json!({
+            "session_id": session.session_id,
+            "client_host_binding_id": session.client_host_binding_id,
+            "subject_did": session.subject_did,
+            "owner_host_id": session.owner_host_id,
+            "client_did": session.client_did,
+            "issuer": session.issuer,
+            "host_key_binding_hash": session.host_key_binding_hash,
+            "hia_id": session.hia_id,
+            "scopes": session.scopes,
+            "issued_at": session.issued_at,
+            "expires_at": session.expires_at,
+            "memberships": memberships,
+        }));
+        let mut resp = body.into_response();
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        return resp;
+    }
     let scope_name = key
         .scopes
         .first()

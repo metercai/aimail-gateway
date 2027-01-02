@@ -639,6 +639,19 @@ pub async fn activate_address_code_compat_handler(
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
+    if crate::core::api::profile_guard::profile_runtime(&state).is_some()
+        || crate::core::api::profile_guard::legacy_profile_route_closed()
+    {
+        return Err((
+            StatusCode::GONE,
+            Json(ErrorResponse {
+                error: "legacy_internal_address_flow_retired".to_string(),
+                detail: Some(
+                    "Profile mailboxes are Gateway-held and admin-provisioned".to_string(),
+                ),
+            }),
+        ));
+    }
     let code = body
         .get("code")
         .and_then(|v| v.as_str())
@@ -1279,6 +1292,19 @@ pub async fn release_workspace_binding_handler(
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
+    if crate::core::api::profile_guard::profile_runtime(&state).is_some()
+        || crate::core::api::profile_guard::legacy_profile_route_closed()
+    {
+        return Err((
+            StatusCode::GONE,
+            Json(ErrorResponse {
+                error: "legacy_internal_address_flow_retired".to_string(),
+                detail: Some(
+                    "Profile Host is not the Gateway mailbox holder; use admin reset".to_string(),
+                ),
+            }),
+        ));
+    }
     let email = body
         .get("email_address")
         .and_then(|v| v.as_str())

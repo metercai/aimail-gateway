@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chain_sdk::did_sdk::host::{
     issue_principal_host_binding, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
-    HostBindingState, HostExecutionProof, PrincipalHostBinding,
+    HostBindingState, HostExecutionProof, PrincipalHostBinding, HOST_BINDING_ACCEPT_PURPOSE,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -312,6 +313,53 @@ fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
+fn profile_api_error(error: crate::core::profile::types::ProfileError) -> ApiError {
+    (
+        error.status,
+        Json(ErrorResponse {
+            error: error.code,
+            detail: error.detail,
+        }),
+    )
+}
+
+async fn reject_profile_owned_address(
+    state: &HttpState,
+    principal: &Principal,
+    email: &str,
+) -> Result<(), ApiError> {
+    if principal.scheme == crate::core::authz::AuthScheme::HostSession {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "address_scope_internal_forbidden",
+            "Profile Host/internal address must not get a Profile-owned AddressHostBinding",
+        ));
+    }
+    if let Some(profile) = state.factories.email.env_factory.profile_runtime() {
+        if let Some(owner) = profile
+            .address_owner_host_id(email)
+            .await
+            .map_err(profile_api_error)?
+        {
+            if !owner.trim().is_empty() {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "address_scope_internal_forbidden",
+                    "Profile-owned internal addresses must not get a Profile-owned AddressHostBinding",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_authority_current(
+    state: &HttpState,
+    authority: &Arc<HostAuthority>,
+) -> Result<Option<crate::core::profile::issuer::CurrentIssuer>, ApiError> {
+    crate::core::api::external_bindings::ensure_external_authority_current(state, authority).await
+}
+
 /// `POST /api/v1/address-host-bindings/offer` — authenticated Address HostBinding claims offer.
 ///
 /// The Gateway derives issuer, subject, HostRef, validity and lifecycle state from current
@@ -330,6 +378,13 @@ pub async fn offer_address_host_binding(
             "Gateway Service issuer is unavailable",
         )
     })?;
+    reject_profile_owned_address(
+        &state,
+        &principal,
+        &normalize_email(&principal.email_address),
+    )
+    .await?;
+    let _current = ensure_authority_current(&state, &authority).await?;
     if !crate::core::client::valid_host_id(&request.host_id) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -388,6 +443,8 @@ pub async fn issue_address_host_binding(
         )
     })?;
     let email = normalize_email(&principal.email_address);
+    reject_profile_owned_address(&state, &principal, &email).await?;
+    let current = ensure_authority_current(&state, &authority).await?;
     let now = Utc::now();
     let address_binding = active_address_binding(&state, &email, now).await?;
     let claims = request.claims;
@@ -448,14 +505,35 @@ pub async fn issue_address_host_binding(
             "the AddressWorkspaceBinding validity changed; request a new Address HostBinding offer",
         ));
     }
-    let signer = authority.address_issuer().ok_or_else(|| {
-        api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "address_authority_unavailable",
-            "Gateway Service issuer is unavailable",
-        )
-    })?;
-    let signer: &dyn HostBindingAuthoritySigner = signer;
+    crate::core::api::external_bindings::consume_external_host_proof(
+        &state,
+        &request.host_acceptance.host_id,
+        &request.host_acceptance,
+        HOST_BINDING_ACCEPT_PURPOSE,
+    )
+    .await?;
+    let profile_runtime = state.factories.email.env_factory.profile_runtime();
+    let runtime_signer = match (&profile_runtime, &current) {
+        (Some(profile), Some(current)) => {
+            Some(crate::core::profile::RuntimeHostBindingSigner::new(
+                profile.clone(),
+                current.key_did.clone(),
+            ))
+        }
+        _ => None,
+    };
+    let legacy_signer = authority.address_issuer();
+    let signer: &dyn HostBindingAuthoritySigner = if let Some(signer) = runtime_signer.as_ref() {
+        signer
+    } else {
+        legacy_signer.ok_or_else(|| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "address_authority_unavailable",
+                "Gateway Service issuer is unavailable",
+            )
+        })?
+    };
     let binding = issue_principal_host_binding(
         authority.host_context(),
         signer,
@@ -596,16 +674,147 @@ pub async fn revoke_address_host_binding_admin(
     State(state): State<HttpState>,
     principal: Principal,
     Path(binding_hash): Path<String>,
+    body: Bytes,
 ) -> Result<Json<AddressHostBindingStatus>, ApiError> {
     require_scope_any(&principal, &["platform"])?;
     validate_binding_hash(&binding_hash)?;
-    let record = state
-        .factories
-        .email
-        .env_factory
-        .db
+    let profile = state.factories.email.env_factory.profile_runtime();
+    let require_reason =
+        profile.is_some() || crate::core::api::profile_guard::legacy_profile_route_closed();
+    let reason = if body.is_empty() {
+        None
+    } else {
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "request body must be JSON",
+            )
+        })?;
+        value
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(ToString::to_string)
+    };
+    if require_reason && reason.is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "reason is required for Profile Host provisioning revocations",
+        ));
+    }
+    if reason.as_ref().is_some_and(|reason| reason.len() > 512) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "reason is too long",
+        ));
+    }
+    let db = &state.factories.email.env_factory.db;
+    let existing = db
+        .get_address_host_binding(&binding_hash)
+        .await
+        .map_err(map_storage_error)?;
+    let mut revoked_anchor: Option<String> = None;
+    if let Some(record) = existing.as_ref() {
+        if record.state != "revoked" {
+            if let Ok(Some(external)) = db.get_external_address_binding(&record.email_address).await
+            {
+                if external.state == "active" && external.address_host_binding_hash == binding_hash
+                {
+                    if let Some(profile) = profile.as_ref() {
+                        // Profile 04: revocation is only accepted after the chain-owner returns
+                        // a signed attestation showing the anchor revoked or expired. A bare
+                        // transport success is not a revocation proof.
+                        profile
+                            .revoke_anchor_confirmed(&external.email_binding_anchor_id)
+                            .await
+                            .map_err(|error| {
+                                api_error(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "anchor_revoke_unavailable",
+                                    format!(
+                                        "EmailBinding anchor revocation was not confirmed: {}",
+                                        error.detail.unwrap_or(error.code)
+                                    ),
+                                )
+                            })?;
+                    } else {
+                        let client = state.anchor_client.as_ref().ok_or_else(|| {
+                            api_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "anchor_revoke_unavailable",
+                                "anchor source unavailable for EmailBinding anchor revocation",
+                            )
+                        })?;
+                        match client
+                            .revoke_anchor(&external.email_binding_anchor_id)
+                            .await
+                        {
+                            Ok(())
+                            | Err(chain_sdk::ChainSdkError::AnchorRevoked(_))
+                            | Err(chain_sdk::ChainSdkError::AnchorExpired(_)) => {}
+                            Err(error) => {
+                                return Err(api_error(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "anchor_revoke_unavailable",
+                                    format!(
+                                        "EmailBinding anchor revocation was not confirmed: {error}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    revoked_anchor = Some(external.email_binding_anchor_id.clone());
+                    let anchor = external.email_binding_anchor_id.clone();
+                    let now = chrono::Utc::now().timestamp();
+                    let _ = db
+                        .call_tx(move |tx| {
+                            tx.execute(
+                                "UPDATE email_binding_references
+                                 SET state = 'revoked', revoked_at = COALESCE(revoked_at, ?2),
+                                     updated_at = ?2
+                                 WHERE anchor_id = ?1",
+                                rusqlite::params![anchor, now],
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+    let record = db
         .revoke_address_host_binding(&binding_hash)
         .await
         .map_err(map_storage_error)?;
+    let audit_host = record.host_id.clone();
+    let actor = principal
+        .id
+        .map(|id| format!("api-key:{id}"))
+        .unwrap_or_else(|| principal.email_address.clone());
+    let reason = reason.unwrap_or_default();
+    let binding_id = binding_hash.clone();
+    let now = chrono::Utc::now().timestamp();
+    db.call_tx(move |tx| {
+        crate::core::profile::host_lifecycle::audit_tx(
+            tx,
+            &audit_host,
+            "admin_address_host_binding_revoke",
+            "admin",
+            &actor,
+            Some(serde_json::json!({
+                "binding_hash": binding_id,
+                "reason": reason,
+                "revoked_anchor": revoked_anchor,
+            })),
+            now,
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(map_storage_error)?;
     Ok(Json(address_host_binding_status(record)?))
 }

@@ -134,6 +134,12 @@ impl AddressIssuerAuthority {
         &self.service_identity.service_id
     }
 
+    /// Gateway ServiceIdentity bound to this address-authority signer.
+    #[must_use]
+    pub fn service_identity(&self) -> Arc<ServiceIdentity> {
+        self.service_identity.clone()
+    }
+
     /// Issuer `did:key` used in HostBinding claims and the authority proof.
     #[must_use]
     pub fn issuer_did(&self) -> &str {
@@ -285,6 +291,14 @@ impl HostAuthority {
     #[must_use]
     pub fn address_issuer(&self) -> Option<&AddressIssuerAuthority> {
         self.address_issuer.as_ref()
+    }
+
+    /// Gateway ServiceIdentity, when the process has an address-authority configuration.
+    #[must_use]
+    pub fn service_identity(&self) -> Option<Arc<ServiceIdentity>> {
+        self.address_issuer
+            .as_ref()
+            .map(|issuer| issuer.service_identity())
     }
 
     /// Install the chain-owner-validated ServiceSigner into this Gateway's address authority.

@@ -419,6 +419,11 @@ pub async fn process_email_webhook(
                         {
                             notifier.notify_aimail_client(&asid);
                         }
+                        if let Some(profile) = env_factory.profile_runtime() {
+                            if let Ok(Some(owner)) = profile.address_owner_host_id(addr).await {
+                                notifier.notify_owner_host(&owner);
+                            }
+                        }
                         // Mark endpoint success so check_all_endpoints_completed
                         // passes for mixed pull+webhook scenarios.
                         if let Err(e) = email_factory

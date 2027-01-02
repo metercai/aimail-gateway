@@ -38,6 +38,16 @@ use crate::core::api::host_identity::{
     register_host_identity_anchor,
 };
 use crate::core::api::monitor::health_check;
+use crate::core::api::profile_admin::{
+    get_admin_client_binding, get_admin_host_session, get_host_cleanup, get_host_retirement,
+    get_mailbox_status, poll_host_retirements, provision_mailbox, push_host_retirement_attestation,
+    rescan_host_cleanup, reset_mailbox, retry_host_cleanup, revoke_admin_client_binding,
+    revoke_admin_host_session,
+};
+use crate::core::api::profile_host::{
+    issue_address_evidence, issue_client_host_binding, issue_host_session, refresh_host_session,
+    revoke_client_host_binding, revoke_host_session,
+};
 use crate::core::api::send::send_email;
 use crate::core::api::types::*;
 use crate::core::api::types::{SSE_HEARTBEAT_SECS, SSE_MAX_LIFE_SECS};
@@ -226,6 +236,59 @@ pub fn create_router(
         .route("/api/v1/admin/probe-webhook", post(probe_webhook))
         // Admin: check if domain exists globally (integrate.sh domain uniqueness)
         .route("/api/v1/admin/domains/check", get(check_domain_exists))
+        // Frozen 04 admin retirement/cleanup, client-binding/session and mailbox routes.
+        .route(
+            "/api/v1/admin/host-retirements/poll",
+            post(poll_host_retirements),
+        )
+        .route(
+            "/api/v1/admin/host-retirements/attestation",
+            post(push_host_retirement_attestation),
+        )
+        .route(
+            "/api/v1/admin/host-retirements/cleanup/rescan",
+            post(rescan_host_cleanup),
+        )
+        .route(
+            "/api/v1/admin/host-retirements/:host_id",
+            get(get_host_retirement),
+        )
+        .route(
+            "/api/v1/admin/host-retirements/:host_id/cleanup",
+            get(get_host_cleanup),
+        )
+        .route(
+            "/api/v1/admin/host-retirements/:host_id/cleanup/retry",
+            post(retry_host_cleanup),
+        )
+        .route(
+            "/api/v1/admin/client-host-bindings/:binding_id",
+            get(get_admin_client_binding),
+        )
+        .route(
+            "/api/v1/admin/client-host-bindings/:binding_id/revoke",
+            post(revoke_admin_client_binding),
+        )
+        .route(
+            "/api/v1/admin/host-sessions/:session_id",
+            get(get_admin_host_session),
+        )
+        .route(
+            "/api/v1/admin/host-sessions/:session_id/revoke",
+            post(revoke_admin_host_session),
+        )
+        .route(
+            "/api/v1/admin/internal-addresses/:address/mailbox",
+            get(get_mailbox_status),
+        )
+        .route(
+            "/api/v1/admin/internal-addresses/:address/provision",
+            post(provision_mailbox),
+        )
+        .route(
+            "/api/v1/admin/internal-addresses/:address/mailbox-reset",
+            post(reset_mailbox),
+        )
         .with_state(state.clone())
         .route_layer(axum::middleware::from_fn(move |req, next| {
             let ef = api_env_factory.clone();
@@ -303,6 +366,25 @@ pub fn create_router(
             "/api/v1/agent-setup",
             get(crate::core::api::agent_setup::agent_setup_index),
         )
+        // Frozen 04 HOST/SESSION routes are mounted outside the legacy API-key middleware.
+        .route(
+            "/api/v1/client-host-bindings",
+            post(issue_client_host_binding),
+        )
+        .route(
+            "/api/v1/client-host-bindings/:binding_id/revoke",
+            post(revoke_client_host_binding),
+        )
+        .route("/api/v1/host-sessions", post(issue_host_session))
+        .route(
+            "/api/v1/host-sessions/:session_id/refresh",
+            post(refresh_host_session),
+        )
+        .route(
+            "/api/v1/host-sessions/:session_id/revoke",
+            post(revoke_host_session),
+        )
+        .route("/api/v1/address-evidence", post(issue_address_evidence))
         .with_state(state.clone());
 
     let router = router_hook.mount(base_router);
@@ -341,6 +423,9 @@ pub fn create_router(
     let guard = crate::core::http_guard::HttpGuard::from_config(&state.config.http);
     router
         .merge(board_routes)
+        .layer(axum::middleware::from_fn(
+            crate::core::api::route_manifest::manifest_guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             guard,
             crate::core::http_guard::http_guard_middleware,
@@ -366,6 +451,22 @@ async fn rotate_own_key(
             }),
         ));
     };
+    if let Some(profile) = crate::core::api::profile_guard::profile_runtime(&state) {
+        if profile
+            .api_key_owner_host_id(key_id)
+            .await
+            .map_err(crate::core::api::profile_guard::map_profile_error)?
+            .is_some()
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "legacy_api_key_forbidden".to_string(),
+                    detail: Some("Profile clients have no API keys".to_string()),
+                }),
+            ));
+        }
+    }
     match state
         .factories
         .email
@@ -3607,10 +3708,25 @@ fn workspace_binding_refusal(error: &str, detail: String) -> (StatusCode, Json<E
 
 async fn aimail_client_stream(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
+    client: Option<axum::extract::Extension<ClientPrincipal>>,
+    session: Option<
+        axum::extract::Extension<crate::core::profile::client_authority::SessionPrincipal>,
+    >,
     headers: axum::http::HeaderMap,
     client_id: ClientId,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
+    if let Some(axum::extract::Extension(session)) = session {
+        return sse_response_owner(state, session, client_id.0).await;
+    }
+    let axum::extract::Extension(principal) = client.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "client_identity_required".to_string(),
+                detail: None,
+            }),
+        )
+    })?;
     let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
     enforce_workspace_binding(db, &aimail_client_id, &headers).await?;
@@ -3628,11 +3744,49 @@ async fn aimail_client_stream(
 
 async fn list_aimail_client_pending(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
+    client: Option<axum::extract::Extension<ClientPrincipal>>,
+    session: Option<
+        axum::extract::Extension<crate::core::profile::client_authority::SessionPrincipal>,
+    >,
     headers: axum::http::HeaderMap,
     client_id: ClientId,
     Json(req): Json<PendingPollRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if let Some(axum::extract::Extension(session)) = session {
+        let db = &state.factories.email.env_factory.db;
+        let slot_key = aimail_client_slot_id(&format!("owner:{}", session.owner_host_id));
+        if !state.delivery_slot.try_acquire(
+            slot_key,
+            &session.session_id,
+            std::time::Duration::from_secs(SLOT_POLL_LEASE_SECS),
+        ) {
+            return Err(occupied_error(
+                "another client holds this owner mailbox; retry later".to_string(),
+            ));
+        }
+        let records = db
+            .list_pending_for_owner(&session.owner_host_id, req.limit)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "Database error".to_string(),
+                        detail: Some(e.to_string()),
+                    }),
+                )
+            })?;
+        return Ok(Json(group_pending_batches(&records)));
+    }
+    let axum::extract::Extension(principal) = client.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "client_identity_required".to_string(),
+                detail: None,
+            }),
+        )
+    })?;
     let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
     enforce_workspace_binding(db, &aimail_client_id, &headers).await?;
@@ -3674,7 +3828,10 @@ async fn list_aimail_client_pending(
 
 async fn ack_aimail_client_pending(
     state: axum::extract::State<HttpState>,
-    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
+    client: Option<axum::extract::Extension<ClientPrincipal>>,
+    session: Option<
+        axum::extract::Extension<crate::core::profile::client_authority::SessionPrincipal>,
+    >,
     headers: axum::http::HeaderMap,
     Json(req): Json<AckRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
@@ -3687,6 +3844,31 @@ async fn ack_aimail_client_pending(
             }),
         ));
     }
+    if let Some(axum::extract::Extension(session)) = session {
+        let db = &state.factories.email.env_factory.db;
+        let count = db
+            .ack_pending_for_owner(&session.owner_host_id, &req.ids)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "Database error".to_string(),
+                        detail: Some(e.to_string()),
+                    }),
+                )
+            })?;
+        return Ok(Json(serde_json::json!({ "acked": count })));
+    }
+    let axum::extract::Extension(principal) = client.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "client_identity_required".to_string(),
+                detail: None,
+            }),
+        )
+    })?;
     let aimail_client_id = principal.client_id;
     let db = &state.factories.email.env_factory.db;
     enforce_workspace_binding(db, &aimail_client_id, &headers).await?;
@@ -3749,6 +3931,17 @@ async fn rebind_aimail_client(
     uri: axum::http::Uri,
     Json(req): Json<ClientRebindRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if crate::core::api::profile_guard::profile_runtime(&state).is_some()
+        || crate::core::api::profile_guard::legacy_profile_route_closed()
+    {
+        return Err((
+            StatusCode::GONE,
+            Json(ErrorResponse {
+                error: "legacy_client_rebind_retired".to_string(),
+                detail: Some("use ClientHostBinding revoke/issue with the same owner".to_string()),
+            }),
+        ));
+    }
     let old = principal.client_id;
     if req.old_client_id.trim() != old {
         return Err((
@@ -4016,6 +4209,17 @@ async fn admin_rebind_aimail_client(
     api_key: crate::core::authz::Principal,
     Json(req): Json<AdminClientRebindRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if crate::core::api::profile_guard::profile_runtime(&state).is_some()
+        || crate::core::api::profile_guard::legacy_profile_route_closed()
+    {
+        return Err((
+            StatusCode::GONE,
+            Json(ErrorResponse {
+                error: "legacy_client_rebind_retired".to_string(),
+                detail: Some("use ClientHostBinding revoke/issue with the same owner".to_string()),
+            }),
+        ));
+    }
     if !is_platform_admin_scope(&api_key) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -4265,11 +4469,71 @@ struct ClientLeaveRequest {
 /// Client-signed member removal. Does not delete address DIDs, anchors or API keys.
 async fn leave_aimail_client(
     axum::extract::State(state): axum::extract::State<HttpState>,
-    axum::extract::Extension(principal): axum::extract::Extension<ClientPrincipal>,
+    client: Option<axum::extract::Extension<ClientPrincipal>>,
+    session: Option<
+        axum::extract::Extension<crate::core::profile::client_authority::SessionPrincipal>,
+    >,
     Json(req): Json<ClientLeaveRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let address = req.address.trim().to_lowercase();
     let system_id = req.system_id.trim().to_string();
+    if let Some(axum::extract::Extension(session)) = session {
+        if !address.contains('@') {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid_request".to_string(),
+                    detail: None,
+                }),
+            ));
+        }
+        let Some(profile) = state.factories.email.env_factory.profile_runtime() else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "gateway_authority_registry_unavailable".to_string(),
+                    detail: None,
+                }),
+            ));
+        };
+        let removed = profile
+            .leave_owner_membership(&session.owner_host_id, &address)
+            .await
+            .map_err(|error| {
+                (
+                    error.status,
+                    Json(ErrorResponse {
+                        error: error.code,
+                        detail: error.detail,
+                    }),
+                )
+            })?;
+        if !removed {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "member_not_found".to_string(),
+                    detail: None,
+                }),
+            ));
+        }
+        return Ok(Json(serde_json::json!({
+            "status": "left",
+            "aimail_client_id": format!("profile-owner:{}", session.owner_host_id),
+            "owner_host_id": session.owner_host_id,
+            "address": address,
+            "system_id": system_id,
+        })));
+    }
+    let axum::extract::Extension(principal) = client.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "client_identity_required".to_string(),
+                detail: None,
+            }),
+        )
+    })?;
     if !address.contains('@') || system_id.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -4346,6 +4610,22 @@ async fn admin_remove_aimail_client_member(
                 detail: Some("member removal requires a platform API key".to_string()),
             }),
         ));
+    }
+    if let Some(profile) = crate::core::api::profile_guard::profile_runtime(&state) {
+        if profile
+            .address_owner_host_id(&req.address)
+            .await
+            .map_err(crate::core::api::profile_guard::map_profile_error)?
+            .is_some()
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "owner_bound_requires_host_session".to_string(),
+                    detail: Some("owner-bound membership requires HostSession leave or Host retirement cleanup".to_string()),
+                }),
+            ));
+        }
     }
     let Some(client_id) = crate::core::client::canonical_client_id(&req.aimail_client_id) else {
         return Err((
@@ -4687,6 +4967,254 @@ async fn sse_stream_step(mut st: SseStreamState) -> Option<(SseItem, SseStreamSt
     }
 }
 
+// ── Frozen 04 HostSession owner-scoped SSE stream ───────────────────────
+
+struct ProfileSseStreamState {
+    db: std::sync::Arc<crate::core::storage::Database>,
+    profile: std::sync::Arc<crate::core::profile::ProfileRuntime>,
+    session: crate::core::profile::client_authority::SessionPrincipal,
+    nkey: NotifyKey,
+    req: PendingPollRequest,
+    watermark: i64,
+    since: u64,
+    heartbeat: std::time::Duration,
+    life: std::time::Duration,
+    started: tokio::time::Instant,
+    queue: std::collections::VecDeque<crate::core::storage::PendingDeliveryRecord>,
+    snapshot_bytes: usize,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    owner_memberships: Vec<(String, i64)>,
+    guard: SlotGuard,
+}
+
+async fn profile_sse_authorized(st: &ProfileSseStreamState) -> bool {
+    if st
+        .profile
+        .get_fence(&st.session.owner_host_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return false;
+    }
+    if st
+        .profile
+        .revalidate_session_principal(&st.session)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(rows) = st
+        .profile
+        .owner_memberships(&st.session.owner_host_id)
+        .await
+    else {
+        return false;
+    };
+    let current: Vec<(String, i64)> = rows
+        .into_iter()
+        .map(|m| (m.address, m.mailbox_generation))
+        .collect();
+    if current != st.owner_memberships {
+        tracing::info!(
+            operation = "stream_closed",
+            reason = "owner_membership_changed",
+            owner_host_id = %st.session.owner_host_id,
+            "long-lived HostSession stream closed after membership/generation change"
+        );
+        return false;
+    }
+    true
+}
+
+async fn profile_sse_stream_step(
+    mut st: ProfileSseStreamState,
+) -> Option<(SseItem, ProfileSseStreamState)> {
+    let notifier = PendingNotifier::global();
+    if !st.queue.is_empty() {
+        if !profile_sse_authorized(&st).await {
+            return None;
+        }
+        let batch = drain_frame_batch(&mut st.queue, st.snapshot_bytes);
+        if !batch.is_empty() {
+            st.watermark = batch.iter().map(|r| r.id).max().unwrap_or(st.watermark);
+            return Some((sse_mail_frame(&group_pending_batches(&batch)), st));
+        }
+    }
+    loop {
+        if st.started.elapsed() >= st.life {
+            st.guard.release_on_rotation();
+            return None;
+        }
+        let outcome = notifier.wait_since(&st.nkey, st.since, st.heartbeat).await;
+        st.since = notifier.snapshot(&st.nkey);
+        if matches!(outcome, WaitOutcome::Timeout) {
+            if !profile_sse_authorized(&st).await {
+                return None;
+            }
+            return Some((Ok(": ping\n\n".to_string()), st));
+        }
+        if let Ok(records) = st
+            .db
+            .list_pending_for_owner_budgeted(
+                &st.session.owner_host_id,
+                st.req.limit,
+                st.snapshot_bytes,
+            )
+            .await
+        {
+            for rec in records {
+                if rec.id > st.watermark {
+                    st.queue.push_back(rec);
+                }
+            }
+            if !st.queue.is_empty() {
+                if !profile_sse_authorized(&st).await {
+                    return None;
+                }
+                let batch = drain_frame_batch(&mut st.queue, st.snapshot_bytes);
+                st.watermark = batch.iter().map(|r| r.id).max().unwrap_or(st.watermark);
+                return Some((sse_mail_frame(&group_pending_batches(&batch)), st));
+            }
+        }
+    }
+}
+
+fn profile_sse_error(
+    error: crate::core::profile::types::ProfileError,
+) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        error.status,
+        Json(ErrorResponse {
+            error: error.code,
+            detail: error.detail,
+        }),
+    )
+}
+
+async fn sse_response_owner(
+    state: axum::extract::State<HttpState>,
+    session: crate::core::profile::client_authority::SessionPrincipal,
+    client_id: String,
+) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
+    let Some(profile) = state.factories.email.env_factory.profile_runtime() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "gateway_authority_registry_unavailable".to_string(),
+                detail: Some("Profile runtime is not configured".to_string()),
+            }),
+        ));
+    };
+    let owner_host_id = session.owner_host_id.clone();
+    let permit = try_take_sse_slot(&state)?;
+    let slot_key = aimail_client_slot_id(&format!("owner:{owner_host_id}"));
+    if !state.delivery_slot.try_acquire(
+        slot_key,
+        &session.session_id,
+        std::time::Duration::from_secs(SLOT_STREAM_LEASE_SECS),
+    ) {
+        let holder = state
+            .delivery_slot
+            .holder_id(slot_key)
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" (client {h})"))
+            .unwrap_or_default();
+        return Err(occupied_error(format!(
+            "another client holds this mailbox for this owner{holder}; retry later"
+        )));
+    }
+    let db = &state.factories.email.env_factory.db;
+    let notifier = PendingNotifier::global();
+    let req = PendingPollRequest {
+        limit: default_limit(),
+    };
+    let initial = db
+        .list_pending_for_owner_budgeted(
+            &owner_host_id,
+            req.limit,
+            state.config.http.connect_snapshot_bytes,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    let owner_memberships = profile
+        .owner_memberships(&owner_host_id)
+        .await
+        .map_err(profile_sse_error)?
+        .into_iter()
+        .map(|m| (m.address, m.mailbox_generation))
+        .collect();
+    let nkey = NotifyKey::OwnerHost(owner_host_id.clone());
+    let since = notifier.snapshot(&nkey);
+    let st = ProfileSseStreamState {
+        db: db.clone(),
+        profile,
+        session,
+        nkey,
+        req,
+        watermark: 0,
+        since,
+        heartbeat: std::time::Duration::from_secs(SSE_HEARTBEAT_SECS),
+        life: std::time::Duration::from_secs(SSE_MAX_LIFE_SECS),
+        started: tokio::time::Instant::now(),
+        queue: initial.into_iter().collect(),
+        snapshot_bytes: state.config.http.connect_snapshot_bytes,
+        _permit: Some(permit),
+        owner_memberships,
+        guard: SlotGuard::new(state.delivery_slot.clone(), slot_key, &client_id),
+    };
+    tracing::info!(
+        operation = "stream_opened",
+        owner_host_id = %owner_host_id,
+        session_id = %st.session.session_id,
+        queued = st.queue.len(),
+        "HostSession SSE stream opened"
+    );
+    let stream = unfold(st, |st| async move {
+        let item = profile_sse_stream_step(st).await;
+        match &item {
+            Some((Ok(frame), _)) if frame.starts_with(": ping") => {
+                tracing::debug!(operation = "stream_ping", "heartbeat");
+            }
+            Some((Ok(frame), _)) => {
+                tracing::debug!(
+                    operation = "stream_frame",
+                    bytes = frame.len(),
+                    "mail frame emitted"
+                );
+            }
+            _ => {}
+        }
+        item
+    });
+    let resp = Response::builder()
+        .header(CONTENT_TYPE, "text/event-stream")
+        .header(CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .header(CONNECTION, "keep-alive")
+        .body(Body::from_stream(stream));
+    match resp {
+        Ok(r) => Ok(r),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "stream build failed".to_string(),
+                detail: None,
+            }),
+        )),
+    }
+}
+
 /// Build the SSE response for the given caller. `heartbeat`/`life` are
 /// parameters so tests can inject short periods; the public handler passes
 /// the contract constants.
@@ -4699,7 +5227,7 @@ async fn retired_pull_scope() -> (StatusCode, Json<ErrorResponse>) {
     (
         StatusCode::GONE,
         Json(ErrorResponse {
-            error: "pull_scope_retired".to_string(),
+            error: "retired_pull_scope".to_string(),
             detail: Some(
                 "the per-address / system-scope pull endpoints were retired: pull via \
                  POST /api/v1/aimail-client/pending (stream/ack siblings) with an agent-scope key \
@@ -5097,7 +5625,7 @@ mod tests {
     async fn retired_pull_scopes_answer_410_with_the_new_transport() {
         let (code, body) = super::retired_pull_scope().await;
         assert_eq!(code, axum::http::StatusCode::GONE);
-        assert_eq!(body.0.error, "pull_scope_retired");
+        assert_eq!(body.0.error, "retired_pull_scope");
         assert!(
             body.0
                 .detail
@@ -5211,9 +5739,10 @@ mod tests {
         let req = super::PendingPollRequest { limit: 20 };
         let listed = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-agg".to_string(),
-            }),
+            })),
+            None,
             headers.clone(),
             super::ClientId("agg-p".to_string()),
             axum::Json(req),
@@ -5231,9 +5760,10 @@ mod tests {
             .collect();
         let _acked = super::ack_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-agg".to_string(),
-            }),
+            })),
+            None,
             headers,
             axum::Json(super::AckRequest { ids }),
         )
@@ -5286,9 +5816,10 @@ mod tests {
         let headers = anchor_header(&[("b@x.com", digest_b.as_str())]);
         let listed = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-multi".to_string(),
-            }),
+            })),
+            None,
             headers.clone(),
             super::ClientId("multi-p".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -5312,9 +5843,10 @@ mod tests {
 
         let acked = super::ack_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-multi".to_string(),
-            }),
+            })),
+            None,
             headers.clone(),
             axum::Json(super::AckRequest { ids }),
         )
@@ -5363,9 +5895,10 @@ mod tests {
 
         let _ = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-agg".to_string(),
-            }),
+            })),
+            None,
             headers.clone(),
             super::ClientId("poll-a".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -5375,9 +5908,10 @@ mod tests {
 
         let err = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-agg".to_string(),
-            }),
+            })),
+            None,
             headers.clone(),
             super::ClientId("poll-b".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -5388,9 +5922,10 @@ mod tests {
 
         let _ = super::list_aimail_client_pending(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: "as-agg".to_string(),
-            }),
+            })),
+            None,
             headers,
             super::ClientId("poll-a".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -5604,9 +6139,10 @@ mod tests {
             .unwrap();
         let left = super::leave_aimail_client(
             State(state.clone()),
-            Extension(super::ClientPrincipal {
+            Some(Extension(super::ClientPrincipal {
                 client_id: owner.to_string(),
-            }),
+            })),
+            None,
             axum::Json(super::ClientLeaveRequest {
                 address: "a@x.com".to_string(),
                 system_id: "sys1".to_string(),
@@ -7079,9 +7615,10 @@ mod tests {
         assert!(db.list_emails(50).await.unwrap().is_empty());
         let _ = super::list_aimail_client_pending(
             axum::extract::State(state.clone()),
-            axum::extract::Extension(super::ClientPrincipal {
+            Some(axum::extract::Extension(super::ClientPrincipal {
                 client_id: "client-w".to_string(),
-            }),
+            })),
+            None,
             anchor_header(&[(email, digest.as_str())]),
             super::ClientId("first-pull".to_string()),
             axum::Json(super::PendingPollRequest { limit: 20 }),
@@ -9305,5 +9842,105 @@ mod workspace_binding_enforcement_tests {
         assert_eq!(after.binding_hash, before.binding_hash);
         assert_eq!(after.host_id, before.host_id);
         assert_eq!(after.email_address, before.email_address);
+    }
+    fn fill_manifest_pattern(pattern: &str) -> String {
+        pattern
+            .split('/')
+            .map(|seg| {
+                if seg.starts_with('{') && seg.ends_with('}') {
+                    "x"
+                } else {
+                    seg
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    #[tokio::test]
+    async fn every_manifest_path_is_mounted() {
+        let (_db, state, _rx, dir) = probe_fixture("manifest-mounted").await;
+        let router = probe_router(&state).merge(
+            crate::core::api::activation::base_activation_router(state.clone()),
+        );
+        let mut paths = std::collections::BTreeSet::new();
+        for spec in crate::core::api::route_manifest::ROUTES {
+            paths.insert(spec.pattern);
+        }
+        for pattern in paths {
+            let path = fill_manifest_pattern(pattern);
+            let request = axum::http::Request::builder()
+                .method("PATCH")
+                .uri(&path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(router.clone(), request)
+                .await
+                .unwrap();
+            assert_ne!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "manifest path is not mounted: {pattern}"
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn new_manifest_methods_are_mounted() {
+        let (_db, state, _rx, dir) = probe_fixture("manifest-new-methods").await;
+        let router = probe_router(&state);
+        for spec in crate::core::api::route_manifest::ROUTES {
+            let is_new = spec.pattern.contains("client-host-bindings")
+                || spec.pattern.contains("host-sessions")
+                || spec.pattern.contains("address-evidence")
+                || spec.pattern.contains("host-retirements")
+                || spec.pattern.contains("internal-addresses");
+            if !is_new {
+                continue;
+            }
+            let request = axum::http::Request::builder()
+                .method(spec.method)
+                .uri(fill_manifest_pattern(spec.pattern))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(router.clone(), request)
+                .await
+                .unwrap();
+            assert!(
+                response.status() != StatusCode::NOT_FOUND
+                    && response.status() != StatusCode::METHOD_NOT_ALLOWED,
+                "new frozen route is not mounted: {} {} ({})",
+                spec.method,
+                spec.pattern,
+                response.status()
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unlisted_hook_route_is_default_denied_before_legacy_auth() {
+        struct LeakHook;
+        impl crate::core::strategy::RouterHook for LeakHook {
+            fn mount(&self, router: axum::Router) -> axum::Router {
+                router.route(
+                    "/api/v1/unlisted-route-for-test",
+                    axum::routing::get(|| async { "leak" }),
+                )
+            }
+        }
+        let (_db, state, _rx, dir) = probe_fixture("manifest-unlisted").await;
+        let hook: Arc<dyn crate::core::strategy::RouterHook> = Arc::new(LeakHook);
+        let router = super::create_router(state, hook, None, None, None, None);
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/unlisted-route-for-test")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(router, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

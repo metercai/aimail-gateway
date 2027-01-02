@@ -434,12 +434,183 @@ fn validate_host_proof(
 /// The read uses a fresh nonce and verifies the chain-owner attestation against
 /// the Gateway's pinned AnchorProof trust roots. Missing trust roots, an
 /// unavailable chain-owner or an unverifiable/mismatched status fails closed.
+pub(crate) fn profile_api_error(error: crate::core::profile::types::ProfileError) -> ApiError {
+    (
+        error.status,
+        Json(ErrorResponse {
+            error: error.code,
+            detail: error.detail,
+        }),
+    )
+}
+
+pub(crate) async fn ensure_external_authority_current(
+    state: &HttpState,
+    authority: &Arc<HostAuthority>,
+) -> Result<Option<crate::core::profile::issuer::CurrentIssuer>, ApiError> {
+    let Some(profile) = state.factories.email.env_factory.profile_runtime() else {
+        if cfg!(test) {
+            return Ok(None);
+        }
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_authority_registry_unavailable",
+            "Profile runtime/pinned trust roots are not configured",
+        ));
+    };
+    let current = profile
+        .reconcile_gateway_issuer_rotation()
+        .await
+        .map_err(profile_api_error)?;
+    if authority.address_issuer_did() != Some(current.key_did.as_str()) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "authority_key_retired",
+            "Address authority issuer is not the current registered Gateway service_issuer",
+        ));
+    }
+    Ok(Some(current))
+}
+
+pub(crate) async fn consume_external_host_proof(
+    state: &HttpState,
+    host_id: &str,
+    proof: &HostExecutionProof,
+    purpose: &str,
+) -> Result<(), ApiError> {
+    let Some(profile) = state.factories.email.env_factory.profile_runtime() else {
+        if cfg!(test) {
+            return Ok(());
+        }
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_authority_registry_unavailable",
+            "Profile runtime is not configured",
+        ));
+    };
+    profile
+        .consume_host_proof_nonce(host_id, &proof.nonce, purpose)
+        .await
+        .map_err(profile_api_error)
+}
+
+pub(crate) fn anchor_read_api_error(
+    error: crate::core::profile::chain::ChainReadError,
+) -> ApiError {
+    match error {
+        crate::core::profile::chain::ChainReadError::Invalid(message) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "anchor_attestation_invalid",
+            message,
+        ),
+        crate::core::profile::chain::ChainReadError::RootsUnavailable(message) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chain_owner_anchor_proof_roots_unavailable",
+            message,
+        ),
+        other => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "anchor_attestation_unavailable",
+            other.to_string(),
+        ),
+    }
+}
+
+pub(crate) fn verify_issued_email_binding_vc(
+    vc: &chain_sdk::did_sdk::VerifiableCredential,
+    anchor_id: &str,
+    email: &str,
+    subject_host: &str,
+    current: &crate::core::profile::issuer::CurrentIssuer,
+) -> Result<(), ApiError> {
+    let proof = vc.proof.as_ref().ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_GATEWAY,
+            "email_binding_vc_unavailable",
+            "VC has no proof",
+        )
+    })?;
+    let issuer_ok = vc.issuer == current.key_did
+        || (vc.issuer == current.gateway_service_id
+            && proof.verification_method == current.verification_method
+            && vc.issuer.starts_with("did:web:"));
+    if !issuer_ok {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "authority_key_retired",
+            "EmailBindingVC issuer is not the current Gateway service_issuer",
+        ));
+    }
+    let public = did_sdk::keyvault_core::crypto::decode_did_key_pubkey(&current.key_did).map_err(
+        |error| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_issuer_unavailable",
+                error.to_string(),
+            )
+        },
+    )?;
+    did_sdk::service_v2::verify_vc_issuer_signature(vc, &public).map_err(|error| {
+        api_error(
+            StatusCode::BAD_GATEWAY,
+            "email_binding_vc_failed",
+            error.to_string(),
+        )
+    })?;
+    let subject = vc.credential_subject.as_object().ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_GATEWAY,
+            "email_binding_vc_unavailable",
+            "VC credentialSubject is not an object",
+        )
+    })?;
+    let anchor = vc
+        .credential_status
+        .as_ref()
+        .and_then(|status| status.get("anchorId"))
+        .and_then(serde_json::Value::as_str);
+    if anchor != Some(anchor_id)
+        || subject.get("email").and_then(serde_json::Value::as_str) != Some(email)
+        || subject
+            .get("subject_host")
+            .and_then(serde_json::Value::as_str)
+            != Some(subject_host)
+        || subject.get("profile").and_then(serde_json::Value::as_str)
+            != Some(chain_sdk::did_sdk::EMAIL_BINDING_VC_PROFILE)
+    {
+        return Err(api_error(
+            StatusCode::BAD_GATEWAY,
+            "email_binding_vc_unavailable",
+            "EmailBindingVC fields do not match the external binding",
+        ));
+    }
+    Ok(())
+}
+
 async fn require_current_external_host_identity(
     state: &HttpState,
     host_ref: &HostRef,
     host_key_binding: &HostKeyBinding,
     now: u64,
 ) -> Result<(), ApiError> {
+    if let Some(profile) = state.factories.email.env_factory.profile_runtime() {
+        crate::core::profile::client_authority::ensure_host_current_for_hkb(
+            &profile,
+            &host_ref.host_id,
+            &host_ref.host_key_binding_hash,
+        )
+        .await
+        .map_err(profile_api_error)?;
+        return Ok(());
+    }
+    if !cfg!(test) {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "host_lifecycle_unavailable",
+            "Host lifecycle runtime/pinned trust roots are not configured",
+        ));
+    }
+    // cfg(test)-only legacy fixture path. Production Profile hosts always use the runtime above.
     let client = anchor_source(state)?;
     let trust_roots = client.anchor_proof_roots();
     if trust_roots.is_empty() {
@@ -769,11 +940,24 @@ pub async fn create_external_binding_application(
                 .map(|record| record.binding_hash.as_str())
                 != Some(bound.address_host_binding_hash.as_str())
             {
-                return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "renew_binding_stale",
-                    "the active AddressHostBinding no longer matches the stored external binding",
-                ));
+                let old_binding = db
+                    .get_address_host_binding(&bound.address_host_binding_hash)
+                    .await
+                    .map_err(db_error)?;
+                let rotation_rebind = old_binding.as_ref().is_some_and(|record| {
+                    record.host_id == bound.host_id
+                        && record
+                            .email_address
+                            .eq_ignore_ascii_case(&bound.email_address)
+                        && record.state == "revoked"
+                });
+                if !rotation_rebind {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "renew_binding_stale",
+                        "the active AddressHostBinding no longer matches the stored external binding",
+                    ));
+                }
             }
         }
         _ => unreachable!("operation was validated"),
@@ -911,6 +1095,7 @@ async fn enqueue_binding_email(
     application_id: &str,
     operation: &str,
     secret: &str,
+    owner_host_id: &str,
 ) -> Result<String, ApiError> {
     let from = state.config.system_sender();
     let recipients = serde_json::json!({"to": [email], "cc": []}).to_string();
@@ -943,6 +1128,16 @@ async fn enqueue_binding_email(
             Some(&headers),
             state.config.retry.max_attempts as i32,
         )
+        .await
+        .map_err(|error| {
+            api_error(
+                StatusCode::BAD_GATEWAY,
+                "external_binding_mail_queue_failed",
+                error.to_string(),
+            )
+        })?;
+    let db = &state.factories.email.env_factory.db;
+    db.set_email_owner_host(&id, owner_host_id, 1)
         .await
         .map_err(|error| {
             api_error(
@@ -1014,9 +1209,6 @@ pub async fn confirm_external_binding_application(
         payload.as_bytes(),
         now,
     )?;
-    require_current_external_host_identity(&state, &proof_host, &request.host_key_binding, now)
-        .await?;
-
     let existing_external = db
         .get_external_address_binding(&application.email_address)
         .await
@@ -1065,11 +1257,26 @@ pub async fn confirm_external_binding_application(
                 .map(|record| record.binding_hash.as_str())
                 != Some(bound.address_host_binding_hash.as_str())
             {
-                return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "renew_binding_stale",
-                    "the active AddressHostBinding no longer matches the stored external binding",
-                ));
+                // Rotation-aware same-Host reissue: the old AddressHostBinding is retained as
+                // historical/revoked, while the external address binding stays active.
+                let old_binding = db
+                    .get_address_host_binding(&bound.address_host_binding_hash)
+                    .await
+                    .map_err(db_error)?;
+                let rotation_rebind = old_binding.as_ref().is_some_and(|record| {
+                    record.host_id == proof_host.host_id
+                        && record
+                            .email_address
+                            .eq_ignore_ascii_case(&application.email_address)
+                        && record.state == "revoked"
+                });
+                if !rotation_rebind {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "renew_binding_stale",
+                        "the active AddressHostBinding no longer matches the stored external binding",
+                    ));
+                }
             }
         }
         _ => {
@@ -1080,6 +1287,16 @@ pub async fn confirm_external_binding_application(
             ))
         }
     }
+    require_current_external_host_identity(&state, &proof_host, &request.host_key_binding, now)
+        .await?;
+    let _current_issuer = ensure_external_authority_current(&state, &authority).await?;
+    consume_external_host_proof(
+        &state,
+        &proof_host.host_id,
+        &request.host_execution_proof,
+        EXTERNAL_APPLICATION_CONFIRM_PURPOSE,
+    )
+    .await?;
     let issuer = authority
         .address_issuer_did()
         .ok_or_else(|| {
@@ -1177,6 +1394,7 @@ pub async fn confirm_external_binding_application(
         &application.application_id,
         &application.operation,
         &secret,
+        &proof_host.host_id,
     )
     .await
     {
@@ -1386,15 +1604,43 @@ pub async fn confirm_external_binding(
         now,
     )
     .await?;
-
-    let signer = authority.address_issuer().ok_or_else(|| {
-        api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "address_authority_unavailable",
-            "Gateway Service issuer is unavailable",
-        )
-    })?;
-    let signer: &dyn HostBindingAuthoritySigner = signer;
+    let profile_runtime = state.factories.email.env_factory.profile_runtime();
+    let current_issuer = ensure_external_authority_current(&state, &authority).await?;
+    consume_external_host_proof(
+        &state,
+        &request.host_ref.host_id,
+        &request.host_execution_proof,
+        EXTERNAL_FINALIZE_PURPOSE,
+    )
+    .await?;
+    consume_external_host_proof(
+        &state,
+        &request.host_ref.host_id,
+        &request.host_acceptance,
+        HOST_BINDING_ACCEPT_PURPOSE,
+    )
+    .await?;
+    let runtime_signer = match (&profile_runtime, &current_issuer) {
+        (Some(profile), Some(current)) => {
+            Some(crate::core::profile::RuntimeHostBindingSigner::new(
+                profile.clone(),
+                current.key_did.clone(),
+            ))
+        }
+        _ => None,
+    };
+    let legacy_signer = authority.address_issuer();
+    let signer: &dyn HostBindingAuthoritySigner = if let Some(signer) = runtime_signer.as_ref() {
+        signer
+    } else {
+        legacy_signer.ok_or_else(|| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "address_authority_unavailable",
+                "Gateway Service issuer is unavailable",
+            )
+        })?
+    };
     let binding = issue_principal_host_binding(
         authority.host_context(),
         signer,
@@ -1421,6 +1667,17 @@ pub async fn confirm_external_binding(
 
     let email_binding_valid_until = now.saturating_add(EXTERNAL_BINDING_TTL_SECS);
     let email_binding_issuer = client.participant_did().to_string();
+    if let Some(current) = current_issuer.as_ref() {
+        if email_binding_issuer != current.key_did
+            && email_binding_issuer != current.gateway_service_id
+        {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "authority_key_retired",
+                "EmailBinding anchor/VC issuer is not the current Gateway service_issuer",
+            ));
+        }
+    }
     let preimage = crate::core::did::email_binding_preimage(
         &request.mail_signing_did,
         &email,
@@ -1460,6 +1717,31 @@ pub async fn confirm_external_binding(
                 error.to_string(),
             )
         })?;
+    if let (Some(profile), Some(current)) = (profile_runtime.as_ref(), current_issuer.as_ref()) {
+        let anchor_nonce = crate::core::profile::fresh_nonce64();
+        let record = profile
+            .reader
+            .anchor_attestation(&anchor_id, &anchor_nonce)
+            .await
+            .map_err(anchor_read_api_error)?;
+        let now_anchor = chain_sdk::did_sdk::anchor::verify_anchor_active(&record, now);
+        if record.anchor_id != anchor_id
+            || record.anchor_type != AnchorType::EmailBinding
+            || record.payload_hash != payload_hash
+            || record.issuer_did != email_binding_issuer
+            || record.subject_host.as_deref() != Some(request.host_ref.host_id.as_str())
+            || record.service_id.as_deref() != Some(current.gateway_service_id.as_str())
+            || now_anchor.is_err()
+        {
+            let _ = revoke_email_binding_anchor(client.as_ref(), &anchor_id).await;
+            return Err(api_error(
+                StatusCode::BAD_GATEWAY,
+                "email_binding_anchor_invalid",
+                "chain-owner signed EmailBinding anchor does not match the issued binding",
+            ));
+        }
+    }
+
     let email_binding_vc = match client
         .issue_email_binding_vc(
             &request.mail_signing_did,
@@ -1499,6 +1781,18 @@ pub async fn confirm_external_binding(
             "email_binding_vc_anchor_mismatch",
             "EmailBindingVC credentialStatus.anchorId must equal the new EmailBinding anchor",
         ));
+    }
+    if let Some(current) = current_issuer.as_ref() {
+        if let Err(error) = verify_issued_email_binding_vc(
+            &email_binding_vc,
+            &anchor_id,
+            &email,
+            &request.host_ref.host_id,
+            current,
+        ) {
+            let _ = revoke_email_binding_anchor(client.as_ref(), &anchor_id).await;
+            return Err(error);
+        }
     }
     let email_binding_vc_json = serde_json::to_string(&email_binding_vc).map_err(|error| {
         api_error(
@@ -1708,6 +2002,13 @@ pub async fn unbind_external_binding(
         &request.host_ref,
         &request.host_key_binding,
         now,
+    )
+    .await?;
+    consume_external_host_proof(
+        &state,
+        &request.host_ref.host_id,
+        &request.host_execution_proof,
+        EXTERNAL_UNBIND_PURPOSE,
     )
     .await?;
 

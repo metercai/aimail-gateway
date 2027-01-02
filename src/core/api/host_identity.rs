@@ -141,6 +141,12 @@ pub async fn register_host_identity_anchor(
     Json(anchor): Json<HostIdentityAnchor>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     let host_id = anchor.claim.host_key_binding.host_id.as_str();
+    crate::core::api::profile_guard::reject_profile_host_legacy_route(
+        &state,
+        host_id,
+        "legacy_profile_host_route_retired",
+    )
+    .await?;
     if !crate::core::client::valid_host_id(host_id) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -209,6 +215,12 @@ pub async fn get_host_identity_status(
                 "nonce is required",
             )
         })?;
+    crate::core::api::profile_guard::reject_profile_host_legacy_route(
+        &state,
+        &host_id,
+        "legacy_host_currentness_retired",
+    )
+    .await?;
     let Some(client) = state.anchor_client.as_ref() else {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,

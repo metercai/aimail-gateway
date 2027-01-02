@@ -53,6 +53,8 @@ pub enum NotifyKey {
     /// woken by mail addressed to its non-representative members, which is why it used to poll on
     /// the heartbeat clock instead of being pushed to.
     AimailClient(String),
+    /// Frozen 04 HostSession owner-host streams: one key per owner Host (current membership set).
+    OwnerHost(String),
 }
 
 struct PendingSlot {
@@ -130,6 +132,14 @@ impl PendingNotifier {
     /// Call AFTER the insert commits, once per delivered mail.
     pub fn notify_aimail_client(&self, aimail_client_id: &str) {
         let key = NotifyKey::AimailClient(aimail_client_id.to_string());
+        let slot = self.slot(&key);
+        slot.gen.fetch_add(1, Ordering::SeqCst);
+        slot.notify.notify_waiters();
+    }
+
+    /// Wake every waiter on one owner Host (HostSession streams).
+    pub fn notify_owner_host(&self, owner_host_id: &str) {
+        let key = NotifyKey::OwnerHost(owner_host_id.to_string());
         let slot = self.slot(&key);
         slot.gen.fetch_add(1, Ordering::SeqCst);
         slot.notify.notify_waiters();

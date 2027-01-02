@@ -5,7 +5,7 @@ use axum::{
     extract::Request,
     http::StatusCode,
     middleware::Next,
-    response::{Json, Response},
+    response::{IntoResponse, Json, Response},
 };
 use futures_util::StreamExt;
 
@@ -13,9 +13,12 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::api::route_manifest::{pc_spec, PcTarget};
 use crate::core::api::types::ErrorResponse;
 use crate::core::authz::{Credential, Principal};
 use crate::core::factory::EnvFactory;
+use crate::core::profile::client_authority::HOST_SESSION_HEADER;
+use crate::core::profile::types::ProfileError;
 use crate::core::scope::Scope;
 use crate::core::storage::ApiKeyRecord;
 
@@ -194,6 +197,9 @@ pub async fn auth_layer(
     next: Next,
     caps: BodyCaps,
 ) -> Response {
+    if req.headers().contains_key(HOST_SESSION_HEADER) {
+        return session_auth_layer(env_factory, req, next, caps).await;
+    }
     if req.uri().path().starts_with("/api/v1/aimail-client/") {
         return client_auth_layer(env_factory, req, next, caps).await;
     }
@@ -381,6 +387,19 @@ pub async fn auth_layer(
         );
     }
 
+    if let Err(error) = legacy_pc_owner_check(
+        &env_factory,
+        &method,
+        &path,
+        Some(&record.email_address),
+        Some(record.id),
+        LegacyPcKind::ApiKey,
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
     // D9: replay check (optional, `[api] replay_protection`). The nonce key
     // binds identity + timestamp + method + path — the full replay surface of
     // the signature base (method is included because it is part of the signed
@@ -457,6 +476,19 @@ async fn did_auth_layer(
         Ok(value) => value,
         Err(error) => return unauthorized(error.code()),
     };
+    if let Err(error) = legacy_pc_owner_check(
+        &env_factory,
+        &method,
+        &path,
+        Some(&verified.address),
+        None,
+        LegacyPcKind::Did,
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
     match env_factory
         .db
         .consume_did_nonce(&verified.did, &verified.nonce, now, 600_000)
@@ -615,6 +647,30 @@ async fn client_auth_layer(
     );
     if !crate::core::client::verify_client_signature(&client_id, &input, &signature) {
         return unauthorized("client_signature_invalid");
+    }
+    if let Some(profile) = env_factory.profile_runtime() {
+        let has_owner_address = match owner_address_query(&path) {
+            Ok(value) => value.is_some(),
+            Err(_) => return unauthorized("legacy_client_auth_retired"),
+        };
+        let owner_bound = match profile.client_has_owner_bound_membership(&client_id).await {
+            Ok(value) => value,
+            Err(_) => return unauthorized("Authentication error"),
+        };
+        if has_owner_address || owner_bound {
+            let body = serde_json::to_string(&ErrorResponse {
+                error: "legacy_client_auth_retired".into(),
+                detail: Some(
+                    "Client-Id/ClientSig credentials cannot access Profile-owned mailboxes".into(),
+                ),
+            })
+            .unwrap_or_default();
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+        }
     }
     match env_factory
         .db
@@ -1000,6 +1056,243 @@ pub fn sha256_hex(input: &str) -> String {
 /// Falls back to the input unchanged if no '@' is present.
 pub fn domain_from_email(address: &str) -> &str {
     address.split('@').nth(1).unwrap_or(address)
+}
+
+// ── Frozen 04 HostSession/owner middleware ────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum LegacyPcKind {
+    ApiKey,
+    Did,
+}
+
+fn owner_address_query(path_and_query: &str) -> Result<Option<String>, ProfileError> {
+    let url = reqwest::Url::parse(&format!("http://gateway.local{path_and_query}"))
+        .map_err(|_| ProfileError::from_code("invalid_request"))?;
+    let mut values: Vec<String> = Vec::new();
+    for (key, value) in url.query_pairs() {
+        if key == "owner_address" {
+            values.push(value.into_owned());
+        }
+    }
+    if values.len() > 1 {
+        return Err(ProfileError::from_code("invalid_request")
+            .with_detail("owner_address must appear exactly once"));
+    }
+    Ok(values.pop())
+}
+
+fn path_only(path_and_query: &str) -> &str {
+    path_and_query.split('?').next().unwrap_or(path_and_query)
+}
+
+fn profile_error_response(error: ProfileError) -> Response {
+    error.into_response()
+}
+
+async fn session_auth_layer(
+    env_factory: EnvFactory,
+    req: Request,
+    next: Next,
+    caps: BodyCaps,
+) -> Response {
+    let method = req.method().to_string();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let path = path_only(&path_and_query).to_string();
+    let Some(profile) = env_factory.profile_runtime() else {
+        return profile_error_response(
+            ProfileError::from_code("gateway_authority_registry_unavailable")
+                .with_detail("Profile runtime is not configured"),
+        );
+    };
+    let Some(spec) = pc_spec(&method, &path) else {
+        return profile_error_response(
+            ProfileError::from_code("invalid_request")
+                .with_detail("HostSession is not an authorized credential for this route"),
+        );
+    };
+    let cap = caps.for_path(&path);
+    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(frame) = stream.next().await {
+        match frame {
+            Ok(chunk) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() > cap as usize {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(ErrorResponse {
+                            error: "payload_too_large".into(),
+                            detail: Some("request body exceeds route cap".into()),
+                        }),
+                    )
+                        .into_response();
+                }
+            }
+            Err(_) => {
+                return profile_error_response(ProfileError::from_code("invalid_request"));
+            }
+        }
+    }
+    let session = match profile
+        .authenticate_session_request(&headers, &method, &path_and_query, &buf)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return profile_error_response(error),
+    };
+    if let Some(scope) = spec.scope {
+        if !crate::core::profile::client_authority::client_scope_allows(&session.scopes, scope) {
+            return profile_error_response(
+                ProfileError::from_code("host_session_scope_denied")
+                    .with_detail(format!("required scope: {scope}")),
+            );
+        }
+    }
+    let membership = match resolve_session_target(
+        &profile,
+        spec.target,
+        &path,
+        &path_and_query,
+        &buf,
+        &session.owner_host_id,
+    )
+    .await
+    {
+        Ok(membership) => membership,
+        Err(error) => return profile_error_response(error),
+    };
+    let mut scopes = vec!["agent".to_string()];
+    scopes.extend(session.scopes.iter().cloned());
+    let principal = if let Some(membership) = &membership {
+        Principal::host_session(
+            membership.system_id.clone(),
+            membership.address.clone(),
+            scopes,
+        )
+    } else {
+        Principal::host_session(String::new(), String::new(), scopes)
+    };
+    let mut req = Request::from_parts(parts, Body::from(buf));
+    req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(session);
+    next.run(req).await
+}
+
+async fn resolve_session_target(
+    profile: &std::sync::Arc<crate::core::profile::ProfileRuntime>,
+    target: PcTarget,
+    _path: &str,
+    path_and_query: &str,
+    body: &[u8],
+    owner_host_id: &str,
+) -> Result<Option<crate::core::profile::client_authority::OwnerMembership>, ProfileError> {
+    let owner_address = owner_address_query(path_and_query)?;
+    if target != PcTarget::OwnerAddressQuery && owner_address.is_some() {
+        return Err(ProfileError::from_code("invalid_request")
+            .with_detail("owner_address is not allowed on this route"));
+    }
+    match target {
+        PcTarget::None | PcTarget::OwnerMembership => Ok(None),
+        PcTarget::OwnerAddressQuery => {
+            let address = owner_address.ok_or_else(|| {
+                ProfileError::from_code("invalid_request").with_detail("owner_address is required")
+            })?;
+            profile
+                .owner_membership(&address, owner_host_id)
+                .await
+                .map(Some)
+        }
+        PcTarget::SenderBody => {
+            let value: serde_json::Value = serde_json::from_slice(body)
+                .map_err(|_| ProfileError::from_code("invalid_request"))?;
+            let sender = value
+                .get("sender")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ProfileError::from_code("invalid_request")
+                        .with_detail("sender is required for HostSession send")
+                })?;
+            match profile.owner_membership(sender, owner_host_id).await {
+                Ok(membership) => Ok(Some(membership)),
+                Err(error) if error.code == "host_owner_mismatch" => {
+                    let (base, _persona) = crate::core::email::utils::strip_persona(sender);
+                    if base.eq_ignore_ascii_case(sender) {
+                        Err(error)
+                    } else {
+                        profile
+                            .owner_membership(&base, owner_host_id)
+                            .await
+                            .map(Some)
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        PcTarget::AddressBody => {
+            let value: serde_json::Value = serde_json::from_slice(body)
+                .map_err(|_| ProfileError::from_code("invalid_request"))?;
+            let address = value
+                .get("address")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ProfileError::from_code("invalid_request").with_detail("address is required")
+                })?;
+            profile
+                .owner_membership(address, owner_host_id)
+                .await
+                .map(Some)
+        }
+    }
+}
+
+async fn legacy_pc_owner_check(
+    env_factory: &EnvFactory,
+    method: &str,
+    path_and_query: &str,
+    email: Option<&str>,
+    api_key_id: Option<i64>,
+    kind: LegacyPcKind,
+) -> Result<(), ProfileError> {
+    let Some(profile) = env_factory.profile_runtime() else {
+        return Ok(());
+    };
+    let path = path_only(path_and_query);
+    if pc_spec(method, path).is_none() {
+        return Ok(());
+    }
+    let owner_address = owner_address_query(path_and_query)?;
+    if owner_address.is_some() {
+        return Err(ProfileError::from_code("invalid_request")
+            .with_detail("legacy ownerless service-account mode does not accept owner_address"));
+    }
+    let forbidden = match kind {
+        LegacyPcKind::ApiKey => "legacy_api_key_forbidden",
+        LegacyPcKind::Did => "legacy_client_auth_forbidden",
+    };
+    if let Some(id) = api_key_id {
+        if profile.api_key_owner_host_id(id).await?.is_some() {
+            return Err(ProfileError::from_code(forbidden));
+        }
+    }
+    if let Some(email) = email {
+        if let Some(owner) = profile.address_owner_host_id(email).await? {
+            if !owner.trim().is_empty() {
+                return Err(ProfileError::from_code(forbidden));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

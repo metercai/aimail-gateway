@@ -173,12 +173,17 @@ impl Server {
             Arc::new(aimail_base::base::strategy::BaseSystemStore);
 
         let dns_resolver = aimail_base::core::server::create_dns_resolver(&config)?;
-        let anchor_client = aimail_base::core::anchor::from_config(
+        let anchor_client = aimail_base::core::anchor::from_config_with_anchor_roots(
             &config.chain_anchor,
             service_verification_method.as_deref(),
             host_authority
                 .as_ref()
                 .map(|authority| authority.host_context()),
+            Some(
+                &config
+                    .gateway_address_authority
+                    .chain_owner_anchor_proof_roots,
+            ),
         )
         .await?;
         if let (Some(authority), Some(client)) = (&host_authority, &anchor_client) {
@@ -202,6 +207,44 @@ impl Server {
                 authority.install_verified_service_signer(registry, resolver, trust_roots)?;
             }
         }
+        // Frozen 04 Profile runtime: build only from explicit trust configuration and the
+        // configured Gateway ServiceIdentity. Missing roots leave the runtime absent; Profile
+        // routes then fail closed while non-Profile operator routes remain available.
+        let profile_runtime = if let (Some(authority), Some(client)) =
+            (host_authority.as_ref(), anchor_client.as_ref())
+        {
+            match authority.service_identity() {
+                Some(identity) => match aimail_base::core::profile::ProfileRuntime::from_config(
+                    &config,
+                    (*db_arc).clone(),
+                    identity,
+                    Some(authority.clone()),
+                    Some(client.clone()),
+                ) {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) => {
+                        tracing::warn!(
+                            operation = "profile_runtime_unavailable",
+                            error = %error,
+                            "Profile Host lifecycle runtime is not configured; Profile routes will fail closed"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(runtime) = &profile_runtime {
+            if let Err(error) = runtime.poll_owned_hosts().await {
+                tracing::warn!(
+                    operation = "profile_startup_reconcile_failed",
+                    error = %error,
+                    "startup Host lifecycle reconciliation did not complete"
+                );
+            }
+        }
         let mut factories =
             aimail_base::core::email::factory::MailFactories::new_with_signature_auth(
                 db_arc.clone(),
@@ -211,6 +254,12 @@ impl Server {
                 config.api.replay_protection,
                 config.webhook.allow_private_targets,
             );
+        if let Some(runtime) = &profile_runtime {
+            factories = factories.with_profile_runtime(runtime.clone());
+        }
+        if let Some(client) = &anchor_client {
+            factories = factories.with_anchor_client(client.clone());
+        }
         if let Some(client) = &anchor_client {
             factories = factories.with_anchor_client(client.clone());
         }
@@ -277,7 +326,16 @@ impl Server {
         let router = router.merge(aimail_base::core::api::activation::base_activation_router(
             http_state_for_activation,
         ));
+        let router = router.layer(axum::middleware::from_fn(
+            aimail_base::core::api::route_manifest::manifest_guard,
+        ));
 
+        let profile_worker = profile_runtime.clone().map(|runtime| {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                runtime.run_background(cancel).await;
+            })
+        });
         let retry_handle = aimail_base::core::server::spawn_retry_worker(
             &http_state_for_worker,
             trigger_rx,
@@ -321,6 +379,15 @@ impl Server {
             cleanup_handle,
         )
         .await;
+
+        if let Some(handle) = profile_worker {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                .await
+                .is_err()
+            {
+                tracing::warn!(operation = "profile_worker_shutdown_timeout");
+            }
+        }
 
         // D5: final flush — the HTTP server is fully down (wait_for_services
         // awaited it), so no new notes can arrive while this writes; every

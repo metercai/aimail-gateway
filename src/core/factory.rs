@@ -38,6 +38,8 @@ pub struct EnvFactory {
     m3_fresh_install: bool,
     /// Gateway process Host authority, when this process runs a Host main/context.
     host_authority: Option<Arc<crate::core::host_authority::HostAuthority>>,
+    /// Frozen 04 Profile Host lifecycle/issuer runtime, when configured.
+    profile_runtime: Option<Arc<crate::core::profile::ProfileRuntime>>,
 }
 
 impl EnvFactory {
@@ -231,6 +233,7 @@ impl EnvFactory {
             anchor_client: None,
             m3_fresh_install: false,
             host_authority: None,
+            profile_runtime: None,
         }
     }
 
@@ -278,6 +281,16 @@ impl EnvFactory {
         authority: Arc<crate::core::host_authority::HostAuthority>,
     ) {
         self.host_authority = Some(authority);
+    }
+
+    /// Attach the frozen 04 Profile runtime (server wiring).
+    pub fn set_profile_runtime(&mut self, runtime: Arc<crate::core::profile::ProfileRuntime>) {
+        self.profile_runtime = Some(runtime);
+    }
+
+    /// Frozen 04 Profile runtime, when configured.
+    pub fn profile_runtime(&self) -> Option<Arc<crate::core::profile::ProfileRuntime>> {
+        self.profile_runtime.clone()
     }
 
     /// Gateway process Host authority, when configured.

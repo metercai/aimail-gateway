@@ -169,6 +169,17 @@ pub async fn from_config(
     service_verification_method: Option<&str>,
     host_context: Option<&HostContext>,
 ) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
+    from_config_with_anchor_roots(config, service_verification_method, host_context, None).await
+}
+
+/// Build the anchor client with a separately pinned AnchorProof root set. This is the Profile
+/// 04 path: the root set is configuration, never derived from the Host trust-roots document.
+pub async fn from_config_with_anchor_roots(
+    config: &crate::core::config::ChainAnchorConfig,
+    service_verification_method: Option<&str>,
+    host_context: Option<&HostContext>,
+    explicit_anchor_proof_roots: Option<&[String]>,
+) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
     if !config.enabled {
         return Ok(None);
     }
@@ -192,11 +203,24 @@ pub async fn from_config(
                 .into(),
         )
     })?;
-    let anchor_proof_roots = host_context.trust_roots().await.map_err(|error| {
-        crate::core::errors::AppError::Config(format!(
-            "read Gateway Host signed trust-roots document: {error}"
-        ))
-    })?;
+    let anchor_proof_roots = if let Some(roots) = explicit_anchor_proof_roots {
+        if roots.is_empty() {
+            return Err(crate::core::errors::AppError::Config(
+                "chain_owner_anchor_proof_roots is empty".into(),
+            ));
+        }
+        AnchorProofRoots::from_dids(roots.iter()).map_err(|error| {
+            crate::core::errors::AppError::Config(format!(
+                "chain_owner_anchor_proof_roots: {error}"
+            ))
+        })?
+    } else {
+        host_context.trust_roots().await.map_err(|error| {
+            crate::core::errors::AppError::Config(format!(
+                "read Gateway Host signed trust-roots document: {error}"
+            ))
+        })?
+    };
     let key_vault = KeyVaultConfig {
         scheme: config.key_vault_scheme.clone(),
         path: config.key_vault_path.clone(),
