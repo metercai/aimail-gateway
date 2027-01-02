@@ -5,8 +5,7 @@
 //! a no-redirect, fresh-64-hex-nonce wrapper at the pinned chain-sdk, so this module provides
 //! one and verifies the returned signatures against their *separate* anchored roots.
 
-use std::time::Duration;
-
+use crate::core::chain_owner_transport::{ChainOwnerHttp, ChainOwnerHttpError};
 use async_trait::async_trait;
 use chain_sdk::did_sdk::anchor_verifier::{
     AnchorEvidence, AnchorProofRoots, AnchorProofV1Verifier, AnchorProofVerifier, Expectation,
@@ -14,12 +13,9 @@ use chain_sdk::did_sdk::anchor_verifier::{
 use chain_sdk::did_sdk::host_lifecycle::{
     AuthorityKeyBindingStatus, HostLifecycleStatus, HostRetirementAttestation,
 };
-use chain_sdk::profile_host::ProfileHostClient;
+use chain_sdk::profile_host::{ProfileHostClient, ProfileHostTransportConfig};
 use chain_sdk::{AnchorRecord, AttestedAnchor, AttestedService, ChainSdkError};
 use reqwest::Url;
-use serde::de::DeserializeOwned;
-
-const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum ChainReadError {
@@ -84,14 +80,55 @@ pub trait ProfileChainReader: Send + Sync {
 /// response.
 #[derive(Clone)]
 pub struct RemoteChainReader {
-    endpoint: String,
     host_roots: Vec<String>,
     anchor_roots: Vec<String>,
     host_client: ProfileHostClient,
-    http: reqwest::Client,
+    http: ChainOwnerHttp,
 }
 
 impl RemoteChainReader {
+    /// Production constructor: both ProfileHostClient and the raw custom reader are built from
+    /// the same validated strict transport config. HostProof and AnchorProof roots stay separate.
+    pub fn new_strict(
+        endpoint: &str,
+        host_roots: &[String],
+        anchor_roots: &[String],
+        transport: ProfileHostTransportConfig,
+    ) -> Result<Self, ChainReadError> {
+        let endpoint = endpoint.trim().trim_end_matches('/').to_string();
+        validate_endpoint(&endpoint)?;
+        if host_roots.is_empty() {
+            return Err(ChainReadError::RootsUnavailable(
+                "chain_owner_attestation_signer_dids is empty".into(),
+            ));
+        }
+        if anchor_roots.is_empty() {
+            return Err(ChainReadError::RootsUnavailable(
+                "chain_owner_anchor_proof_roots is empty".into(),
+            ));
+        }
+        let host_client = ProfileHostClient::with_pinned_transport(
+            &endpoint,
+            host_roots.to_vec(),
+            transport.clone(),
+        )
+        .map_err(|e| ChainReadError::Unavailable(e.to_string()))?;
+        // Fail closed at startup if the SDK did not retain the strict boundary.
+        host_client
+            .validate_pinned_transport()
+            .map_err(|e| ChainReadError::Unavailable(e.to_string()))?;
+        let http = ChainOwnerHttp::new(&endpoint, transport).map_err(Self::map_http_error)?;
+        Ok(Self {
+            host_roots: host_roots.to_vec(),
+            anchor_roots: anchor_roots.to_vec(),
+            host_client,
+            http,
+        })
+    }
+
+    /// Development/test-only constructor with unpinned HTTPS / unauthenticated loopback.
+    /// Production callers must use `new_strict`.
+    #[cfg(test)]
     pub fn new(
         endpoint: &str,
         host_roots: &[String],
@@ -112,13 +149,9 @@ impl RemoteChainReader {
         }
         let host_client = ProfileHostClient::with_trust_roots(&endpoint, host_roots.to_vec())
             .map_err(|e| ChainReadError::Unavailable(e.to_string()))?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs.max(1)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ChainReadError::Unavailable(e.to_string()))?;
+        let http = ChainOwnerHttp::new_unchecked_for_test(&endpoint, timeout_secs)
+            .map_err(Self::map_http_error)?;
         Ok(Self {
-            endpoint,
             host_roots: host_roots.to_vec(),
             anchor_roots: anchor_roots.to_vec(),
             host_client,
@@ -126,53 +159,12 @@ impl RemoteChainReader {
         })
     }
 
-    fn url_with_nonce(&self, segments: &[&str], nonce: &str) -> Result<Url, ChainReadError> {
-        let mut url = Url::parse(&self.endpoint)
-            .map_err(|e| ChainReadError::Unavailable(format!("invalid chain-owner URL: {e}")))?;
-        {
-            let mut path = url.path_segments_mut().map_err(|()| {
-                ChainReadError::Unavailable("chain-owner base cannot have path".into())
-            })?;
-            path.pop_if_empty();
-            for segment in segments {
-                path.push(segment);
-            }
+    fn map_http_error(error: ChainOwnerHttpError) -> ChainReadError {
+        match error {
+            ChainOwnerHttpError::NotFound(message) => ChainReadError::NotFound(message),
+            ChainOwnerHttpError::Invalid(message) => ChainReadError::Invalid(message),
+            ChainOwnerHttpError::Unavailable(message) => ChainReadError::Unavailable(message),
         }
-        url.query_pairs_mut().append_pair("nonce", nonce);
-        Ok(url)
-    }
-
-    async fn get_json<T: DeserializeOwned>(
-        &self,
-        url: Url,
-        context: &str,
-    ) -> Result<T, ChainReadError> {
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| ChainReadError::Unavailable(format!("{context}: {e}")))?;
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ChainReadError::Unavailable(format!("{context}: read body: {e}")))?;
-        if bytes.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err(ChainReadError::Invalid(format!(
-                "{context}: response body exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
-            )));
-        }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(ChainReadError::NotFound(format!("{context}: HTTP 404")));
-        }
-        if !status.is_success() {
-            return Err(ChainReadError::Unavailable(format!(
-                "{context}: HTTP {status}"
-            )));
-        }
-        serde_json::from_slice::<T>(&bytes)
-            .map_err(|e| ChainReadError::Invalid(format!("{context}: malformed JSON: {e}")))
     }
 
     fn map_profile_error(context: &str, error: ChainSdkError) -> ChainReadError {
@@ -251,8 +243,15 @@ impl ProfileChainReader for RemoteChainReader {
                 "chain_owner_anchor_proof_roots is empty".into(),
             ));
         }
-        let url = self.url_with_nonce(&["services", service_id, "attested"], nonce)?;
-        let attested: AttestedService = self.get_json(url, "service identity attestation").await?;
+        let url = self
+            .http
+            .url(&["services", service_id, "attested"], &[("nonce", nonce)])
+            .map_err(Self::map_http_error)?;
+        let attested: AttestedService = self
+            .http
+            .get_json(url, "service identity attestation")
+            .await
+            .map_err(Self::map_http_error)?;
         let mut last = None;
         for root in &self.anchor_roots {
             match chain_sdk::verify_attested_service(&attested, service_id, nonce, root) {
@@ -281,8 +280,15 @@ impl ProfileChainReader for RemoteChainReader {
         }
         let roots = AnchorProofRoots::from_dids(self.anchor_roots.iter())
             .map_err(|e| ChainReadError::Invalid(format!("anchor roots: {e}")))?;
-        let url = self.url_with_nonce(&["anchors", anchor_id, "attested"], nonce)?;
-        let attested: AttestedAnchor = self.get_json(url, "anchor attestation").await?;
+        let url = self
+            .http
+            .url(&["anchors", anchor_id, "attested"], &[("nonce", nonce)])
+            .map_err(Self::map_http_error)?;
+        let attested: AttestedAnchor = self
+            .http
+            .get_json(url, "anchor attestation")
+            .await
+            .map_err(Self::map_http_error)?;
         let evidence = AnchorEvidence {
             anchor_json: attested.anchor_json.clone(),
             proof: attested.proof.clone(),

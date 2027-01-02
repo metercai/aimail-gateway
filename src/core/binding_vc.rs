@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use crate::core::chain_owner_transport::ChainOwnerHttp;
 use async_trait::async_trait;
 use chain_sdk::did_sdk::anchor_claim::AnchorClaimContext;
 use chain_sdk::did_sdk::host::HostContext;
@@ -55,6 +56,7 @@ pub struct EmailBindingVcIssuer {
     service_id: String,
     issuance_config: IssuanceDidSdkConfig,
     anchor_proof_roots: AnchorProofRoots,
+    anchor_reader: Option<Arc<ChainOwnerHttp>>,
     issuer_host: Option<HostContext>,
 }
 
@@ -66,6 +68,7 @@ impl EmailBindingVcIssuer {
         service_id: String,
         issuance_config: IssuanceDidSdkConfig,
         anchor_proof_roots: AnchorProofRoots,
+        anchor_reader: Option<Arc<ChainOwnerHttp>>,
         issuer_host: Option<HostContext>,
     ) -> Self {
         let issuer = sdk.participant_did().to_string();
@@ -81,6 +84,7 @@ impl EmailBindingVcIssuer {
             service_id,
             issuance_config,
             anchor_proof_roots,
+            anchor_reader,
             issuer_host,
         }
     }
@@ -192,10 +196,17 @@ impl EmailBindingVcIssuer {
             .map(|duration| duration.as_secs())
             .unwrap_or_default();
         let nonce = crate::core::profile::fresh_nonce64();
-        let attested = self
-            .sdk
-            .get_anchor_attested_evidence(anchor_id, &nonce)
-            .await?;
+        let attested = match self.anchor_reader.as_ref() {
+            Some(reader) => reader
+                .attested_anchor(anchor_id, &nonce)
+                .await
+                .map_err(ChainSdkError::from)?,
+            None => {
+                self.sdk
+                    .get_anchor_attested_evidence(anchor_id, &nonce)
+                    .await?
+            }
+        };
         let untrusted: AnchorRecord = serde_json::from_str(&attested.anchor_json)
             .map_err(|error| ChainSdkError::AttestationInvalid(format!("anchor_json: {error}")))?;
         if untrusted.anchor_type != AnchorType::EmailBinding {

@@ -173,7 +173,19 @@ impl Server {
             Arc::new(aimail_base::base::strategy::BaseSystemStore);
 
         let dns_resolver = aimail_base::core::server::create_dns_resolver(&config)?;
-        let anchor_client = aimail_base::core::anchor::from_config_with_anchor_roots(
+        let chain_anchor_transport = if config.chain_anchor.enabled {
+            Some(
+                aimail_base::core::config::build_chain_owner_transport_config(
+                    &config.chain_owner_transport,
+                    &config.chain_anchor.endpoint,
+                    config.host_lifecycle.request_timeout_secs,
+                )
+                .map_err(aimail_base::core::errors::AppError::Config)?,
+            )
+        } else {
+            None
+        };
+        let anchor_client = aimail_base::core::anchor::from_config_with_anchor_roots_and_transport(
             &config.chain_anchor,
             service_verification_method.as_deref(),
             host_authority
@@ -184,6 +196,7 @@ impl Server {
                     .gateway_address_authority
                     .chain_owner_anchor_proof_roots,
             ),
+            chain_anchor_transport,
         )
         .await?;
         if let (Some(authority), Some(client)) = (&host_authority, &anchor_client) {

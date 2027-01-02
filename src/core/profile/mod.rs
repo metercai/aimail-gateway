@@ -148,11 +148,16 @@ impl ProfileRuntime {
                 );
             }
         }
-        let reader = RemoteChainReader::new(
+        let transport = crate::core::config::build_chain_owner_transport_config(
+            &config.chain_owner_transport,
+            &endpoint,
+            lc.request_timeout_secs,
+        )?;
+        let reader = RemoteChainReader::new_strict(
             &endpoint,
             &lc.chain_owner_attestation_signer_dids,
             &ga.chain_owner_anchor_proof_roots,
-            lc.request_timeout_secs,
+            transport,
         )
         .map_err(|e| e.to_string())?;
         Self::new(
@@ -1014,5 +1019,26 @@ mod tests {
             requeued.1 >= 2,
             "recreated target must requeue a done action"
         );
+    }
+
+    #[tokio::test]
+    async fn profile_runtime_requires_strict_chain_owner_transport_configuration() {
+        let db = temp_db("strict-transport-required").await;
+        let issuer = test_issuer().await;
+        let mut config = crate::core::config::Config::default();
+        config.chain_anchor.enabled = true;
+        config.chain_anchor.endpoint = "https://chain-owner.example".into();
+        config.chain_anchor.service_id = issuer.service_id.clone();
+        let error = match super::ProfileRuntime::from_config(
+            &config,
+            db,
+            issuer.identity.clone(),
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("Profile runtime must fail closed without a pinned transport"),
+            Err(error) => error,
+        };
+        assert!(error.contains("chain_owner_transport") || error.contains("pinned TLS root"));
     }
 }

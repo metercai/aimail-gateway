@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
 /// Full application configuration loaded via: Defaults → TOML → Env Override.
@@ -43,6 +44,9 @@ pub struct Config {
     /// Phase 1 external-address binding. Disabled by default.
     #[serde(default)]
     pub external_bindings: ExternalBindingsConfig,
+    /// Strict chain-owner transport trust/authentication configuration.
+    #[serde(default)]
+    pub chain_owner_transport: ChainOwnerTransportConfig,
     /// Frozen 04 Host lifecycle / retirement fence configuration.
     #[serde(default)]
     pub host_lifecycle: HostLifecycleConfig,
@@ -105,6 +109,128 @@ pub struct M3Config {
 pub struct ExternalBindingsConfig {
     /// Expose the public external-binding flow.
     pub enabled: bool,
+}
+
+/// `[chain_owner_transport]` — strict transport for every Gateway -> chain-owner call.
+///
+/// HTTPS requires at least one explicitly pinned TLS root (file path or inline PEM), with
+/// system/webpki roots disabled. HTTP is accepted only for a literal loopback address and
+/// requires a non-empty authentication header/secret. Secret values are redacted from Debug.
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct ChainOwnerTransportConfig {
+    /// Path to a PEM file containing the pinned TLS root certificate or bundle.
+    pub tls_root_pem_path: PathBuf,
+    /// Inline PEM root certificate or bundle. May be used instead of, or in addition to, a file.
+    pub tls_root_pem: String,
+    /// Loopback authentication header name. Empty or `authorization` means Bearer auth;
+    /// any other value is sent as a deployment header with the configured secret value.
+    pub loopback_auth_header: String,
+    /// Loopback authentication secret. Required for strict loopback HTTP endpoints.
+    pub loopback_auth_secret: Option<SecretString>,
+}
+
+impl Default for ChainOwnerTransportConfig {
+    fn default() -> Self {
+        Self {
+            tls_root_pem_path: PathBuf::new(),
+            tls_root_pem: String::new(),
+            loopback_auth_header: "authorization".into(),
+            loopback_auth_secret: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ChainOwnerTransportConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ChainOwnerTransportConfig")
+            .field("tls_root_pem_path", &self.tls_root_pem_path)
+            .field(
+                "tls_root_pem",
+                &if self.tls_root_pem.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED_PEM]"
+                },
+            )
+            .field("loopback_auth_header", &self.loopback_auth_header)
+            .field(
+                "loopback_auth_secret",
+                &self.loopback_auth_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Effective chain-owner base, preferring the Profile-specific override when configured.
+pub fn effective_chain_owner_endpoint(config: &Config) -> &str {
+    if config.host_lifecycle.chain_owner_endpoint.trim().is_empty() {
+        config.chain_anchor.endpoint.as_str()
+    } else {
+        config.host_lifecycle.chain_owner_endpoint.as_str()
+    }
+}
+
+/// Build the validated strict transport config from `[chain_owner_transport]`.
+///
+/// Secrets are never included in returned errors or logs. The PEM file read is bounded.
+pub fn build_chain_owner_transport_config(
+    config: &ChainOwnerTransportConfig,
+    endpoint: &str,
+    timeout_secs: u64,
+) -> Result<chain_sdk::profile_host::ProfileHostTransportConfig, String> {
+    use chain_sdk::profile_host::{ProfileHostLoopbackAuth, ProfileHostTransportConfig};
+    use std::io::Read;
+
+    const MAX_PEM_BYTES: usize = 1024 * 1024;
+    let mut transport =
+        ProfileHostTransportConfig::new(std::time::Duration::from_secs(timeout_secs));
+    if !config.tls_root_pem_path.as_os_str().is_empty() {
+        let file = std::fs::File::open(&config.tls_root_pem_path).map_err(|error| {
+            format!("chain_owner_transport.tls_root_pem_path cannot be opened: {error}")
+        })?;
+        let mut pem = Vec::new();
+        file.take((MAX_PEM_BYTES + 1) as u64)
+            .read_to_end(&mut pem)
+            .map_err(|error| {
+                format!("chain_owner_transport.tls_root_pem_path read failed: {error}")
+            })?;
+        if pem.len() > MAX_PEM_BYTES {
+            return Err(format!(
+                "chain_owner_transport.tls_root_pem_path exceeds {MAX_PEM_BYTES} bytes"
+            ));
+        }
+        if pem.is_empty() {
+            return Err("chain_owner_transport.tls_root_pem_path is empty".to_string());
+        }
+        transport = transport.with_tls_root_pem(pem);
+    }
+    if !config.tls_root_pem.trim().is_empty() {
+        if config.tls_root_pem.len() > MAX_PEM_BYTES {
+            return Err(format!(
+                "chain_owner_transport.tls_root_pem exceeds {MAX_PEM_BYTES} bytes"
+            ));
+        }
+        transport = transport.with_tls_root_pem(config.tls_root_pem.as_bytes().to_vec());
+    }
+    if let Some(secret) = config.loopback_auth_secret.as_ref() {
+        let secret_value = secret.expose_secret();
+        if secret_value.trim().is_empty() {
+            return Err("chain_owner_transport.loopback_auth_secret must not be empty".to_string());
+        }
+        let header = config.loopback_auth_header.trim();
+        let auth = if header.is_empty() || header.eq_ignore_ascii_case("authorization") {
+            ProfileHostLoopbackAuth::bearer(secret_value.to_string())
+        } else {
+            ProfileHostLoopbackAuth::deployment_header(header, secret_value.to_string())
+        };
+        transport = transport.with_loopback_auth(auth);
+    }
+    transport
+        .validate_for_endpoint(endpoint)
+        .map_err(|error| format!("chain_owner_transport: {error}"))?;
+    Ok(transport)
 }
 
 /// `[host_lifecycle]` — Host-only chain-owner currentness, retirement fence and cleanup.
@@ -765,6 +891,17 @@ impl Config {
                         "chain_anchor.{field} is required when [chain_anchor].enabled = true"
                     ));
                 }
+            }
+        }
+        // Every chain-owner call runs through the strict transport. Validate configuration at
+        // startup so missing pins/loopback auth cannot fall back to an unpinned client.
+        if self.chain_anchor.enabled {
+            if let Err(error) = build_chain_owner_transport_config(
+                &self.chain_owner_transport,
+                &self.chain_anchor.endpoint,
+                self.host_lifecycle.request_timeout_secs,
+            ) {
+                errors.push(error);
             }
         }
         if self.smtp.max_connections == 0 {
@@ -1455,9 +1592,116 @@ mod tests {
         config.chain_anchor.controller_did = "did:key:test".into();
         config.chain_anchor.operator_key = "chain-account/test".into();
         config.chain_anchor.service_id = "did:web:gateway.example.com".into();
+        // Enabled chain-anchor now requires the strict transport: authenticated loopback for
+        // this HTTP endpoint, or pinned TLS roots for HTTPS.
+        let missing_transport = config.validate().expect_err("strict transport is required");
+        assert!(format!("{missing_transport}").contains("loopback"));
+        config.chain_owner_transport.loopback_auth_secret =
+            Some(SecretString::from("loopback-test-secret".to_string()));
         if let Err(error) = config.validate() {
             panic!("unexpected config error: {error}");
         }
+    }
+
+    const TEST_TLS_ROOT_PEM: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIDTDCCAjSgAwIBAgIUV5u91Pox6XaknQZVpgf4IK0qsv8wDQYJKoZIhvcNAQEL\n",
+        "BQAwGzEZMBcGA1UEAwwQY2hhaW4tb3duZXIudGVzdDAeFw0yNzAxMDIwNDUyNDNa\n",
+        "Fw0zNjEyMzAwNDUyNDNaMBsxGTAXBgNVBAMMEGNoYWluLW93bmVyLnRlc3QwggEi\n",
+        "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCrUOdinD0FUaFQjkNcDbxLLSTf\n",
+        "/oscIUoIiB+vZYaekpaJe4wU4zDVlbMJp8DEV0CdqG9EJoBAzOIu7p3SVH4U+xMx\n",
+        "jbM8zWijEPqCx8QjDOyoK22DrBUlTGM8IOUYIIgaju6yR3/PtreebzSp15hoBjoM\n",
+        "z4ARPNQzoN1J7MzBhaoFd/v6lJiTmd/4MVvGfJDB8G6w2rahCwMd/pFMpZpn9tDU\n",
+        "+QaJ9flBXqFKej5ONt0Pq2hm6AwhkDoRAEaa6X0vCSOf3T7k4dehvsS3gTogC3hW\n",
+        "j6iRekDBNlhCX9yAFFXUnhl8o9XW5oR71lTzvuOabcPMiMfJ71V/KouJxW6/AgMB\n",
+        "AAGjgYcwgYQwHQYDVR0OBBYEFKXaJbiLpH1LKnaQyxJ1b0xhfpJ3MB8GA1UdIwQY\n",
+        "MBaAFKXaJbiLpH1LKnaQyxJ1b0xhfpJ3MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\n",
+        "AQH/BAQDAgEGMCEGA1UdEQQaMBiCEGNoYWluLW93bmVyLnRlc3SHBH8AAAEwDQYJ\n",
+        "KoZIhvcNAQELBQADggEBAKfWnA7dYIHfTA4T6bvoJEo5JOEyvAp1Nu1C7EaYoNFk\n",
+        "ou2TbtE5Nb8V83uJns8ppKdwbPQVzBt3pFjbr1sLYyzEGP/5XGNllJCB/vxPyqVf\n",
+        "ftHFdsRObal9l4lcVnbabBhX7nkvI4XzwRG7XOhwxCle20mn8HtvHrbWhdfTt08I\n",
+        "BMIFEHhgYSBfPeaTnSXoipYtJZGlSQTGuKr/Haeg6wfDTovexTH//W8SXD+U8fkG\n",
+        "BinZUbkasXPsBtNnKUMtLw69gBIfseRDFCeSELA/KpWjnTUeVvCpesH7f0xOgLpm\n",
+        "DKFuhQ2J+hqp70stbSADoy/VH21pSa3BS+3IorjPoKc=\n",
+        "-----END CERTIFICATE-----\n",
+    );
+
+    #[test]
+    fn chain_owner_transport_requires_pins_or_authenticated_loopback_and_redacts_secret() {
+        let mut transport = ChainOwnerTransportConfig::default();
+        let https_error =
+            build_chain_owner_transport_config(&transport, "https://chain-owner.example", 5)
+                .expect_err("HTTPS without pinned roots must fail closed");
+        assert!(https_error.contains("pinned TLS root"));
+        let loopback_error =
+            build_chain_owner_transport_config(&transport, "http://127.0.0.1:18080", 5)
+                .expect_err("unauthenticated loopback must fail closed");
+        assert!(loopback_error.contains("loopback authentication"));
+
+        transport.loopback_auth_header = "x-chain-owner-auth".into();
+        transport.loopback_auth_secret =
+            Some(SecretString::from("strict-loopback-secret".to_string()));
+        let config = build_chain_owner_transport_config(&transport, "http://127.0.0.1:18080", 5)
+            .expect("authenticated loopback is valid");
+        let info = config
+            .validate_for_endpoint("http://127.0.0.1:18080")
+            .expect("validated loopback transport");
+        assert_eq!(
+            info.loopback_auth_header.as_deref(),
+            Some("x-chain-owner-auth")
+        );
+        let debug = format!("{transport:?}");
+        assert!(!debug.contains("strict-loopback-secret"));
+        assert!(debug.contains("REDACTED"));
+
+        transport.loopback_auth_header.clear();
+        transport.loopback_auth_secret = None;
+        transport.tls_root_pem = TEST_TLS_ROOT_PEM.to_string();
+        let tls_config =
+            build_chain_owner_transport_config(&transport, "https://chain-owner.example", 5)
+                .expect("pinned HTTPS transport is valid");
+        let tls_info = tls_config
+            .validate_for_endpoint("https://chain-owner.example")
+            .expect("validated HTTPS transport");
+        assert_eq!(tls_info.pinned_tls_roots, 1);
+        assert!(tls_info.loopback_auth_header.is_none());
+        assert!(!format!("{tls_config:?}").contains("strict-loopback-secret"));
+    }
+
+    #[test]
+    fn chain_owner_transport_parses_pem_path_and_redacts_loaded_secret() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimail-chain-owner-transport-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("root.pem");
+        std::fs::write(&path, TEST_TLS_ROOT_PEM).unwrap();
+        let toml = format!(
+            r#"
+tls_root_pem_path = "{}"
+loopback_auth_header = "x-owner-auth"
+loopback_auth_secret = "toml-loopback-secret"
+"#,
+            path.display()
+        );
+        let parsed: ChainOwnerTransportConfig = toml::from_str(&toml).expect("parse transport");
+        let config = build_chain_owner_transport_config(&parsed, "https://chain-owner.example", 5)
+            .expect("path-pinned HTTPS transport");
+        assert_eq!(
+            config
+                .validate_for_endpoint("https://chain-owner.example")
+                .unwrap()
+                .pinned_tls_roots,
+            1
+        );
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("toml-loopback-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

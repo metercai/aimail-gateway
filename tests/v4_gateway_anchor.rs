@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use aimail_base::base::strategy::{BaseRouterHook, BaseSystemStore};
-use aimail_base::core::anchor::from_config;
+use aimail_base::core::anchor::from_config_with_anchor_roots_and_transport;
 use aimail_base::core::api::auth::sha256_hex;
 use aimail_base::core::api::dedup::SendDeduper;
 use aimail_base::core::api::http::create_router;
@@ -369,10 +369,18 @@ async fn sdk_key_to_gateway_client_to_real_chain_owner_smoke() {
     let host_context = host_runtime.context();
     let host_id = host_context.host_id().to_string();
     let service_verification_method = format!("{SERVICE_ID}#service");
-    let source = from_config(
+    let transport = chain_sdk::profile_host::ProfileHostTransportConfig::new(
+        std::time::Duration::from_secs(10),
+    )
+    .with_loopback_auth(chain_sdk::profile_host::ProfileHostLoopbackAuth::bearer(
+        "v4-loopback-test-token",
+    ));
+    let source = from_config_with_anchor_roots_and_transport(
         &gateway_config,
         Some(&service_verification_method),
         Some(&host_context),
+        None,
+        Some(transport),
     )
     .await
     .unwrap()

@@ -2,6 +2,7 @@ pub mod anchor;
 pub mod api;
 pub mod authz;
 pub mod binding_vc;
+pub mod chain_owner_transport;
 pub mod cli;
 pub mod client;
 pub mod config;

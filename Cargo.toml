@@ -99,7 +99,7 @@ chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "aimail-ph
 did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "aimail-phase1" }
 
 hex = "0.4"
-secrecy = "0.10"
+secrecy = { version = "0.10", features = ["serde"] }
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"

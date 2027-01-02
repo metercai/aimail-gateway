@@ -262,7 +262,11 @@ keys; chain-owner records their role/scope bindings separately. There is no loca
 service or issuer DID identity state: the gateway uses the sole `service-did/` KeyVault key
 for `#service` and the sole `issuer-did/` key (when present) for `#issuer-mail`; it never reads
 the retired self-identity files. With `[chain_anchor]` enabled, `controller_did`,
-`operator_key`, `service_id` and `endpoint` are required.
+`operator_key`, `service_id` and `endpoint` are required. Every Gateway -> chain-owner
+call uses the strict transport in `[chain_owner_transport]`: HTTPS requires an explicitly
+pinned TLS root (PEM path or inline PEM, system/webpki roots disabled), while HTTP is
+allowed only on a literal loopback address with a configured authentication header and
+secret. Redirects are disabled and request/response sizes are bounded.
 EmailBindingVC delivery additionally requires `[host]` enabled so the VC can carry its
 issuer Host proof. `[host]` is also required for chain-anchor operation because the signed
 Host trust-roots document is the single chain-owner trust-root source for AnchorProof and

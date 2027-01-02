@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::core::binding_vc::EmailBindingVcIssuer;
+use crate::core::chain_owner_transport::ChainOwnerHttp;
 use async_trait::async_trait;
 use chain_sdk::did_sdk::{
     AnchorClaimContext, AnchorError, AnchorEvidence, AnchorHostEvidenceClaims, AnchorProofRoots,
@@ -14,6 +15,7 @@ use chain_sdk::did_sdk::{
     ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE, ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
     DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE,
 };
+use chain_sdk::profile_host::ProfileHostTransportConfig;
 use chain_sdk::{
     build_centralized_chain_sdk_with_vault, build_key_vault, AnchorCreateOptions, AnchorRecord,
     AnchorSummary, AnchorType, AttestedAnchor, AttestedHostIdentityStatus, ChainSdk,
@@ -164,6 +166,9 @@ pub trait AnchorSource: Send + Sync {
 /// function never opens a second identity manager and never blocks on keystore I/O. `host_context`
 /// supplies the Gateway Host execution proofs and reads the signed `host-trust-roots` document,
 /// which is the single AnchorProof trust-root source.
+///
+/// Test-only compatibility constructor: production wiring must use the strict transport variant.
+#[cfg(test)]
 pub async fn from_config(
     config: &crate::core::config::ChainAnchorConfig,
     service_verification_method: Option<&str>,
@@ -174,11 +179,32 @@ pub async fn from_config(
 
 /// Build the anchor client with a separately pinned AnchorProof root set. This is the Profile
 /// 04 path: the root set is configuration, never derived from the Host trust-roots document.
+/// Test-only compatibility wrapper; production uses the strict transport variant below.
+#[cfg(test)]
 pub async fn from_config_with_anchor_roots(
     config: &crate::core::config::ChainAnchorConfig,
     service_verification_method: Option<&str>,
     host_context: Option<&HostContext>,
     explicit_anchor_proof_roots: Option<&[String]>,
+) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
+    from_config_with_anchor_roots_and_transport(
+        config,
+        service_verification_method,
+        host_context,
+        explicit_anchor_proof_roots,
+        None,
+    )
+    .await
+}
+
+/// Production factory with the strict chain-owner transport used by the Profile runtime and all
+/// Gateway-owned chain-owner reads. `None` is reserved for test/legacy constructors.
+pub async fn from_config_with_anchor_roots_and_transport(
+    config: &crate::core::config::ChainAnchorConfig,
+    service_verification_method: Option<&str>,
+    host_context: Option<&HostContext>,
+    explicit_anchor_proof_roots: Option<&[String]>,
+    chain_owner_transport: Option<ProfileHostTransportConfig>,
 ) -> Result<Option<Arc<dyn AnchorSource>>, crate::core::errors::AppError> {
     if !config.enabled {
         return Ok(None);
@@ -255,6 +281,24 @@ pub async fn from_config_with_anchor_roots(
     };
     let vault = build_key_vault(&sdk_config)
         .map_err(|error| crate::core::errors::AppError::Config(format!("chain_anchor: {error}")))?;
+    let strict_reader = match chain_owner_transport {
+        Some(transport) => {
+            let reader = ChainOwnerHttp::new(&config.endpoint, transport).map_err(|error| {
+                crate::core::errors::AppError::Config(format!(
+                    "chain_anchor strict chain-owner transport: {error}"
+                ))
+            })?;
+            let reader = reader
+                .with_writer(vault.clone(), &config.operator_key)
+                .map_err(|error| {
+                    crate::core::errors::AppError::Config(format!(
+                        "chain_anchor strict chain-owner request signer: {error}"
+                    ))
+                })?;
+            Some(Arc::new(reader))
+        }
+        None => None,
+    };
     let participant_key = select_participant_signing_key(&vault).await?;
     sdk_config.key_vault.keys.participant_did = participant_key;
     let sdk = build_centralized_chain_sdk_with_vault(&sdk_config, vault.clone())
@@ -290,9 +334,13 @@ pub async fn from_config_with_anchor_roots(
         config.service_id.clone(),
         issuance_did_sdk_config.clone(),
         anchor_proof_roots.clone(),
+        strict_reader.clone(),
         Some(host_context.clone()),
     );
-    let service_registry: Arc<dyn ServiceIdentityRegistry> = sdk.clone();
+    let service_registry: Arc<dyn ServiceIdentityRegistry> = match strict_reader.as_ref() {
+        Some(reader) => reader.clone(),
+        None => sdk.clone(),
+    };
     Ok(Some(Arc::new(ChainSdkAnchorClient::new(
         sdk,
         service_registry,
@@ -300,6 +348,7 @@ pub async fn from_config_with_anchor_roots(
         config.service_id.clone(),
         Some(service_verification_method),
         vc_issuer,
+        strict_reader,
         Some(host_context.clone()),
     ))))
 }
@@ -363,6 +412,7 @@ pub struct ChainSdkAnchorClient {
     service_id: String,
     service_verification_method: Option<String>,
     vc_issuer: EmailBindingVcIssuer,
+    anchor_reader: Option<Arc<ChainOwnerHttp>>,
     host_context: Option<HostContext>,
 }
 
@@ -393,6 +443,7 @@ impl ChainSdkAnchorClient {
         service_id: String,
         service_verification_method: Option<String>,
         vc_issuer: EmailBindingVcIssuer,
+        anchor_reader: Option<Arc<ChainOwnerHttp>>,
         host_context: Option<HostContext>,
     ) -> Self {
         Self {
@@ -402,6 +453,7 @@ impl ChainSdkAnchorClient {
             service_id,
             service_verification_method,
             vc_issuer,
+            anchor_reader,
             host_context,
         }
     }
@@ -490,17 +542,32 @@ impl AnchorSource for ChainSdkAnchorClient {
             options.issuer_host = Some(host.host_ref());
             options.issuer_host_proof = Some(proof);
         }
-        self.sdk
-            .create_anchor_with_options(anchor_type, payload_hash, valid_until, options)
-            .await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => {
+                reader
+                    .create_anchor_with_options(&anchor_type, payload_hash, valid_until, &options)
+                    .await
+            }
+            None => {
+                self.sdk
+                    .create_anchor_with_options(anchor_type, payload_hash, valid_until, options)
+                    .await
+            }
+        }
     }
 
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
-        self.sdk.get_anchor(anchor_id).await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => reader.anchor(anchor_id).await.map_err(ChainSdkError::from),
+            None => self.sdk.get_anchor(anchor_id).await,
+        }
     }
 
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError> {
-        self.sdk.revoke_anchor(anchor_id).await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => reader.revoke_anchor(anchor_id).await,
+            None => self.sdk.revoke_anchor(anchor_id).await,
+        }
     }
 
     async fn list_anchors_by_subject(
@@ -508,14 +575,23 @@ impl AnchorSource for ChainSdkAnchorClient {
         subject: &str,
         anchor_type: Option<AnchorType>,
     ) -> Result<Vec<AnchorSummary>, ChainSdkError> {
-        self.sdk.list_anchors_by_subject(subject, anchor_type).await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => reader
+                .anchors_by_subject(subject, anchor_type)
+                .await
+                .map_err(ChainSdkError::from),
+            None => self.sdk.list_anchors_by_subject(subject, anchor_type).await,
+        }
     }
 
     async fn register_host_identity_anchor(
         &self,
         anchor: &HostIdentityAnchor,
     ) -> Result<HostIdentityAnchorRegistration, ChainSdkError> {
-        self.sdk.register_host_identity_anchor(anchor).await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => reader.register_host_identity_anchor(anchor).await,
+            None => self.sdk.register_host_identity_anchor(anchor).await,
+        }
     }
 
     async fn get_host_identity_status(
@@ -523,7 +599,13 @@ impl AnchorSource for ChainSdkAnchorClient {
         host_id: &str,
         nonce: &str,
     ) -> Result<AttestedHostIdentityStatus, ChainSdkError> {
-        self.sdk.get_host_identity_status(host_id, nonce).await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => reader
+                .host_identity_status(host_id, nonce)
+                .await
+                .map_err(ChainSdkError::from),
+            None => self.sdk.get_host_identity_status(host_id, nonce).await,
+        }
     }
 
     async fn offer_service_host_binding(
@@ -532,9 +614,18 @@ impl AnchorSource for ChainSdkAnchorClient {
         host_id: &str,
         initial_host_key_binding_hash: &str,
     ) -> Result<HostBindingClaims, ChainSdkError> {
-        self.sdk
-            .offer_service_host_binding(service_id, host_id, initial_host_key_binding_hash)
-            .await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => {
+                reader
+                    .offer_service_host_binding(service_id, host_id, initial_host_key_binding_hash)
+                    .await
+            }
+            None => {
+                self.sdk
+                    .offer_service_host_binding(service_id, host_id, initial_host_key_binding_hash)
+                    .await
+            }
+        }
     }
 
     async fn issue_service_host_binding(
@@ -542,9 +633,18 @@ impl AnchorSource for ChainSdkAnchorClient {
         claims: &HostBindingClaims,
         host_acceptance: &HostExecutionProof,
     ) -> Result<PrincipalHostBinding, ChainSdkError> {
-        self.sdk
-            .issue_service_host_binding(claims, host_acceptance)
-            .await
+        match self.anchor_reader.as_ref() {
+            Some(reader) => {
+                reader
+                    .issue_service_host_binding(claims, host_acceptance)
+                    .await
+            }
+            None => {
+                self.sdk
+                    .issue_service_host_binding(claims, host_acceptance)
+                    .await
+            }
+        }
     }
 
     async fn issue_email_binding_vc(
@@ -565,10 +665,17 @@ impl AnchorSource for ChainSdkAnchorClient {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError> {
-        let attested = self
-            .sdk
-            .get_anchor_attested_evidence(anchor_id, nonce)
-            .await?;
+        let attested = match self.anchor_reader.as_ref() {
+            Some(reader) => reader
+                .attested_anchor(anchor_id, nonce)
+                .await
+                .map_err(ChainSdkError::from)?,
+            None => {
+                self.sdk
+                    .get_anchor_attested_evidence(anchor_id, nonce)
+                    .await?
+            }
+        };
         // The generic evidence proxy has no claim context; validate the AnchorProof v1 proof
         // stage here and leave lifecycle/claim verification to the typed entry points.
         let evidence = AnchorEvidence {

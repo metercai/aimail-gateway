@@ -133,7 +133,11 @@ path = "/data"                            # data directory. DB → {path}/aimail
 # Use absolute, persistent paths in production. Run one active gateway
 # instance per service KeyVault.
 # enabled = false                          # true makes chain-owner the anchor authority (M3)
-# endpoint = "http://127.0.0.1:18080"     # chain-owner centralized endpoint
+# endpoint = "https://chain-owner.example.com"
+#                                         # chain-owner centralized endpoint. HTTPS must be
+#                                         # pinned via [chain_owner_transport]; loopback HTTP
+#                                         # requires the loopback auth secret there.
+#                                         # (e.g. https://chain-owner.example.com)
 # participant_id = 0                      # gateway Issuer participant id in chain-owner
 # controller_did = "did:key:..."          # did:key IssuerDID for AIMail EmailBindingVC delivery
 # key_vault_scheme = "file-keystore"      # or memory-keystore for tests
@@ -156,6 +160,38 @@ service_id = "did:web:gateway.example.com"  # REQUIRED stable bare did:web Servi
 # did_anchor_id. AIMail stores the VC locally and checks it through the gateway's
 # attested anchor endpoint. did:key issuers are required until AIMail ships a
 # host did:web resolver.
+
+# ── Chain-owner strict transport (required for every chain-owner call) ──
+#
+# The Gateway never uses an unpinned HTTPS client or unauthenticated loopback HTTP in
+# production. HTTPS requires at least one explicitly pinned TLS root certificate (PEM
+# file path or inline PEM); system/webpki roots stay disabled. HTTP is accepted only
+# for a literal loopback address and requires the authentication secret below.
+# Loopback auth uses Bearer auth when the header is empty/"authorization", otherwise
+# it is sent as the named deployment header. Secrets are redacted from logs/Debug.
+[chain_owner_transport]
+# tls_root_pem_path = "/etc/aimail-gateway/chain-owner-root.pem"
+# tls_root_pem = """-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"""
+# loopback_auth_header = "authorization"   # or e.g. "x-aimail-chain-owner-auth"
+# loopback_auth_secret = "replace-with-deployment-secret"
+
+# ── Profile Host lifecycle / retirement cleanup (04) ────────────────────
+[host_lifecycle]
+# chain_owner_endpoint = "https://chain-owner.example.com"  # empty falls back to [chain_anchor].endpoint
+# chain_owner_attestation_signer_dids = ["did:key:..."]      # pinned HostProof signer DIDs
+# request_timeout_secs = 10            # 1..=300, bounded strict-transport request timeout
+# poll_interval_secs = 15              # 1..=60
+# stream_revalidate_secs = 15          # 1..=15
+# cleanup_rescan_interval_secs = 60    # 5..=300
+# evidence_ttl_secs = 120              # 1..=300
+# address_holder_host_id = ""          # defaults to configured Gateway process Host
+
+# ── Gateway Address authority issuer / AnchorProof roots ─────────────────
+[gateway_address_authority]
+# gateway_service_id = "did:web:gateway.example.com"  # empty falls back to [chain_anchor].service_id
+# issuer_verification_method = "did:web:gateway.example.com#issuer-mail"
+# issuer_scope = "mail"
+# chain_owner_anchor_proof_roots = ["did:key:..."]    # separate from HostProof roots
 
 # ── Gateway Host identity ──────────────────────────────────────────────
 
