@@ -230,6 +230,8 @@ mod tests {
     use chain_sdk::did_sdk::host_lifecycle::{HiaState, HostRetirementAttestation};
     use rusqlite::params;
 
+    use crate::core::storage::Database;
+
     async fn temp_db(tag: &str) -> crate::core::storage::Database {
         let dir = std::env::temp_dir().join(format!(
             "wp4-profile-{tag}-{}-{}",
@@ -405,11 +407,13 @@ mod tests {
         db.call_tx(move |tx| {
             tx.execute(
                 "INSERT INTO external_address_bindings
-                    (email_address, name, host_id, host_key_binding_hash, mail_signing_did,
-                     key_agreement_public_key, address_host_binding_hash, email_binding_anchor_id,
-                     valid_from, valid_until, state, created_at, updated_at, owner_host_id)
-                 VALUES ('a@external.test','n','did:key:host','blake2b:h','did:key:mail','key',
-                         ?1,'anchor',1,9999999999,'active',1,1,'did:key:host')",
+                    (binding_id, email_address, version, name, host_id, host_key_binding_hash,
+                     mail_signing_did, key_agreement_public_key, address_host_binding_hash,
+                     email_binding_anchor_id, valid_from, valid_until, state, created_at, updated_at,
+                     owner_host_id)
+                 VALUES ('extbinding:test', 'a@external.test', 1, 'n', 'did:key:host',
+                         'blake2b:h', 'did:key:mail', 'key', ?1, 'anchor', 1, 9999999999,
+                         'active', 1, 1, 'did:key:host')",
                 rusqlite::params![old_hash],
             )?;
             tx.execute(
@@ -740,6 +744,7 @@ mod tests {
                 break;
             }
         }
+        let expected_owner = host.clone();
         let job = runtime.db.call({
             let host = host.clone();
             move |conn| {
@@ -762,7 +767,7 @@ mod tests {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )?;
-            assert_eq!(owner, None);
+            assert_eq!(owner.as_deref(), Some(expected_owner.as_str()));
             assert_eq!(holder_now, holder);
             assert_eq!(generation, 2);
             assert_eq!(state, "quarantined");
@@ -781,5 +786,222 @@ mod tests {
             assert_eq!(pending, 0);
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_rescan_reopens_completed_jobs_and_ledger_is_per_target() {
+        let db = temp_db("rescan-ledger").await;
+        let issuer = test_issuer().await;
+        let reader = FakeChainReader::new();
+        install_current_issuer(&reader, &issuer);
+        let runtime = runtime_with_fake(db.clone(), &issuer, reader.clone());
+        let binding = hkb(&[0x46u8; 32]);
+        let host = binding.host_id.clone();
+        let hkb_hash = binding.binding_hash();
+        let hia = hia_id();
+        let now = super::chain::unix_now() as i64;
+        let mut retired = active_lifecycle(&host, &hkb_hash, &hia);
+        retired.host_claim_state = chain_sdk::did_sdk::host_lifecycle::HostClaimState::Retired;
+        retired.hia_state = Some(HiaState::Retired);
+        retired.retirement_id = Some(format!("blake2b:{}", "47".repeat(32)));
+        retired.state_version = 22;
+        let leaf = HostRetirementAttestation {
+            profile: "host.retirement-attestation/v1".into(),
+            host_id: host.clone(),
+            host_key_binding_hash: hkb_hash.clone(),
+            hia_id: hia.clone(),
+            retired_at: now as u64,
+            retirement_id: retired.retirement_id.clone().unwrap(),
+            state_version: 22,
+            audit_id: 22,
+            signer: did_sdk::host::host_id_from_key_seed(&HOST_ROOT_SEED),
+            signature: String::new(),
+        }
+        .sign(&HOST_ROOT_SEED)
+        .unwrap();
+        reader.set_lifecycle(retired);
+        reader.set_retirement(leaf.clone());
+        runtime
+            .apply_retirement_leaf_with_actor(&leaf, "admin", "api-key:9", Some("test"))
+            .await
+            .unwrap();
+        let audit: (String, String, String) = db
+            .call({
+                let host = host.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT actor_kind, actor, detail_json FROM host_retirement_audit
+                         WHERE host_id=?1 AND event='attestation_verified'
+                         ORDER BY id DESC LIMIT 1",
+                        params![host],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(audit.0, "admin");
+        assert_eq!(audit.1, "api-key:9");
+        let detail: serde_json::Value = serde_json::from_str(&audit.2).unwrap();
+        assert_eq!(detail["reason"], "test");
+        for _ in 0..16 {
+            if runtime.process_cleanup_jobs_once().await.unwrap().is_none() {
+                break;
+            }
+        }
+        let job_state = |db: Database, host: String| async move {
+            db.call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state, phase FROM host_cleanup_jobs WHERE host_id=?1",
+                    params![host],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            job_state(db.clone(), host.clone()).await,
+            ("completed".into(), "done".into())
+        );
+        // Leaf cleanup must not write phase-level pseudo-targets.
+        let phase_actions: i64 = db
+            .call({
+                let host = host.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM host_cleanup_actions
+                         WHERE host_id=?1 AND kind IN ('external_anchors','external_applications',
+                            'external_bindings','client_sessions','client_records',
+                            'pending_deliveries','mailbox_quarantine')",
+                        params![host],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(phase_actions, 0);
+
+        // Recreate three different owner-scoped tables after completion. Rescan must reopen at the
+        // owning phase and create one pending action per target.
+        db.call_tx({
+            let host = host.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO agent_state
+                        (agent_addr, state_key, state_value, owner_host_id, mailbox_generation)
+                     VALUES ('late@x.test','k','v',?1,1)",
+                    params![host],
+                )?;
+                tx.execute(
+                    "INSERT INTO activation_codes
+                        (code_hash, code_prefix, code_type, owner_host_id)
+                     VALUES ('late-hash','late','address',?1)",
+                    params![host],
+                )?;
+                tx.execute(
+                    "INSERT INTO attachments_meta
+                        (id, filename, sender_email, owner_host_id, mailbox_generation)
+                     VALUES ('late-att','f','late@x.test',?1,1)",
+                    params![host],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        runtime.rescan_cleanup_host(&host).await.unwrap();
+        assert_eq!(
+            job_state(db.clone(), host.clone()).await,
+            ("pending".into(), "client_records".into())
+        );
+        let pending_actions: i64 = db
+            .call({
+                let host = host.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM host_cleanup_actions
+                         WHERE host_id=?1 AND state='pending' AND kind IN
+                            ('agent_state','activation_code','attachments_meta')",
+                        params![host],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending_actions, 3);
+        for _ in 0..16 {
+            if runtime.process_cleanup_jobs_once().await.unwrap().is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            job_state(db.clone(), host.clone()).await,
+            ("completed".into(), "done".into())
+        );
+        let (remaining, done_actions): (i64, i64) = db
+            .call({
+                let host = host.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT
+                            (SELECT COUNT(*) FROM agent_state WHERE owner_host_id=?1)
+                          + (SELECT COUNT(*) FROM activation_codes WHERE owner_host_id=?1 AND revoked_at IS NULL)
+                          + (SELECT COUNT(*) FROM attachments_meta WHERE owner_host_id=?1),
+                            (SELECT COUNT(*) FROM host_cleanup_actions
+                             WHERE host_id=?1 AND state='done' AND kind IN
+                                ('agent_state','activation_code','attachments_meta'))",
+                        params![host],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(done_actions, 3);
+        // A rescan with no recreation leaves the completed job and its done actions untouched.
+        runtime.rescan_cleanup_host(&host).await.unwrap();
+        assert_eq!(
+            job_state(db.clone(), host.clone()).await,
+            ("completed".into(), "done".into())
+        );
+        // Recreating the same target is re-detected and its done action is requeued.
+        db.call_tx({
+            let host = host.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO agent_state
+                        (agent_addr, state_key, state_value, owner_host_id, mailbox_generation)
+                     VALUES ('late@x.test','k','again',?1,1)",
+                    params![host],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        runtime.rescan_cleanup_host(&host).await.unwrap();
+        let requeued: (String, i64) = db
+            .call({
+                let host = host.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state, attempts FROM host_cleanup_actions
+                         WHERE host_id=?1 AND kind='agent_state' AND target='late@x.test|k'",
+                        params![host],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(requeued.0, "pending");
+        assert!(
+            requeued.1 >= 2,
+            "recreated target must requeue a done action"
+        );
     }
 }

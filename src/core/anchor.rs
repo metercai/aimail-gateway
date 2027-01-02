@@ -633,7 +633,7 @@ pub async fn verify_anchor_claim(
     context: &AnchorClaimContext<'_>,
     now: u64,
 ) -> Result<AnchorRecord, AnchorVerifyError> {
-    let nonce = uuid::Uuid::new_v4().to_string();
+    let nonce = crate::core::profile::fresh_nonce64();
     let attested = source
         .get_anchor_attested(anchor_id, &nonce)
         .await
@@ -676,7 +676,7 @@ pub async fn verify_email_binding_anchor(
     email: &str,
     now: u64,
 ) -> Result<AnchorRecord, AnchorVerifyError> {
-    let nonce = uuid::Uuid::new_v4().to_string();
+    let nonce = crate::core::profile::fresh_nonce64();
     let attested = source
         .get_anchor_attested(anchor_id, &nonce)
         .await

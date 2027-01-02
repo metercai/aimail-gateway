@@ -620,7 +620,7 @@ async fn require_current_external_host_identity(
             "the Gateway has no pinned chain-owner trust roots for Host currentness",
         ));
     }
-    let nonce = uuid::Uuid::new_v4().to_string();
+    let nonce = crate::core::profile::fresh_nonce64();
     let attested = client
         .get_host_identity_status(&host_ref.host_id, &nonce)
         .await
@@ -3065,7 +3065,12 @@ mod tests {
             .is_none());
         let nonces = fx.source.host_identity_nonces();
         assert_eq!(nonces.len(), 3);
-        assert!(nonces.iter().all(|nonce| !nonce.is_empty()));
+        assert!(nonces.iter().all(|nonce| {
+            nonce.len() == 64
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }));
         assert_ne!(nonces[0], nonces[1]);
         assert_ne!(nonces[1], nonces[2]);
     }
@@ -3099,6 +3104,17 @@ mod tests {
             .to_string();
         let old_valid_until = first["valid_until"].as_i64().unwrap();
         // Ensure the renewal's valid_from/valid_until is strictly newer.
+        let first_record = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .get_external_address_binding(email)
+            .await
+            .unwrap()
+            .unwrap();
+        let old_vc = first_record.email_binding_vc_json.clone();
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
         let (app_id, challenge, created) = open_application(&fx, email, name, "renew").await;
@@ -3139,6 +3155,37 @@ mod tests {
             fx.source.get_anchor(&old_anchor).await.unwrap().revoked,
             "renewal revokes the previous EmailBinding anchor"
         );
+        // P2-7: renewal appends a new generation; it never overwrites the historical claim,
+        // anchor id or VC bytes.
+        let history: Vec<(i64, String, String, Option<String>)> = fx
+            .state
+            .factories
+            .email
+            .env_factory
+            .db
+            .call({
+                let email = email.to_string();
+                move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT version, state, email_binding_anchor_id, email_binding_vc_json
+                         FROM external_address_bindings WHERE email_address=?1 ORDER BY version ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![email], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!((history[0].0, history[0].1.as_str()), (1, "revoked"));
+        assert_eq!((history[1].0, history[1].1.as_str()), (2, "active"));
+        assert_eq!(history[0].2, old_anchor);
+        assert_eq!(history[0].3, old_vc);
+        assert_ne!(history[1].2, old_anchor);
     }
 
     #[tokio::test]

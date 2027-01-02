@@ -433,12 +433,24 @@ pub async fn issue_host_session(
     {
         return Err(ProfileError::from_code("host_lifecycle_mismatch"));
     }
+    // A fresh session must never be minted from a binding issued by a retired Gateway
+    // authority. Reconcile first (revoking stale active rows), then verify both the binding's
+    // issuer and its Gateway ServiceID against the freshly classified current authority.
+    profile.reconcile_gateway_issuer_rotation().await?;
     let current = post_check_issuer(
         &profile,
         &auth.host_id,
         &[&binding.client_did, &req.subject_did],
     )
     .await?;
+    if binding.issuer != current.key_did || binding.gateway_service_id != current.gateway_service_id
+    {
+        return Err(
+            ProfileError::from_code("authority_key_retired").with_detail(
+                "ClientHostBinding was issued by a different or retired Gateway authority",
+            ),
+        );
+    }
     let nonce = fresh_nonce64();
     let mut session = HostSession {
         profile: HOST_SESSION_PROFILE.into(),
@@ -462,6 +474,12 @@ pub async fn issue_host_session(
     let input = signing_input(HOST_SESSION_PROFILE, &session.unsigned_value()?)?;
     session.signature = sign_current_payload(&profile, &input).await?;
     session.verify_signature()?;
+    let still_current = profile.ensure_issuer_current().await?;
+    if still_current.key_did != session.issuer
+        || still_current.gateway_service_id != session.gateway_service_id
+    {
+        return Err(ProfileError::from_code("authority_key_retired"));
+    }
     let object_json = canonical_json(&session)?;
     let scopes_json = serde_json::to_string(&session.scopes)
         .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))?;
@@ -475,15 +493,25 @@ pub async fn issue_host_session(
     let db = profile.db.clone();
     db.call_tx(move |tx| {
         check_fence_tx(tx, &host_id)?;
-        let active: Option<(String, i64, String, String)> = tx
+        let active: Option<(String, i64, String, String, String, String)> = tx
             .query_row(
-                "SELECT state, valid_until, host_key_binding_hash, hia_id
+                "SELECT state, valid_until, host_key_binding_hash, hia_id, issuer,
+                        gateway_service_id
                  FROM client_host_bindings WHERE binding_id = ?1",
                 params![binding_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((state, valid_until, hkb, hia)) = active else {
+        let Some((state, valid_until, hkb, hia, issuer, gateway_service_id)) = active else {
             return Err(crate::core::errors::AppError::NotFound(
                 "client_host_binding_not_found".into(),
             ));
@@ -496,6 +524,13 @@ pub async fn issue_host_session(
         if hkb != session_for_tx.host_key_binding_hash || hia != session_for_tx.hia_id {
             return Err(crate::core::errors::AppError::Conflict(
                 "host_lifecycle_mismatch".into(),
+            ));
+        }
+        if issuer != session_for_tx.issuer
+            || gateway_service_id != session_for_tx.gateway_service_id
+        {
+            return Err(crate::core::errors::AppError::Conflict(
+                "authority_key_retired".into(),
             ));
         }
         consume_host_nonce_tx(tx, &host_id, &proof_nonce, HOST_SESSION_ISSUE_PURPOSE, now_i)?;
@@ -1105,7 +1140,7 @@ async fn load_external_evidence_row(
                         email_binding_anchor_id, email_binding_vc_json, valid_until, state,
                         mail_signing_did, key_agreement_public_key
                  FROM external_address_bindings WHERE lower(email_address) = lower(?1)
-                 ORDER BY CASE WHEN state = 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+                 ORDER BY version DESC LIMIT 1",
                 params![address],
                 |r| {
                     Ok(ExternalEvidenceRow {

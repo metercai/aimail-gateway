@@ -42,6 +42,7 @@ impl ProfileRuntime {
                      UNION SELECT owner_host_id FROM whitelists WHERE owner_host_id IS NOT NULL
                      UNION SELECT owner_host_id FROM attachment_permissions WHERE owner_host_id IS NOT NULL
                      UNION SELECT owner_host_id FROM agent_state WHERE owner_host_id IS NOT NULL
+                     UNION SELECT owner_host_id FROM attachments_meta WHERE owner_host_id IS NOT NULL
                      ORDER BY 1",
                 )?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -203,8 +204,19 @@ impl ProfileRuntime {
             return Ok(None);
         };
         let result = self.run_cleanup_job(&host_id).await;
-        if let Err(error) = result {
-            self.fail_cleanup_job(&host_id, &error).await?;
+        match result {
+            Ok(()) => {
+                // After-completion rescan: a target may have been recreated during the final
+                // sweep's commit window. Reopen immediately at the owning phase.
+                if self
+                    .get_cleanup_job(&host_id)
+                    .await?
+                    .is_some_and(|job| job.state == "completed")
+                {
+                    self.rescan_cleanup_host(&host_id).await?;
+                }
+            }
+            Err(error) => self.fail_cleanup_job(&host_id, &error).await?,
         }
         Ok(Some(host_id))
     }
@@ -273,56 +285,306 @@ impl ProfileRuntime {
             let Some(job) = self.get_cleanup_job(host_id).await? else {
                 return Ok(());
             };
-            if job.state == "completed" {
+            if job.state == "completed" || job.state == "blocked" || job.state != "running" {
                 return Ok(());
             }
-            if job.state == "blocked" {
-                return Ok(());
-            }
-            match job.phase.as_str() {
-                "external_anchors" => {
-                    self.cleanup_external_anchors(host_id).await?;
-                    self.advance_phase(host_id, "external_anchors", "external_applications")
-                        .await?;
-                }
-                "external_applications" => {
-                    self.cleanup_external_applications(host_id).await?;
-                    self.advance_phase(host_id, "external_applications", "external_bindings")
-                        .await?;
-                }
-                "external_bindings" => {
-                    self.cleanup_external_bindings(host_id).await?;
-                    self.advance_phase(host_id, "external_bindings", "client_sessions")
-                        .await?;
-                }
-                "client_sessions" => {
-                    self.cleanup_client_sessions(host_id).await?;
-                    self.advance_phase(host_id, "client_sessions", "client_records")
-                        .await?;
-                }
-                "client_records" => {
-                    self.cleanup_client_records(host_id).await?;
-                    self.advance_phase(host_id, "client_records", "pending_deliveries")
-                        .await?;
-                }
-                "pending_deliveries" => {
-                    self.cleanup_pending_deliveries(host_id).await?;
-                    self.advance_phase(host_id, "pending_deliveries", "mailbox_quarantine")
-                        .await?;
-                }
-                "mailbox_quarantine" => {
-                    self.cleanup_mailbox_quarantine(host_id).await?;
-                    self.advance_phase(host_id, "mailbox_quarantine", "final_sweep")
-                        .await?;
-                }
+            let phase = job.phase.clone();
+            let targets = self.phase_targets(host_id, &phase).await?;
+            self.action_pending(host_id, &phase, &targets).await?;
+            let outcome = match phase.as_str() {
+                "external_anchors" => self.cleanup_external_anchors(host_id).await,
+                "external_applications" => self.cleanup_external_applications(host_id).await,
+                "external_bindings" => self.cleanup_external_bindings(host_id).await,
+                "client_sessions" => self.cleanup_client_sessions(host_id).await,
+                "client_records" => self.cleanup_client_records(host_id).await,
+                "pending_deliveries" => self.cleanup_pending_deliveries(host_id).await,
+                "mailbox_quarantine" => self.cleanup_mailbox_quarantine(host_id).await,
                 "final_sweep" => {
-                    self.cleanup_final_sweep(host_id).await?;
-                    return Ok(());
+                    let active = self.active_cleanup_targets(host_id).await?;
+                    if !active.is_empty() {
+                        // A target recreated after its phase completed is re-detected here. Record
+                        // failed/requeue actions and move the job back to the earliest owning phase.
+                        let mut target_pairs = Vec::new();
+                        for (phase, kind, target) in &active {
+                            target_pairs.push((kind.clone(), target.clone()));
+                            let _ = phase;
+                        }
+                        self.action_failed(
+                            host_id,
+                            "final_sweep",
+                            &target_pairs,
+                            "requeued_active_asset",
+                        )
+                        .await?;
+                        self.requeue_to_earliest_phase(host_id, &active).await?;
+                        return Ok(());
+                    }
+                    self.cleanup_final_sweep(host_id).await
                 }
                 "done" => return Ok(()),
-                _ => return Err(ProfileError::from_code("host_cleanup_blocked")),
+                _ => Err(ProfileError::from_code("host_cleanup_blocked")),
+            };
+            match outcome {
+                Ok(()) => {
+                    self.action_done(host_id, &phase, &targets).await?;
+                    if phase == "final_sweep" {
+                        return Ok(());
+                    }
+                    let next = match phase.as_str() {
+                        "external_anchors" => "external_applications",
+                        "external_applications" => "external_bindings",
+                        "external_bindings" => "client_sessions",
+                        "client_sessions" => "client_records",
+                        "client_records" => "pending_deliveries",
+                        "pending_deliveries" => "mailbox_quarantine",
+                        "mailbox_quarantine" => "final_sweep",
+                        _ => return Err(ProfileError::from_code("host_cleanup_blocked")),
+                    };
+                    self.advance_phase(host_id, &phase, next).await?;
+                }
+                Err(error) => {
+                    self.action_failed(host_id, &phase, &targets, &error.code)
+                        .await?;
+                    return Err(error);
+                }
             }
         }
+    }
+
+    /// Active cleanup targets grouped by owning phase. Every Profile-owned table is represented;
+    /// audit-only tables (reset events, transfer/leave/rebind, cleanup actions/audit) are not
+    /// active assets. A quarantined mailbox leaf is only complete after reset.
+    async fn active_cleanup_targets(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<(String, String, String)>, ProfileError> {
+        let host = host_id.to_string();
+        self.db
+            .call(move |conn| {
+                let queries: &[(&str, &str, &str)] = &[
+                    ("external_anchors", "anchor",
+                     "SELECT anchor_id FROM (
+                        SELECT anchor_id FROM email_binding_references WHERE owner_host_id=?1 AND state='active' AND binding_kind='external_address'
+                        UNION SELECT anchor_id FROM did_bindings WHERE owner_host_id=?1 AND active=1 AND binding_kind='external_address'
+                        UNION SELECT email_binding_anchor_id FROM external_address_bindings WHERE owner_host_id=?1 AND state IN ('active','unbound')
+                      )"),
+                    ("external_applications", "external_application",
+                     "SELECT application_id FROM external_binding_applications WHERE owner_host_id=?1 AND state IN ('pending_host_confirmation','awaiting_mail','mail_sent')"),
+                    ("external_bindings", "external_binding",
+                     "SELECT binding_id FROM external_address_bindings WHERE owner_host_id=?1 AND state IN ('active','unbound')"),
+                    ("external_bindings", "address_host_binding",
+                     "SELECT binding_hash FROM address_host_bindings WHERE owner_host_id=?1 AND state='active'"),
+                    ("external_bindings", "did_binding",
+                     "SELECT did || '|' || address || '|' || purpose FROM did_bindings WHERE owner_host_id=?1 AND active=1 AND binding_kind='external_address'"),
+                    ("client_sessions", "client_host_binding",
+                     "SELECT binding_id FROM client_host_bindings WHERE owner_host_id=?1 AND state IN ('active','expired')"),
+                    ("client_sessions", "host_session",
+                     "SELECT session_id FROM host_sessions WHERE owner_host_id=?1 AND state IN ('active','expired')"),
+                    ("client_records", "anchor",
+                     "SELECT anchor_id FROM (
+                        SELECT anchor_id FROM email_binding_references WHERE owner_host_id=?1 AND state='active' AND binding_kind='internal_client'
+                        UNION SELECT anchor_id FROM did_bindings WHERE owner_host_id=?1 AND active=1 AND binding_kind='internal_client'
+                      )"),
+                    ("client_records", "address_membership",
+                     "SELECT address FROM aimail_client_addresses WHERE owner_host_id=?1"),
+                    ("client_records", "api_key",
+                     "SELECT CAST(id AS TEXT) FROM api_keys WHERE owner_host_id=?1 AND is_active=1"),
+                    ("client_records", "activation_code",
+                     "SELECT CAST(id AS TEXT) FROM activation_codes WHERE owner_host_id=?1 AND revoked_at IS NULL"),
+                    ("client_records", "whitelist",
+                     "SELECT CAST(id AS TEXT) FROM whitelists WHERE owner_host_id=?1 AND is_active=1"),
+                    ("client_records", "attachment_permission",
+                     "SELECT CAST(id AS TEXT) FROM attachment_permissions WHERE owner_host_id=?1"),
+                    ("client_records", "attachments_meta",
+                     "SELECT id FROM attachments_meta WHERE owner_host_id=?1"),
+                    ("client_records", "agent_state",
+                     "SELECT agent_addr || '|' || state_key FROM agent_state WHERE owner_host_id=?1"),
+                    ("pending_deliveries", "pending_delivery",
+                     "SELECT CAST(id AS TEXT) FROM pending_deliveries WHERE owner_host_id=?1 AND status='pending' AND cancelled_at IS NULL"),
+                    ("pending_deliveries", "email",
+                     "SELECT id FROM emails WHERE owner_host_id=?1 AND status IN ('readying','ready','sending') AND cancelled_at IS NULL"),
+                    ("mailbox_quarantine", "mailbox_leaf",
+                     "SELECT email_address FROM address_workspace_binding WHERE owner_host_id=?1 AND NOT (mailbox_state='quarantined' AND mailbox_reset_required=1)"),
+                ];
+                let mut out = Vec::new();
+                for (phase, kind, sql) in queries {
+                    let mut stmt = conn.prepare(sql)?;
+                    let rows = stmt.query_map(params![host], |r| r.get::<_, String>(0))?;
+                    for row in rows {
+                        let target = row?;
+                        if !target.trim().is_empty() {
+                            out.push(((*phase).to_string(), (*kind).to_string(), target));
+                        }
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
+    }
+
+    async fn phase_targets(
+        &self,
+        host_id: &str,
+        phase: &str,
+    ) -> Result<Vec<(String, String)>, ProfileError> {
+        let all = self.active_cleanup_targets(host_id).await?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (p, kind, target) in all {
+            if p == phase && seen.insert((kind.clone(), target.clone())) {
+                out.push((kind, target));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn action_pending(
+        &self,
+        host_id: &str,
+        phase: &str,
+        targets: &[(String, String)],
+    ) -> Result<(), ProfileError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let host = host_id.to_string();
+        let phase = phase.to_string();
+        let targets = targets.to_vec();
+        let now = super::chain::unix_now() as i64;
+        self.db
+            .call_tx(move |tx| {
+                for (kind, target) in targets {
+                    let key = format!("{host}:{kind}:{target}");
+                    tx.execute(
+                        "INSERT INTO host_cleanup_actions
+                            (action_key, host_id, kind, target, state, attempts, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 'pending', 1, ?5)
+                         ON CONFLICT(action_key) DO UPDATE SET
+                            state='pending', last_error_code=NULL, updated_at=?5,
+                            attempts=CASE WHEN host_cleanup_actions.state='done'
+                                          THEN host_cleanup_actions.attempts + 1
+                                          ELSE host_cleanup_actions.attempts END",
+                        params![key, host, kind, target, now],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE host_cleanup_jobs SET updated_at=?2 WHERE host_id=?1 AND phase=?3",
+                    params![host, now, phase],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
+    }
+
+    async fn action_done(
+        &self,
+        host_id: &str,
+        _phase: &str,
+        targets: &[(String, String)],
+    ) -> Result<(), ProfileError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let host = host_id.to_string();
+        let targets = targets.to_vec();
+        let now = super::chain::unix_now() as i64;
+        self.db
+            .call_tx(move |tx| {
+                for (kind, target) in targets {
+                    let key = format!("{host}:{kind}:{target}");
+                    tx.execute(
+                        "INSERT INTO host_cleanup_actions
+                            (action_key, host_id, kind, target, state, attempts, last_error_code, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 'done', 1, NULL, ?5)
+                         ON CONFLICT(action_key) DO UPDATE SET
+                            state='done', last_error_code=NULL, updated_at=?5,
+                            attempts=CASE WHEN host_cleanup_actions.state='pending'
+                                          THEN host_cleanup_actions.attempts + 1
+                                          ELSE host_cleanup_actions.attempts END",
+                        params![key, host, kind, target, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
+    }
+
+    async fn action_failed(
+        &self,
+        host_id: &str,
+        _phase: &str,
+        targets: &[(String, String)],
+        error_code: &str,
+    ) -> Result<(), ProfileError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let host = host_id.to_string();
+        let targets = targets.to_vec();
+        let error_code = error_code.to_string();
+        let now = super::chain::unix_now() as i64;
+        self.db
+            .call_tx(move |tx| {
+                for (kind, target) in targets {
+                    let key = format!("{host}:{kind}:{target}");
+                    tx.execute(
+                        "INSERT INTO host_cleanup_actions
+                            (action_key, host_id, kind, target, state, attempts, last_error_code, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 'failed', 1, ?5, ?6)
+                         ON CONFLICT(action_key) DO UPDATE SET
+                            state='failed', last_error_code=?5, updated_at=?6,
+                            attempts=CASE WHEN host_cleanup_actions.state='pending'
+                                          THEN host_cleanup_actions.attempts + 1
+                                          ELSE host_cleanup_actions.attempts END",
+                        params![key, host, kind, target, error_code, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
+    }
+
+    async fn requeue_to_earliest_phase(
+        &self,
+        host_id: &str,
+        targets: &[(String, String, String)],
+    ) -> Result<(), ProfileError> {
+        const ORDER: &[&str] = &[
+            "external_anchors",
+            "external_applications",
+            "external_bindings",
+            "client_sessions",
+            "client_records",
+            "pending_deliveries",
+            "mailbox_quarantine",
+        ];
+        let phase = ORDER
+            .iter()
+            .find(|phase| targets.iter().any(|(p, _, _)| p == *phase))
+            .copied()
+            .unwrap_or("final_sweep")
+            .to_string();
+        let host = host_id.to_string();
+        let now = super::chain::unix_now() as i64;
+        self.db
+            .call_tx(move |tx| {
+                tx.execute(
+                    "UPDATE host_cleanup_jobs
+                     SET phase=?2, state='retry_wait', next_attempt_at=?3,
+                         lease_owner=NULL, lease_expires_at=NULL, updated_at=?3,
+                         completed_at=NULL, last_error_code='cleanup_requeued',
+                         last_error_detail='active target recreated'
+                     WHERE host_id=?1",
+                    params![host, phase, now],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
     }
 
     async fn advance_phase(&self, host_id: &str, from: &str, to: &str) -> Result<(), ProfileError> {
@@ -338,13 +600,6 @@ impl ProfileRuntime {
                          lease_owner = ?4, lease_expires_at = ?5, updated_at = ?6
                      WHERE host_id = ?1 AND phase = ?2",
                     params![host_id, from, to, WORKER_ID, now + 60, now],
-                )?;
-                tx.execute(
-                    "INSERT INTO host_cleanup_actions
-                        (action_key, host_id, kind, target, state, attempts, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'done', 1, ?5)
-                     ON CONFLICT(action_key) DO UPDATE SET state = 'done', updated_at = ?5",
-                    params![format!("{host_id}:{from}"), host_id, from, host_id, now],
                 )?;
                 Ok(())
             })
@@ -619,6 +874,7 @@ impl ProfileRuntime {
                 )?;
                 tx.execute("UPDATE whitelists SET is_active = 0 WHERE owner_host_id = ?1", params![host])?;
                 tx.execute("DELETE FROM attachment_permissions WHERE owner_host_id = ?1", params![host])?;
+                tx.execute("DELETE FROM attachments_meta WHERE owner_host_id = ?1", params![host])?;
                 tx.execute("DELETE FROM agent_state WHERE owner_host_id = ?1", params![host])?;
                 Ok(())
             })
@@ -658,7 +914,7 @@ impl ProfileRuntime {
             .call_tx(move |tx| {
                 let quarantined = tx.execute(
                     "UPDATE address_workspace_binding
-                     SET owner_host_id = NULL, mailbox_state = 'quarantined',
+                     SET mailbox_state = 'quarantined',
                          mailbox_reset_required = 1, welcome_state = 'cancelled',
                          welcome_ready = 0, updated_at = ?2
                      WHERE owner_host_id = ?1",
@@ -678,6 +934,32 @@ impl ProfileRuntime {
     }
 
     async fn cleanup_final_sweep(&self, host_id: &str) -> Result<(), ProfileError> {
+        // The mailbox leaf must be verified quarantine/required, not merely absent from the
+        // active-asset query. The owner is intentionally retained until an admin reset records
+        // the old owner in the reset event.
+        let host_for_leaf = host_id.to_string();
+        let leaf: (i64, i64) = self
+            .db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT
+                        (SELECT COUNT(*) FROM address_workspace_binding
+                         WHERE owner_host_id = ?1
+                           AND (mailbox_state <> 'quarantined' OR mailbox_reset_required <> 1)),
+                        (SELECT COUNT(*) FROM address_workspace_binding
+                         WHERE owner_host_id = ?1 AND mailbox_state = 'quarantined'
+                           AND mailbox_reset_required = 1)",
+                    params![host_for_leaf],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))?;
+        if leaf.0 > 0 {
+            return Err(ProfileError::from_code("host_cleanup_blocked")
+                .with_detail("final sweep finds a non-quarantined mailbox leaf"));
+        }
         if self.has_active_owner_assets(host_id).await? {
             return Err(ProfileError::from_code("host_cleanup_blocked")
                 .with_detail("final sweep still finds owner-scoped active assets"));
@@ -710,34 +992,117 @@ impl ProfileRuntime {
     }
 
     async fn has_active_owner_assets(&self, host_id: &str) -> Result<bool, ProfileError> {
+        Ok(!self.active_cleanup_targets(host_id).await?.is_empty())
+    }
+
+    /// Scan every fenced Host and all durable owner tables/anchor references. Missing jobs are
+    /// created; completed or blocked jobs with active targets are reopened at the earliest phase
+    /// that owns a live target. Already-running work is never rewritten by a rescan.
+    pub async fn rescan_cleanup_jobs(&self) -> Result<(), ProfileError> {
+        for host_id in self.owned_host_ids().await? {
+            if let Err(error) = self.rescan_cleanup_host(&host_id).await {
+                tracing::warn!(
+                    operation = "profile_cleanup_rescan_host_failed",
+                    host_id = %host_id,
+                    error = %error
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn rescan_cleanup_host(&self, host_id: &str) -> Result<(), ProfileError> {
+        let Some(fence) = self.get_fence(host_id).await? else {
+            return Ok(());
+        };
+        let active = self.active_cleanup_targets(host_id).await?;
+        let job = self.get_cleanup_job(host_id).await?;
+        let earliest = earliest_phase(&active);
         let host = host_id.to_string();
-        self.db
-            .call(move |conn| {
-                let checks = [
-                    "SELECT COUNT(*) FROM client_host_bindings WHERE owner_host_id = ?1 AND state IN ('active','expired')",
-                    "SELECT COUNT(*) FROM host_sessions WHERE owner_host_id = ?1 AND state IN ('active','expired')",
-                    "SELECT COUNT(*) FROM aimail_client_addresses WHERE owner_host_id = ?1",
-                    "SELECT COUNT(*) FROM address_host_bindings WHERE owner_host_id = ?1 AND state = 'active'",
-                    "SELECT COUNT(*) FROM external_address_bindings WHERE owner_host_id = ?1 AND state IN ('active','unbound')",
-                    "SELECT COUNT(*) FROM external_binding_applications WHERE owner_host_id = ?1 AND state IN ('pending_host_confirmation','awaiting_mail','mail_sent')",
-                    "SELECT COUNT(*) FROM did_bindings WHERE owner_host_id = ?1 AND active = 1",
-                    "SELECT COUNT(*) FROM email_binding_references WHERE owner_host_id = ?1 AND state = 'active'",
-                    "SELECT COUNT(*) FROM pending_deliveries WHERE owner_host_id = ?1 AND status = 'pending' AND cancelled_at IS NULL",
-                    "SELECT COUNT(*) FROM emails WHERE owner_host_id = ?1 AND status IN ('readying','ready','sending') AND cancelled_at IS NULL",
-                    "SELECT COUNT(*) FROM api_keys WHERE owner_host_id = ?1 AND is_active = 1",
-                    "SELECT COUNT(*) FROM whitelists WHERE owner_host_id = ?1 AND is_active = 1",
-                    "SELECT COUNT(*) FROM attachment_permissions WHERE owner_host_id = ?1",
-                ];
-                for sql in checks {
-                    let count: i64 = conn.query_row(sql, params![host], |r| r.get(0))?;
-                    if count > 0 {
-                        return Ok(true);
-                    }
+        let now = super::chain::unix_now() as i64;
+        match job {
+            None => {
+                self.db
+                    .call_tx(move |tx| {
+                        tx.execute(
+                            "INSERT INTO host_cleanup_jobs
+                                (host_id, state, phase, attempts, next_attempt_at,
+                                 mailbox_reset_required, created_at, updated_at)
+                             VALUES (?1, 'pending', ?2, 0, ?3, 0, ?3, ?3)
+                             ON CONFLICT(host_id) DO NOTHING",
+                            params![host, earliest, now],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| {
+                        ProfileError::from_code("internal_error").with_detail(e.to_string())
+                    })?;
+            }
+            Some(job) if job.state == "completed" => {
+                if active.is_empty() {
+                    return Ok(());
                 }
-                Ok(false)
-            })
-            .await
-            .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
+                let host = host_id.to_string();
+                let phase = earliest.clone();
+                self.db
+                    .call_tx(move |tx| {
+                        tx.execute(
+                            "UPDATE host_cleanup_jobs
+                             SET state='pending', phase=?2, attempts=0, completed_at=NULL,
+                                 next_attempt_at=?3, lease_owner=NULL, lease_expires_at=NULL,
+                                 last_error_code=NULL, last_error_detail=NULL, updated_at=?3
+                             WHERE host_id=?1 AND state='completed'",
+                            params![host, phase, now],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| {
+                        ProfileError::from_code("internal_error").with_detail(e.to_string())
+                    })?;
+            }
+            Some(job) if job.state == "blocked" => {
+                if active.is_empty() || fence.attestation_state != "verified" {
+                    return Ok(());
+                }
+                let host = host_id.to_string();
+                let phase = earliest.clone();
+                self.db
+                    .call_tx(move |tx| {
+                        tx.execute(
+                            "UPDATE host_cleanup_jobs
+                             SET state='pending', phase=?2, attempts=0, completed_at=NULL,
+                                 next_attempt_at=?3, lease_owner=NULL, lease_expires_at=NULL,
+                                 last_error_code=NULL, last_error_detail=NULL, updated_at=?3
+                             WHERE host_id=?1 AND state='blocked'",
+                            params![host, phase, now],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| {
+                        ProfileError::from_code("internal_error").with_detail(e.to_string())
+                    })?;
+            }
+            Some(_) => {}
+        }
+        // Reset/record pending per-target ledger entries for every currently active target.
+        for phase in [
+            "external_anchors",
+            "external_applications",
+            "external_bindings",
+            "client_sessions",
+            "client_records",
+            "pending_deliveries",
+            "mailbox_quarantine",
+        ] {
+            let targets = self.phase_targets(host_id, phase).await?;
+            if !targets.is_empty() {
+                self.action_pending(host_id, phase, &targets).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Background lifecycle poller and cleanup driver. Cancellation is cooperative.
@@ -746,9 +1111,18 @@ impl ProfileRuntime {
         cancel: tokio_util::sync::CancellationToken,
     ) {
         let interval = self.host_poll_interval_secs.max(1);
+        let rescan_interval = self.cleanup_rescan_interval_secs.clamp(5, 300);
+        let mut next_rescan = tokio::time::Instant::now();
         loop {
             if let Err(error) = self.poll_owned_hosts().await {
                 tracing::warn!(operation = "profile_poll_tick_failed", error = %error);
+            }
+            if next_rescan <= tokio::time::Instant::now() {
+                if let Err(error) = self.rescan_cleanup_jobs().await {
+                    tracing::warn!(operation = "profile_cleanup_rescan_failed", error = %error);
+                }
+                next_rescan =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(rescan_interval);
             }
             for _ in 0..32 {
                 match self.process_cleanup_jobs_once().await {
@@ -768,4 +1142,22 @@ impl ProfileRuntime {
             }
         }
     }
+}
+
+fn earliest_phase(targets: &[(String, String, String)]) -> String {
+    const ORDER: &[&str] = &[
+        "external_anchors",
+        "external_applications",
+        "external_bindings",
+        "client_sessions",
+        "client_records",
+        "pending_deliveries",
+        "mailbox_quarantine",
+    ];
+    ORDER
+        .iter()
+        .find(|phase| targets.iter().any(|(p, _, _)| p == *phase))
+        .copied()
+        .unwrap_or("external_anchors")
+        .to_string()
 }

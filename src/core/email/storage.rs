@@ -56,16 +56,36 @@ impl Database {
     ) -> AppResult<AttachmentPermissionRecord> {
         let (attachment_id, user_email) = (attachment_id.to_string(), user_email.to_string());
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO attachment_permissions (attachment_id, user_email, created_at) VALUES (?1, ?2, ?3)",
-                params![attachment_id, user_email, now],
+        self.call_tx(move |tx| {
+            let owner_generation: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT owner_host_id, mailbox_generation FROM aimail_client_addresses
+                     WHERE lower(address)=lower(?1) AND owner_host_id IS NOT NULL",
+                    params![user_email],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((owner, _)) = owner_generation.as_ref() {
+                crate::core::storage::require_owner_live_tx(tx, Some(owner))?;
+            }
+            let (owner, generation) = owner_generation
+                .map(|(o, g)| (Some(o), Some(g)))
+                .unwrap_or((None, None));
+            tx.execute(
+                "INSERT INTO attachment_permissions
+                    (attachment_id, user_email, created_at, owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![attachment_id, user_email, now, owner, generation],
             )?;
-            let id = conn.last_insert_rowid();
+            let id = tx.last_insert_rowid();
             Ok(AttachmentPermissionRecord {
-                id, attachment_id, user_email, created_at: now,
+                id,
+                attachment_id,
+                user_email,
+                created_at: now,
             })
-        }).await
+        })
+        .await
     }
 
     pub async fn list_attachment_permissions(
@@ -151,16 +171,202 @@ impl Database {
         let (content_type,) = (content_type.map(String::from),);
         let mail_id_json = mail_id.map(|ids| serde_json::to_string(ids).unwrap_or_default());
         let mail_id_vec = mail_id.map(|ids| ids.to_vec());
+        let mail_id_lookup = mail_id_vec.clone();
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO attachments_meta (id, filename, content_type, sender_email, mail_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, filename, content_type, sender_email, mail_id_json, now],
+        self.call_tx(move |tx| {
+            let mut owner_generation: Option<(String, i64)> = None;
+            if let Some(email_ids) = mail_id_lookup.as_deref() {
+                for email_id in email_ids {
+                    owner_generation = tx
+                        .query_row(
+                            "SELECT owner_host_id, mailbox_generation FROM emails
+                             WHERE id=?1 AND owner_host_id IS NOT NULL",
+                            params![email_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if owner_generation.is_some() {
+                        break;
+                    }
+                }
+            }
+            if owner_generation.is_none() {
+                owner_generation = tx
+                    .query_row(
+                        "SELECT owner_host_id, mailbox_generation FROM aimail_client_addresses
+                         WHERE lower(address)=lower(?1) AND owner_host_id IS NOT NULL",
+                        params![sender_email],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+            }
+            if let Some((owner, _)) = owner_generation.as_ref() {
+                crate::core::storage::require_owner_live_tx(tx, Some(owner))?;
+            }
+            let (owner, generation) = owner_generation
+                .map(|(o, g)| (Some(o), Some(g)))
+                .unwrap_or((None, None));
+            tx.execute(
+                "INSERT INTO attachments_meta
+                    (id, filename, content_type, sender_email, mail_id, created_at,
+                     owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    filename,
+                    content_type,
+                    sender_email,
+                    mail_id_json,
+                    now,
+                    owner,
+                    generation
+                ],
             )?;
             Ok(AttachmentMetaRecord {
-                id, filename, content_type, sender_email, mail_id: mail_id_vec, created_at: now,
+                id,
+                filename,
+                content_type,
+                sender_email,
+                mail_id: mail_id_vec,
+                created_at: now,
             })
-        }).await
+        })
+        .await
+    }
+
+    /// Insert attachment bytes metadata and its initial download permission atomically, pinned to
+    /// the caller's current Profile owner/generation. Legacy ownerless calls bind NULL owner and
+    /// are refused if the address acquired an owner in the meantime.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_attachment_meta_permission_scoped(
+        &self,
+        id: &str,
+        filename: &str,
+        content_type: Option<&str>,
+        sender_email: &str,
+        mail_id: Option<&[String]>,
+        recipient_email: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<AttachmentMetaRecord> {
+        let (id, filename, sender_email, recipient_email) = (
+            id.to_string(),
+            filename.to_string(),
+            sender_email.to_string(),
+            recipient_email.to_string(),
+        );
+        let content_type = content_type.map(String::from);
+        let mail_id_json = mail_id.map(|ids| serde_json::to_string(ids).unwrap_or_default());
+        let mail_id_vec = mail_id.map(|ids| ids.to_vec());
+        let owner = owner_host_id.map(str::to_string);
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.call_tx(move |tx| {
+            crate::core::storage::require_pc_scope_tx(
+                tx,
+                &sender_email,
+                owner.as_deref(),
+                generation,
+            )?;
+            tx.execute(
+                "INSERT INTO attachments_meta
+                    (id, filename, content_type, sender_email, mail_id, created_at,
+                     owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    filename,
+                    content_type,
+                    sender_email,
+                    mail_id_json,
+                    now,
+                    owner,
+                    generation
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO attachment_permissions
+                    (attachment_id, user_email, created_at, owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, recipient_email, now, owner, generation],
+            )?;
+            Ok(AttachmentMetaRecord {
+                id,
+                filename,
+                content_type,
+                sender_email,
+                mail_id: mail_id_vec,
+                created_at: now,
+            })
+        })
+        .await
+    }
+
+    /// Owner/generation-filtered metadata read. Legacy ownerless requests see only NULL owner.
+    pub async fn get_attachment_meta_scoped(
+        &self,
+        id: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<Option<AttachmentMetaRecord>> {
+        let id = id.to_string();
+        let owner = owner_host_id.map(str::to_string);
+        self.call(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, filename, content_type, sender_email, mail_id, created_at
+                     FROM attachments_meta
+                     WHERE id = ?1
+                       AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                            OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+                    params![id, owner, generation],
+                    attachment_meta_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// Atomically verify an attachment download against the pinned mailbox scope, then consume
+    /// the permission. A quarantined/reset/rescoped mailbox can no longer download old bytes.
+    pub async fn consume_download_scoped(
+        &self,
+        attachment_id: &str,
+        user_email: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<bool> {
+        let attachment_id = attachment_id.to_string();
+        let user_email = user_email.to_string();
+        let owner = owner_host_id.map(str::to_string);
+        self.call_tx(move |tx| {
+            crate::core::storage::require_pc_scope_tx(
+                tx,
+                &user_email,
+                owner.as_deref(),
+                generation,
+            )?;
+            let owned: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM attachments_meta
+                 WHERE id = ?1
+                   AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                        OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+                params![attachment_id, owner, generation],
+                |r| r.get(0),
+            )?;
+            if owned == 0 {
+                return Ok(false);
+            }
+            let deleted = tx.execute(
+                "DELETE FROM attachment_permissions
+                 WHERE attachment_id = ?1 AND user_email = ?2
+                   AND ((owner_host_id = ?3 AND mailbox_generation = ?4)
+                        OR (owner_host_id IS NULL AND ?3 IS NULL AND ?4 IS NULL))",
+                params![attachment_id, user_email, owner, generation],
+            )?;
+            Ok(deleted > 0)
+        })
+        .await
     }
 
     /// Look up a single attachment by ID.
@@ -388,15 +594,68 @@ impl Database {
         let attachments_owned = attachments.map(String::from);
         let headers_owned = headers.map(String::from);
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO emails (id, status, system_id, direction, sender, recipients, endpoints, subject, body, headers, attachments, send_count, max_attempts, last_sent_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14)",
+        // Resolve the owning mailbox for this message before insertion. Outbound mail follows
+        // the sender; inbound mail follows the first owner-bound recipient. The fence check and
+        // insert share one transaction so retirement cannot race a fresh mail into the box.
+        let recipient_candidates: Vec<String> =
+            serde_json::from_str::<serde_json::Value>(&recipients)
+                .ok()
+                .map(|value| {
+                    let mut out = Vec::new();
+                    for key in ["to", "cc", "bcc"] {
+                        if let Some(items) = value.get(key).and_then(|v| v.as_array()) {
+                            out.extend(items.iter().filter_map(|v| v.as_str()).map(String::from));
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default();
+        self.call_tx(move |tx| {
+            let lookup_owner = |address: &str| -> AppResult<Option<(String, i64)>> {
+                tx.query_row(
+                    "SELECT owner_host_id, mailbox_generation FROM aimail_client_addresses
+                     WHERE lower(address)=lower(?1) AND owner_host_id IS NOT NULL",
+                    params![address],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(Into::into)
+            };
+            let mut owner_generation: Option<(String, i64)> = None;
+            if direction == "outbound" {
+                owner_generation = lookup_owner(&sender)?;
+            } else {
+                for recipient in &recipient_candidates {
+                    if let Some(found) = lookup_owner(recipient)? {
+                        owner_generation = Some(found);
+                        break;
+                    }
+                }
+            }
+            if let Some((owner, _)) = owner_generation.as_ref() {
+                let fenced: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM host_retirements WHERE host_id = ?1",
+                        params![owner],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if fenced.is_some() {
+                    return Err(crate::core::errors::AppError::Conflict(
+                        "host_retired".into(),
+                    ));
+                }
+            }
+            let owner_host_id = owner_generation.as_ref().map(|(owner, _)| owner.clone());
+            let mailbox_generation = owner_generation.as_ref().map(|(_, generation)| *generation);
+            tx.execute(
+                "INSERT INTO emails (id, status, system_id, direction, sender, recipients, endpoints, subject, body, headers, attachments, send_count, max_attempts, last_sent_at, created_at, owner_host_id, mailbox_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16)",
                 // Every email is born 'readying' (preparing). The trigger path
                 // claims it readying→sending for first delivery; the tick never
                 // sees 'readying', so a half-prepared payload can never be
                 // delivered early. Crash recovery (batch Flow 0) flips
                 // complete 'readying' rows to 'ready' or discards partial ones.
-                params![id, "readying", system_id, direction, sender, recipients, endpoints_owned, subject_owned, body_owned, headers_owned, attachments_owned, max_attempts, now.clone(), now],
+                params![id, "readying", system_id, direction, sender, recipients, endpoints_owned, subject_owned, body_owned, headers_owned, attachments_owned, max_attempts, now.clone(), now, owner_host_id, mailbox_generation],
             )?;
             Ok(EmailRecord {
                 id, status: "readying".into(), system_id, direction, sender, recipients, subject: subject_owned,
@@ -440,7 +699,7 @@ impl Database {
             // Wrapped in a transaction so UPDATE + SELECT are atomic —
             // prevents orphaned 'sending' state if SELECT fails.
             let rows = tx.execute(
-                "UPDATE emails SET status = 'sending', last_sent_at = (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id = ?1 AND status IN ('readying', 'ready')",
+                "UPDATE emails SET status = 'sending', last_sent_at = (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id = ?1 AND status IN ('readying', 'ready') AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id))",
                 params![id],
             )?;
             if rows == 0 {
@@ -462,7 +721,7 @@ impl Database {
     pub async fn count_pending_emails(&self) -> AppResult<i64> {
         self.call(|conn| {
             let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM emails WHERE status IN ('ready', 'readying')",
+                "SELECT COUNT(*) FROM emails WHERE status IN ('ready', 'readying') AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id))",
                 params![],
                 |r| r.get(0),
             )?;
@@ -520,7 +779,7 @@ impl Database {
         let cutoff = cutoff.to_string();
         self.call(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "{} WHERE status = 'readying' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2",
+                "{} WHERE status = 'readying' AND created_at < ?1 AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id)) ORDER BY created_at ASC LIMIT ?2",
                 EMAIL_SELECT
             ))?;
             let rows = stmt.query_map(params![cutoff, limit], email_row)?;
@@ -540,7 +799,7 @@ impl Database {
         let id = id.to_string();
         self.call(move |conn| {
             let rows = conn.execute(
-                "UPDATE emails SET status = 'ready' WHERE id = ?1 AND status = 'readying'",
+                "UPDATE emails SET status = 'ready' WHERE id = ?1 AND status = 'readying' AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id))",
                 params![id],
             )?;
             Ok(rows > 0)
@@ -560,7 +819,7 @@ impl Database {
                 // strftime('%Y-%m-%dT%H:%M:%SZ', 'now') truncates to seconds, and 'Z' > '.'
                 // in ASCII, so "2026-07-23T10:00:00Z" > "2026-07-23T10:00:00.999Z" — misses retries.
                 // Fix: append '.999Z' to include all milliseconds within the current second.
-                &format!("{} WHERE status = 'ready' AND send_count < max_attempts AND (next_retry_at IS NULL OR next_retry_at <= strftime('%Y-%m-%dT%H:%M:%S.', 'now') || '999Z') ORDER BY next_retry_at ASC LIMIT ?1", EMAIL_SELECT),
+                &format!("{} WHERE status = 'ready' AND send_count < max_attempts AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id)) AND (next_retry_at IS NULL OR next_retry_at <= strftime('%Y-%m-%dT%H:%M:%S.', 'now') || '999Z') ORDER BY next_retry_at ASC LIMIT ?1", EMAIL_SELECT),
             )?;
             let rows = stmt.query_map(params![limit], email_row)?;
             let mut results = Vec::new();
@@ -573,7 +832,7 @@ impl Database {
     pub async fn get_overlimit_emails(&self, limit: i32) -> AppResult<Vec<EmailRecord>> {
         self.call(move |conn| {
             let mut stmt = conn.prepare(
-                &format!("{} WHERE status = 'ready' AND send_count >= max_attempts ORDER BY last_sent_at ASC LIMIT ?1", EMAIL_SELECT),
+                &format!("{} WHERE status = 'ready' AND send_count >= max_attempts AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id)) ORDER BY last_sent_at ASC LIMIT ?1", EMAIL_SELECT),
             )?;
             let rows = stmt.query_map(params![limit], email_row)?;
             let mut results = Vec::new();
@@ -602,10 +861,13 @@ impl Database {
             record.send_count = send_count;
             record.next_retry_at = Some(next_retry_at.clone());
             record.last_sent_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            conn.execute(
-                "UPDATE emails SET status = 'ready', send_count = ?1, next_retry_at = ?2, last_sent_at = ?3 WHERE id = ?4",
+            let changed = conn.execute(
+                "UPDATE emails SET status = 'ready', send_count = ?1, next_retry_at = ?2, last_sent_at = ?3 WHERE id = ?4 AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = emails.owner_host_id))",
                 params![send_count, next_retry_at, record.last_sent_at, record.id],
             )?;
+            if changed == 0 {
+                return Ok(None);
+            }
             Ok(Some(record))
         }).await
     }

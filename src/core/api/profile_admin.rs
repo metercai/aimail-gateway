@@ -35,6 +35,36 @@ fn actor(principal: &Principal) -> String {
         .unwrap_or_else(|| principal.email_address.clone())
 }
 
+async fn audit_admin_request(
+    profile: &ProfileRuntime,
+    host_id: &str,
+    event: &str,
+    principal: &Principal,
+    reason: Option<&str>,
+) -> Result<(), ProfileError> {
+    let actor = actor(principal);
+    let host = host_id.to_string();
+    let event = event.to_string();
+    let reason = reason.map(ToString::to_string);
+    let now = crate::core::profile::chain::unix_now() as i64;
+    profile
+        .db
+        .call_tx(move |tx| {
+            audit_tx(
+                tx,
+                &host,
+                &event,
+                "admin",
+                &actor,
+                Some(json!({ "reason": reason })),
+                now,
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))
+}
+
 fn runtime(state: &HttpState) -> Result<Arc<ProfileRuntime>, ProfileError> {
     state
         .factories
@@ -90,6 +120,8 @@ where
 struct HostPollRequest {
     #[serde(default, deserialize_with = "deserialize_optional_present")]
     host_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_present")]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +135,8 @@ struct OptionalReasonRequest {
 #[serde(deny_unknown_fields)]
 struct AttestationPushRequest {
     host_retirement_attestation: did_sdk::host_lifecycle::HostRetirementAttestation,
+    #[serde(default, deserialize_with = "deserialize_optional_present")]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,10 +263,25 @@ pub async fn poll_host_retirements(
     require_platform(&principal)?;
     let request: Option<HostPollRequest> = parse_optional(&body)?;
     let profile = runtime(&state)?;
-    if let Some(host_id) = request.and_then(|r| r.host_id) {
+    let host_scope = request.as_ref().and_then(|r| r.host_id.clone());
+    let reason = request
+        .as_ref()
+        .and_then(|r| r.reason.as_deref())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(ToString::to_string);
+    if let Some(host_id) = host_scope {
         if !valid_host_id(&host_id) {
             return Err(ProfileError::from_code("invalid_request"));
         }
+        audit_admin_request(
+            &profile,
+            &host_id,
+            "admin_host_poll_requested",
+            &principal,
+            reason.as_deref(),
+        )
+        .await?;
         let runtime = profile.clone();
         let target = host_id.clone();
         tokio::spawn(async move {
@@ -245,6 +294,14 @@ pub async fn poll_host_retirements(
             Json(json!({ "accepted": true, "scope": "host", "host_id": host_id })),
         ))
     } else {
+        audit_admin_request(
+            &profile,
+            "*",
+            "admin_host_poll_requested",
+            &principal,
+            reason.as_deref(),
+        )
+        .await?;
         let runtime = profile.clone();
         tokio::spawn(async move {
             if let Err(error) = runtime.poll_owned_hosts().await {
@@ -269,7 +326,24 @@ pub async fn push_host_retirement_attestation(
     let profile = runtime(&state)?;
     let leaf = request.host_retirement_attestation;
     let host_id = leaf.host_id.clone();
-    let (applied, fence_state_version) = profile.apply_retirement_leaf(&leaf).await?;
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(ToString::to_string);
+    let actor = actor(&principal);
+    audit_admin_request(
+        &profile,
+        &host_id,
+        "admin_host_retirement_attestation_push",
+        &principal,
+        reason.as_deref(),
+    )
+    .await?;
+    let (applied, fence_state_version) = profile
+        .apply_retirement_leaf_with_actor(&leaf, "admin", &actor, reason.as_deref())
+        .await?;
     // Pull fresh lifecycle/attestation; a transient chain failure does not unwind the durable
     // fence push, but it leaves cleanup to the worker retry.
     if let Err(error) = profile.poll_host(&host_id).await {
@@ -390,19 +464,41 @@ pub async fn rescan_host_cleanup(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ProfileError> {
     require_platform(&principal)?;
-    let _: Option<OptionalReasonRequest> = parse_optional(&body)?;
+    let request: Option<OptionalReasonRequest> = parse_optional(&body)?;
+    let reason = request
+        .as_ref()
+        .and_then(|r| r.reason.as_deref())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(ToString::to_string);
     let profile = runtime(&state)?;
+    audit_admin_request(
+        &profile,
+        "*",
+        "admin_cleanup_rescan_requested",
+        &principal,
+        reason.as_deref(),
+    )
+    .await?;
     let runtime = profile.clone();
     tokio::spawn(async move {
-        let _ = runtime.poll_owned_hosts().await;
-        for _ in 0..32 {
+        if let Err(error) = runtime.poll_owned_hosts().await {
+            tracing::warn!(operation = "profile_admin_rescan_poll_failed", error = %error);
+        }
+        if let Err(error) = runtime.rescan_cleanup_jobs().await {
+            tracing::warn!(operation = "profile_admin_rescan_failed", error = %error);
+        }
+        for _ in 0..64 {
             match runtime.process_cleanup_jobs_once().await {
                 Ok(Some(_)) => {}
                 _ => break,
             }
         }
     });
-    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "rescan": true })),
+    ))
 }
 
 // ── Admin client-binding / session status and revocation ───────────────────
@@ -833,6 +929,22 @@ pub async fn provision_mailbox(
                     ));
                 }
             }
+            // Never make legacy ownerless PC rows visible to a newly provisioned owner. The
+            // admin must explicitly seal/remove legacy state first; adoption is not implicit.
+            let legacy_pc: i64 = tx.query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM agent_state WHERE lower(agent_addr)=lower(?1) AND owner_host_id IS NULL)
+                  + (SELECT COUNT(*) FROM whitelists WHERE lower(domain_addr)=lower(?1) AND owner_host_id IS NULL)
+                  + (SELECT COUNT(*) FROM attachment_permissions WHERE lower(user_email)=lower(?1) AND owner_host_id IS NULL)
+                  + (SELECT COUNT(*) FROM attachments_meta WHERE lower(sender_email)=lower(?1) AND owner_host_id IS NULL)",
+                params![address_tx],
+                |r| r.get(0),
+            )?;
+            if legacy_pc > 0 {
+                return Err(crate::core::errors::AppError::Conflict(
+                    "legacy_ownerless_pc_data_present".into(),
+                ));
+            }
             match existing_owner {
                 Some((Some(_), _)) => {
                     return Err(crate::core::errors::AppError::Conflict(
@@ -992,6 +1104,27 @@ pub async fn reset_mailbox(
                 return Err(crate::core::errors::AppError::Conflict(
                     "mailbox_generation_conflict".into(),
                 ));
+            }
+            // Quarantine preserves owner_host_id precisely so reset can prove the old Host's
+            // cleanup completed. Recheck that gate inside this transaction, not only in the
+            // handler precheck, so a concurrent cleanup/retry cannot be bypassed.
+            if let Some(old_owner) = old_owner.as_deref() {
+                let cleanup_state: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT state, mailbox_reset_required FROM host_cleanup_jobs
+                         WHERE host_id = ?1",
+                        params![old_owner],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match cleanup_state {
+                    Some((state, _required)) if state == "completed" => {}
+                    _ => {
+                        return Err(crate::core::errors::AppError::Conflict(
+                            "mailbox_cleanup_incomplete".into(),
+                        ));
+                    }
+                }
             }
             if let Some(new_owner) = new_owner.as_deref() {
                 let fenced: Option<i64> = tx

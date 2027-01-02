@@ -50,6 +50,7 @@ pub struct HostProofAuth {
 pub struct ClientBindingRow {
     pub binding_id: String,
     pub issuer: String,
+    pub gateway_service_id: String,
     pub client_did: String,
     pub owner_host_id: String,
     pub host_key_binding_hash: String,
@@ -101,9 +102,9 @@ impl ProfileRuntime {
         self.db
             .call(move |conn| {
                 conn.query_row(
-                    "SELECT binding_id, issuer, client_did, owner_host_id, host_key_binding_hash,
-                            hia_id, scopes_json, issued_at, valid_from, valid_until, state,
-                            object_json, signature
+                    "SELECT binding_id, issuer, gateway_service_id, client_did, owner_host_id,
+                            host_key_binding_hash, hia_id, scopes_json, issued_at, valid_from,
+                            valid_until, state, object_json, signature
                      FROM client_host_bindings WHERE binding_id = ?1",
                     params![binding_id],
                     row_client_binding,
@@ -700,21 +701,22 @@ fn single_header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&
 }
 
 fn row_client_binding(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClientBindingRow> {
-    let scopes: String = row.get(6)?;
+    let scopes: String = row.get(7)?;
     Ok(ClientBindingRow {
         binding_id: row.get(0)?,
         issuer: row.get(1)?,
-        client_did: row.get(2)?,
-        owner_host_id: row.get(3)?,
-        host_key_binding_hash: row.get(4)?,
-        hia_id: row.get(5)?,
+        gateway_service_id: row.get(2)?,
+        client_did: row.get(3)?,
+        owner_host_id: row.get(4)?,
+        host_key_binding_hash: row.get(5)?,
+        hia_id: row.get(6)?,
         scopes: serde_json::from_str(&scopes).unwrap_or_default(),
-        issued_at: row.get(7)?,
-        valid_from: row.get(8)?,
-        valid_until: row.get(9)?,
-        state: row.get(10)?,
-        object_json: row.get(11)?,
-        signature: row.get(12)?,
+        issued_at: row.get(8)?,
+        valid_from: row.get(9)?,
+        valid_until: row.get(10)?,
+        state: row.get(11)?,
+        object_json: row.get(12)?,
+        signature: row.get(13)?,
     })
 }
 

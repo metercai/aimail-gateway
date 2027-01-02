@@ -87,7 +87,7 @@ pub(crate) async fn verify_address_host_binding_current(
                 }),
             )
         })?;
-        let nonce = uuid::Uuid::new_v4().to_string();
+        let nonce = crate::core::profile::fresh_nonce64();
         let attested = client
             .get_host_identity_status(host.host_id(), &nonce)
             .await

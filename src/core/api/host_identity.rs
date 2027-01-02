@@ -264,6 +264,37 @@ pub async fn get_address_authority(
             "Gateway Service issuer has no Ed25519 issuer-did key for Address HostBindings",
         )
     })?;
+    // This endpoint is authority metadata, not a static local-key advertisement. It may only
+    // expose an issuer that the chain-owner registry classifies as an active, correctly-roled
+    // service issuer for this Gateway ServiceID. Without the runtime there is no such proof;
+    // production fails closed rather than returning the unverified local issuer.
+    match state.factories.email.env_factory.profile_runtime() {
+        Some(profile) => {
+            let current = profile.ensure_issuer_current().await.map_err(|error| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &error.code,
+                    error
+                        .detail
+                        .unwrap_or_else(|| "Gateway issuer is not current".to_string()),
+                )
+            })?;
+            if info.issuer != current.key_did {
+                return Err(api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authority_key_retired",
+                    "configured Address-authority issuer is not the current Gateway service issuer",
+                ));
+            }
+        }
+        None => {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_authority_registry_unavailable",
+                "Profile runtime/trust is unavailable; issuer metadata cannot be currentness-checked",
+            ));
+        }
+    }
     Ok(Json(info))
 }
 

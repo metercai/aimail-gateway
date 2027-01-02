@@ -648,11 +648,11 @@ async fn client_auth_layer(
     if !crate::core::client::verify_client_signature(&client_id, &input, &signature) {
         return unauthorized("client_signature_invalid");
     }
+    let has_owner_address = match owner_address_query(&path) {
+        Ok(value) => value.is_some(),
+        Err(_) => return unauthorized("legacy_client_auth_retired"),
+    };
     if let Some(profile) = env_factory.profile_runtime() {
-        let has_owner_address = match owner_address_query(&path) {
-            Ok(value) => value.is_some(),
-            Err(_) => return unauthorized("legacy_client_auth_retired"),
-        };
         let owner_bound = match profile.client_has_owner_bound_membership(&client_id).await {
             Ok(value) => value,
             Err(_) => return unauthorized("Authentication error"),
@@ -670,6 +670,24 @@ async fn client_auth_layer(
                 .header("Content-Type", "application/json")
                 .body(Body::from(body))
                 .unwrap();
+        }
+    } else {
+        // No Profile trust/runtime: never let an owner-addressed or owner-bound ClientSig
+        // request fall through to legacy success. Fail closed at the auth boundary.
+        let owner_bound = match env_factory
+            .db
+            .aimail_client_has_owner_bound_profile_state(&client_id)
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return unauthorized("Authentication error"),
+        };
+        if has_owner_address || owner_bound {
+            let error = crate::core::profile::types::ProfileError::from_code(
+                "gateway_authority_registry_unavailable",
+            )
+            .with_detail("Profile runtime/trust is unavailable for owner-bound ClientSig access");
+            return error.into_response();
         }
     }
     match env_factory
@@ -1176,6 +1194,10 @@ async fn session_auth_layer(
             membership.address.clone(),
             scopes,
         )
+        .with_owner_scope(
+            Some(membership.owner_host_id.clone()),
+            Some(membership.mailbox_generation),
+        )
     } else {
         Principal::host_session(String::new(), String::new(), scopes)
     };
@@ -1264,14 +1286,46 @@ async fn legacy_pc_owner_check(
     api_key_id: Option<i64>,
     kind: LegacyPcKind,
 ) -> Result<(), ProfileError> {
-    let Some(profile) = env_factory.profile_runtime() else {
-        return Ok(());
-    };
     let path = path_only(path_and_query);
     if pc_spec(method, path).is_none() {
         return Ok(());
     }
     let owner_address = owner_address_query(path_and_query)?;
+    let profile = env_factory.profile_runtime();
+    if profile.is_none() {
+        // Never fall back to legacy ownerless success when Profile trust/runtime is absent.
+        // An explicitly owner-addressed request, an owner-bound key, or any durable owner-bound
+        // state for the target address fails closed at the auth boundary.
+        let owner_bound = if let Some(id) = api_key_id {
+            env_factory
+                .db
+                .api_key_has_owner_bound_profile_state(id)
+                .await
+                .map_err(|error| {
+                    ProfileError::from_code("gateway_authority_registry_unavailable")
+                        .with_detail(error.to_string())
+                })?
+        } else if let Some(email) = email {
+            env_factory
+                .db
+                .address_has_owner_bound_profile_state(email)
+                .await
+                .map_err(|error| {
+                    ProfileError::from_code("gateway_authority_registry_unavailable")
+                        .with_detail(error.to_string())
+                })?
+        } else {
+            false
+        };
+        if owner_address.is_some() || owner_bound {
+            return Err(
+                ProfileError::from_code("gateway_authority_registry_unavailable")
+                    .with_detail("Profile runtime/trust is unavailable for owner-bound PC access"),
+            );
+        }
+        return Ok(());
+    }
+    let profile = profile.expect("checked Some above");
     if owner_address.is_some() {
         return Err(ProfileError::from_code("invalid_request")
             .with_detail("legacy ownerless service-account mode does not accept owner_address"));
@@ -2230,5 +2284,70 @@ mod tests {
             .unwrap();
         let response = app.oneshot(replay).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn legacy_pc_auth_fails_closed_for_owner_bound_state_without_profile_runtime() {
+        use crate::base::strategy::BaseSystemStore;
+        use crate::core::storage::Database;
+        let dir = std::env::temp_dir().join(format!(
+            "aimail-auth-owner-fail-closed-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(dir.join("aimail.db"), 1, None).unwrap();
+        db.call_tx(|tx| {
+            tx.execute(
+                "INSERT INTO address_workspace_binding
+                    (email_address, system_id, holder_host_id, workspace_binding, mapping_version,
+                     state, valid_until, welcome_state, welcome_ready, owner_host_id,
+                     mailbox_generation, mailbox_state, mailbox_reset_required, created_at, updated_at)
+                 VALUES ('owned@x.test','sys1','did:key:holder','00',1,'active',NULL,
+                         'sent',1,'did:key:owner',1,'active',0,'now','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let env = EnvFactory::new(
+            std::sync::Arc::new(db),
+            std::sync::Arc::new(BaseSystemStore),
+        );
+        let error = legacy_pc_owner_check(
+            &env,
+            "GET",
+            "/api/v1/agent-state/k",
+            Some("owned@x.test"),
+            None,
+            LegacyPcKind::Did,
+        )
+        .await
+        .expect_err("owner-bound legacy request without runtime must fail closed");
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "gateway_authority_registry_unavailable");
+        let error = legacy_pc_owner_check(
+            &env,
+            "GET",
+            "/api/v1/agent-state/k?owner_address=owned@x.test",
+            Some("plain@x.test"),
+            None,
+            LegacyPcKind::Did,
+        )
+        .await
+        .expect_err("explicit owner_address without runtime must fail closed");
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        legacy_pc_owner_check(
+            &env,
+            "GET",
+            "/api/v1/agent-state/k",
+            Some("plain@x.test"),
+            None,
+            LegacyPcKind::Did,
+        )
+        .await
+        .expect("truly ownerless legacy fixture still works without runtime");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

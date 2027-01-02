@@ -578,6 +578,70 @@ impl EnvFactory {
         }
     }
 
+    /// Scoped list for HostSession agent routes.
+    pub async fn list_whitelist_entries_scoped(
+        &self,
+        domain: &str,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
+    ) -> AppResult<Vec<WhitelistRecord>> {
+        match self.resolve_system_id_from_domain(domain).await {
+            Ok(system_id) => {
+                self.db
+                    .list_whitelists_scoped(&system_id, owner_host_id, mailbox_generation)
+                    .await
+            }
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_whitelist_entry_by_id_scoped(
+        &self,
+        id: i64,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
+    ) -> AppResult<Option<WhitelistRecord>> {
+        self.db
+            .get_whitelist_by_id_scoped(id, owner_host_id, mailbox_generation)
+            .await
+    }
+
+    pub async fn update_whitelist_entry_scoped(
+        &self,
+        id: i64,
+        is_active: Option<bool>,
+        direction: Option<String>,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
+    ) -> AppResult<Option<WhitelistRecord>> {
+        let record = self
+            .db
+            .update_whitelist_scoped(id, is_active, direction, owner_host_id, mailbox_generation)
+            .await?;
+        if let Some(ref r) = record {
+            self.db.whitelist_cache.invalidate(&r.value);
+        }
+        Ok(record)
+    }
+
+    pub async fn delete_whitelist_entry_scoped(
+        &self,
+        id: i64,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
+    ) -> AppResult<bool> {
+        if let Some(record) = self
+            .db
+            .get_whitelist_by_id_scoped(id, owner_host_id, mailbox_generation)
+            .await?
+        {
+            self.db.whitelist_cache.invalidate(&record.value);
+        }
+        self.db
+            .delete_whitelist_scoped(id, owner_host_id, mailbox_generation)
+            .await
+    }
+
     /// Toggle a whitelist entry active/inactive.
     pub async fn update_whitelist_entry(
         &self,
@@ -694,6 +758,49 @@ impl EnvFactory {
     }
 
     /// Activation-safe key write (insert or rotate in place).
+    pub async fn check_whitelisted_scoped(
+        &self,
+        domain_addr: &str,
+        value: &str,
+        direction: &str,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
+    ) -> AppResult<bool> {
+        if crate::board::addr::is_board_address(domain_addr) {
+            return self
+                .db
+                .is_whitelisted_scoped(
+                    "",
+                    domain_addr,
+                    value,
+                    direction,
+                    owner_host_id,
+                    mailbox_generation,
+                )
+                .await;
+        }
+        let keys = crate::core::whitelist::ExactKeyResolver
+            .resolve(&self.db, domain_addr)
+            .await?;
+        for (system_id, lookup_key) in &keys {
+            if self
+                .db
+                .is_whitelisted_scoped(
+                    system_id,
+                    lookup_key,
+                    value,
+                    direction,
+                    owner_host_id,
+                    mailbox_generation,
+                )
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub async fn upsert_api_key(&self, params: ApiKeyParams<'_>) -> AppResult<i64> {
         self.db.upsert_api_key(params).await
     }
@@ -800,6 +907,7 @@ impl EnvFactory {
     }
 
     /// Create a whitelist entry with explicit category and api_key_id.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_whitelist_entry_full(
         &self,
         domain_addr: &str,
@@ -808,6 +916,8 @@ impl EnvFactory {
         category: &str,
         api_key_id: Option<i64>,
         description: Option<&str>,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
     ) -> AppResult<WhitelistRecord> {
         let keys = crate::core::whitelist::ExactKeyResolver
             .resolve(&self.db, domain_addr)
@@ -815,7 +925,7 @@ impl EnvFactory {
         let (system_id, _) = &keys[0];
         let record = self
             .db
-            .insert_whitelist(
+            .insert_whitelist_scoped(
                 system_id,
                 domain_addr,
                 direction,
@@ -823,6 +933,8 @@ impl EnvFactory {
                 category,
                 api_key_id,
                 description,
+                owner_host_id,
+                mailbox_generation,
             )
             .await?;
         self.db.whitelist_cache.invalidate(&record.value);

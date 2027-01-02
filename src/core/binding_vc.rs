@@ -191,7 +191,7 @@ impl EmailBindingVcIssuer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or_default();
-        let nonce = uuid::Uuid::new_v4().to_string();
+        let nonce = crate::core::profile::fresh_nonce64();
         let attested = self
             .sdk
             .get_anchor_attested_evidence(anchor_id, &nonce)

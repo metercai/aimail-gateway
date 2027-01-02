@@ -153,6 +153,41 @@ pub async fn send_email_core(
         ));
     }
 
+    // Profile send must match the owner+generation pinned by HostSession. This also blocks a
+    // race where a mailbox reset/reassignment changed the current membership after auth.
+    let current_scope = env_factory
+        .db
+        .current_pc_scope(api_key.email_address.as_str())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
+    let pinned_scope = api_key
+        .owner_host_id
+        .as_deref()
+        .zip(api_key.mailbox_generation);
+    if pinned_scope
+        != current_scope
+            .as_ref()
+            .map(|(owner, generation)| (owner.as_str(), *generation))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "mailbox_generation_conflict".to_string(),
+                detail: Some(
+                    "sender mailbox owner/generation no longer matches the request".to_string(),
+                ),
+            }),
+        ));
+    }
+
     // ── 2.2 Address HostBinding (address Principal -> Host) action-entry gate ──
     // The workspace/membership gate above is the delivery authorization; the Address
     // HostBinding is the address Principal's Host-grounded authorization. Enable in production.
@@ -1917,6 +1952,8 @@ mod tests {
             scopes: vec!["agent".to_string()],
             category: "agent".to_string(),
             scheme: AuthScheme::Hmac,
+            owner_host_id: None,
+            mailbox_generation: None,
         };
         let req = SendEmailRequest {
             sender: None,
@@ -2008,6 +2045,8 @@ mod tests {
             scopes: vec!["agent".to_string()],
             category: "agent".to_string(),
             scheme: AuthScheme::Hmac,
+            owner_host_id: None,
+            mailbox_generation: None,
         };
         let req = SendEmailRequest {
             sender: None,

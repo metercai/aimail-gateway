@@ -288,6 +288,19 @@ impl ProfileRuntime {
         &self,
         leaf: &HostRetirementAttestation,
     ) -> Result<(bool, u64), ProfileError> {
+        self.apply_retirement_leaf_with_actor(leaf, "system", "attestation", None)
+            .await
+    }
+
+    /// Apply a verified retirement leaf while preserving the operator attribution of an admin
+    /// push. Worker pulls use the default `system/attestation` attribution.
+    pub async fn apply_retirement_leaf_with_actor(
+        &self,
+        leaf: &HostRetirementAttestation,
+        actor_kind: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<(bool, u64), ProfileError> {
         leaf.validate().map_err(|e| {
             ProfileError::from_code("invalid_host_retirement_attestation")
                 .with_detail(e.to_string())
@@ -300,6 +313,9 @@ impl ProfileRuntime {
         let leaf = leaf.clone();
         let now = super::chain::unix_now() as i64;
         let host_id = leaf.host_id.clone();
+        let actor_kind = actor_kind.to_string();
+        let actor = actor.to_string();
+        let reason = reason.map(str::to_string);
         let applied = self
             .db
             .call_tx(move |tx| {
@@ -323,9 +339,13 @@ impl ProfileRuntime {
                             tx,
                             &leaf.host_id,
                             "attestation_invariant_violation",
-                            "system",
-                            "attestation",
-                            Some(serde_json::json!({ "retirement_id": leaf.retirement_id })),
+                            &actor_kind,
+                            &actor,
+                            Some(serde_json::json!({
+                                "retirement_id": leaf.retirement_id,
+                                "reason": reason,
+                                "submitted_by_admin": actor_kind == "admin",
+                            })),
                             now,
                         )?;
                         return Err(crate::core::errors::AppError::Conflict(
@@ -368,9 +388,12 @@ impl ProfileRuntime {
                             tx,
                             &leaf.host_id,
                             "attestation_verified",
-                            "system",
-                            "attestation",
-                            Some(serde_json::json!({ "retirement_id": leaf.retirement_id })),
+                            &actor_kind,
+                            &actor,
+                            Some(serde_json::json!({
+                                "retirement_id": leaf.retirement_id,
+                                "reason": reason,
+                            })),
                             now,
                         )?;
                     }
@@ -400,9 +423,12 @@ impl ProfileRuntime {
                         tx,
                         &leaf.host_id,
                         "attestation_verified",
-                        "system",
-                        "attestation",
-                        Some(serde_json::json!({ "retirement_id": leaf.retirement_id })),
+                        &actor_kind,
+                        &actor,
+                        Some(serde_json::json!({
+                            "retirement_id": leaf.retirement_id,
+                            "reason": reason,
+                        })),
                         now,
                     )?;
                 }

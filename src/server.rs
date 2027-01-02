@@ -236,12 +236,65 @@ impl Server {
         } else {
             None
         };
+        if profile_runtime.is_none() {
+            // Legacy ownerless operation may boot without the Profile runtime, but never when
+            // durable Profile ownership exists or when the operator configured Profile trust.
+            // Starting anyway would let legacy PC auth fall back past an owner boundary.
+            let owner_bound = db_arc
+                .database_has_owner_bound_profile_state()
+                .await
+                .map_err(|error| {
+                    aimail_base::core::errors::AppError::Config(format!(
+                        "inspect Profile-owned state during startup: {error}"
+                    ))
+                })?;
+            let profile_configured = !config
+                .gateway_address_authority
+                .chain_owner_anchor_proof_roots
+                .is_empty()
+                || !config
+                    .gateway_address_authority
+                    .gateway_service_id
+                    .trim()
+                    .is_empty()
+                || !config
+                    .host_lifecycle
+                    .chain_owner_attestation_signer_dids
+                    .is_empty()
+                || !config
+                    .host_lifecycle
+                    .address_holder_host_id
+                    .trim()
+                    .is_empty();
+            if owner_bound || profile_configured {
+                return Err(aimail_base::core::errors::AppError::Config(
+                    "Profile runtime/trust is unavailable but Profile ownership or Profile                      configuration is present; refusing to start fail-open"
+                        .into(),
+                ));
+            }
+        }
         if let Some(runtime) = &profile_runtime {
+            // Startup is a readiness gate: the configured issuer must be a registered,
+            // correctly scoped, active service issuer before the Gateway serves Profile routes.
+            runtime.ensure_issuer_current().await.map_err(|error| {
+                aimail_base::core::errors::AppError::Config(format!(
+                    "Profile Gateway issuer currentness check failed at startup: {} {}",
+                    error.code,
+                    error.detail.unwrap_or_default()
+                ))
+            })?;
             if let Err(error) = runtime.poll_owned_hosts().await {
                 tracing::warn!(
                     operation = "profile_startup_reconcile_failed",
                     error = %error,
                     "startup Host lifecycle reconciliation did not complete"
+                );
+            }
+            if let Err(error) = runtime.rescan_cleanup_jobs().await {
+                tracing::warn!(
+                    operation = "profile_startup_cleanup_rescan_failed",
+                    error = %error,
+                    "startup cleanup rescan did not complete"
                 );
             }
         }

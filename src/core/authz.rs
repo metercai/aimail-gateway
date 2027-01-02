@@ -33,6 +33,11 @@ pub struct Principal {
     pub scopes: Vec<String>,
     pub category: String,
     pub scheme: AuthScheme,
+    /// Resolved Profile owner Host for a HostSession/PC request. `None` is the legacy
+    /// ownerless service-account context and must only ever see ownerless rows.
+    pub owner_host_id: Option<String>,
+    /// Resolved mailbox generation pinned by the HostSession at request resolution time.
+    pub mailbox_generation: Option<i64>,
 }
 
 impl From<ApiKeyRecord> for Principal {
@@ -45,6 +50,8 @@ impl From<ApiKeyRecord> for Principal {
             scopes: record.scopes,
             category: record.category,
             scheme: AuthScheme::Hmac,
+            owner_host_id: None,
+            mailbox_generation: None,
         }
     }
 }
@@ -66,6 +73,8 @@ impl Principal {
             scopes: vec!["agent".to_string()],
             category: "agent".to_string(),
             scheme: AuthScheme::Did,
+            owner_host_id: None,
+            mailbox_generation: None,
         }
     }
 
@@ -82,7 +91,21 @@ impl Principal {
             scopes,
             category: "agent".to_string(),
             scheme: AuthScheme::HostSession,
+            owner_host_id: None,
+            mailbox_generation: None,
         }
+    }
+
+    /// Pin the resolved Profile owner+generation carried by a HostSession request.
+    #[must_use]
+    pub fn with_owner_scope(
+        mut self,
+        owner_host_id: Option<String>,
+        mailbox_generation: Option<i64>,
+    ) -> Self {
+        self.owner_host_id = owner_host_id;
+        self.mailbox_generation = mailbox_generation;
+        self
     }
 }
 

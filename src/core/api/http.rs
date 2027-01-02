@@ -1862,6 +1862,109 @@ async fn recover_agent_manager(
 
 // ── Whitelist CRUD ──
 
+async fn list_whitelists_for(
+    env_factory: &crate::core::factory::EnvFactory,
+    api_key: &crate::core::authz::Principal,
+    domain: &str,
+) -> crate::core::errors::AppResult<Vec<crate::core::storage::WhitelistRecord>> {
+    if api_key.owner_host_id.is_some() {
+        env_factory
+            .list_whitelist_entries_scoped(
+                domain,
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
+            )
+            .await
+    } else {
+        env_factory.list_whitelist_entries(domain).await
+    }
+}
+
+async fn get_whitelist_for(
+    env_factory: &crate::core::factory::EnvFactory,
+    api_key: &crate::core::authz::Principal,
+    id: i64,
+) -> crate::core::errors::AppResult<Option<crate::core::storage::WhitelistRecord>> {
+    if api_key.owner_host_id.is_some() {
+        env_factory
+            .get_whitelist_entry_by_id_scoped(
+                id,
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
+            )
+            .await
+    } else {
+        env_factory.get_whitelist_entry_by_id(id).await
+    }
+}
+
+async fn update_whitelist_for(
+    env_factory: &crate::core::factory::EnvFactory,
+    api_key: &crate::core::authz::Principal,
+    id: i64,
+    is_active: Option<bool>,
+    direction: Option<String>,
+) -> crate::core::errors::AppResult<Option<crate::core::storage::WhitelistRecord>> {
+    if api_key.owner_host_id.is_some() {
+        env_factory
+            .update_whitelist_entry_scoped(
+                id,
+                is_active,
+                direction,
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
+            )
+            .await
+    } else {
+        env_factory
+            .update_whitelist_entry(id, is_active, direction)
+            .await
+    }
+}
+
+async fn delete_whitelist_for(
+    env_factory: &crate::core::factory::EnvFactory,
+    api_key: &crate::core::authz::Principal,
+    id: i64,
+) -> crate::core::errors::AppResult<()> {
+    if api_key.owner_host_id.is_some() {
+        let _ = env_factory
+            .delete_whitelist_entry_scoped(
+                id,
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
+            )
+            .await?;
+        Ok(())
+    } else {
+        env_factory.delete_whitelist_entry(id).await
+    }
+}
+
+async fn check_whitelisted_for(
+    env_factory: &crate::core::factory::EnvFactory,
+    api_key: &crate::core::authz::Principal,
+    domain_addr: &str,
+    value: &str,
+    direction: &str,
+) -> crate::core::errors::AppResult<bool> {
+    if api_key.owner_host_id.is_some() {
+        env_factory
+            .check_whitelisted_scoped(
+                domain_addr,
+                value,
+                direction,
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
+            )
+            .await
+    } else {
+        env_factory
+            .check_whitelisted(domain_addr, value, direction)
+            .await
+    }
+}
+
 pub async fn create_whitelist(
     state: axum::extract::State<HttpState>,
     api_key: crate::core::authz::Principal,
@@ -1869,6 +1972,20 @@ pub async fn create_whitelist(
 ) -> Result<(StatusCode, Json<WhitelistResponse>), (StatusCode, Json<ErrorResponse>)> {
     // ── Agent/AA scope: auto-set category='agent' and api_key_id
     if is_agent_scope(&api_key) || is_agent_admin_scope(&api_key) {
+        if api_key.owner_host_id.is_some()
+            && !req.domain_addr.eq_ignore_ascii_case(&api_key.email_address)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "owner_address_mismatch".to_string(),
+                    detail: Some(
+                        "HostSession whitelist writes must target the resolved owner_address"
+                            .to_string(),
+                    ),
+                }),
+            ));
+        }
         // AA: verify manager binding via domain_addr_meta
         let agent_key_id = if is_agent_admin_scope(&api_key) {
             let meta = state
@@ -1949,6 +2066,8 @@ pub async fn create_whitelist(
                 "agent",
                 agent_key_id,
                 req.description.as_deref(),
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
             )
             .await
         {
@@ -2050,13 +2169,7 @@ async fn list_whitelists(
         // NOTE: admin-scoped keys that also carry "agent" scope (system keys
         // get scopes=["system","agent"]) must NOT take this branch — admin
         // visibility is strictly wider (see is_admin_scope branch below).
-        match state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(domain)
-            .await
-        {
+        match list_whitelists_for(&state.factories.email.env_factory, &api_key, domain).await {
             Ok(records) => {
                 let filtered: Vec<WhitelistResponse> = records
                     .into_iter()
@@ -2082,11 +2195,7 @@ async fn list_whitelists(
     {
         // AA: return category='agent' entries for agents they manage
         // Fetch all managed agent emails from domain_addr_meta, then filter whitelist
-        let all = state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(domain)
+        let all = list_whitelists_for(&state.factories.email.env_factory, &api_key, domain)
             .await
             .map_err(|e| {
                 (
@@ -2116,13 +2225,7 @@ async fn list_whitelists(
         }
         Ok(Json(managed))
     } else if is_admin_scope(&api_key) {
-        match state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(domain)
-            .await
-        {
+        match list_whitelists_for(&state.factories.email.env_factory, &api_key, domain).await {
             Ok(records) => Ok(Json(records.into_iter().map(|r| r.into()).collect())),
             Err(e) => Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2245,12 +2348,14 @@ async fn check_whitelist(
         })));
     }
     // Proceed with check
-    match state
-        .factories
-        .email
-        .env_factory
-        .check_whitelisted(&query.domain_addr, &query.value, &query.direction)
-        .await
+    match check_whitelisted_for(
+        &state.factories.email.env_factory,
+        &api_key,
+        &query.domain_addr,
+        &query.value,
+        &query.direction,
+    )
+    .await
     {
         Ok(whitelisted) => Ok(Json(serde_json::json!({
             "whitelisted": whitelisted,
@@ -2277,13 +2382,7 @@ async fn update_whitelist(
 ) -> Result<Json<WhitelistResponse>, (StatusCode, Json<ErrorResponse>)> {
     if is_agent_scope(&api_key) || is_agent_admin_scope(&api_key) {
         // Agent/AA: can only update own entries (AA via manager binding)
-        match state
-            .factories
-            .email
-            .env_factory
-            .get_whitelist_entry_by_id(id)
-            .await
-        {
+        match get_whitelist_for(&state.factories.email.env_factory, &api_key, id).await {
             Ok(Some(entry)) => {
                 // AA: verify manager binding via domain_addr_meta
                 if is_agent_admin_scope(&api_key) {
@@ -2380,12 +2479,14 @@ async fn update_whitelist(
         ));
     }
 
-    match state
-        .factories
-        .email
-        .env_factory
-        .update_whitelist_entry(id, req.is_active, req.direction)
-        .await
+    match update_whitelist_for(
+        &state.factories.email.env_factory,
+        &api_key,
+        id,
+        req.is_active,
+        req.direction,
+    )
+    .await
     {
         Ok(update_result) => match update_result {
             Some(record) => {
@@ -2466,21 +2567,21 @@ async fn delete_whitelist_by_params(
                 ));
             }
         }
-        let entries = state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(&query.domain_addr)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "Database error".to_string(),
-                        detail: Some(e.to_string()),
-                    }),
-                )
-            })?;
+        let entries = list_whitelists_for(
+            &state.factories.email.env_factory,
+            &api_key,
+            &query.domain_addr,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
         let found = entries.into_iter().find(|e| {
             e.value == query.value
                 && (is_agent_admin_scope(&api_key)
@@ -2488,11 +2589,7 @@ async fn delete_whitelist_by_params(
         });
         match found {
             Some(entry) => {
-                state
-                    .factories
-                    .email
-                    .env_factory
-                    .delete_whitelist_entry(entry.id)
+                delete_whitelist_for(&state.factories.email.env_factory, &api_key, entry.id)
                     .await
                     .map_err(|e| {
                         (
@@ -2526,21 +2623,21 @@ async fn delete_whitelist_by_params(
                 .await
                 .as_deref(),
         )?;
-        let entries = state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(&query.domain_addr)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "Database error".to_string(),
-                        detail: Some(e.to_string()),
-                    }),
-                )
-            })?;
+        let entries = list_whitelists_for(
+            &state.factories.email.env_factory,
+            &api_key,
+            &query.domain_addr,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
         let found = entries.into_iter().find(|e| e.value == query.value);
         match found {
             Some(entry) => {
@@ -2557,11 +2654,7 @@ async fn delete_whitelist_by_params(
                         }),
                     ));
                 }
-                state
-                    .factories
-                    .email
-                    .env_factory
-                    .delete_whitelist_entry(entry.id)
+                delete_whitelist_for(&state.factories.email.env_factory, &api_key, entry.id)
                     .await
                     .map_err(|e| {
                         (
@@ -2646,21 +2739,21 @@ async fn update_whitelist_by_params(
                 ));
             }
         }
-        let entries = state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(&query.domain_addr)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "Database error".to_string(),
-                        detail: Some(e.to_string()),
-                    }),
-                )
-            })?;
+        let entries = list_whitelists_for(
+            &state.factories.email.env_factory,
+            &api_key,
+            &query.domain_addr,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
         let found = entries.into_iter().find(|e| {
             e.value == query.value
                 && (is_agent_admin_scope(&api_key)
@@ -2668,21 +2761,23 @@ async fn update_whitelist_by_params(
         });
         match found {
             Some(entry) => {
-                let result = state
-                    .factories
-                    .email
-                    .env_factory
-                    .update_whitelist_entry(entry.id, req.is_active, req.direction)
-                    .await
-                    .map_err(|e| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: "Database error".to_string(),
-                                detail: Some(e.to_string()),
-                            }),
-                        )
-                    })?;
+                let result = update_whitelist_for(
+                    &state.factories.email.env_factory,
+                    &api_key,
+                    entry.id,
+                    req.is_active,
+                    req.direction,
+                )
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error: "Database error".to_string(),
+                            detail: Some(e.to_string()),
+                        }),
+                    )
+                })?;
                 match result {
                     Some(record) => {
                         info!(
@@ -2722,21 +2817,21 @@ async fn update_whitelist_by_params(
                 .await
                 .as_deref(),
         )?;
-        let entries = state
-            .factories
-            .email
-            .env_factory
-            .list_whitelist_entries(&query.domain_addr)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "Database error".to_string(),
-                        detail: Some(e.to_string()),
-                    }),
-                )
-            })?;
+        let entries = list_whitelists_for(
+            &state.factories.email.env_factory,
+            &api_key,
+            &query.domain_addr,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                    detail: Some(e.to_string()),
+                }),
+            )
+        })?;
         let found = entries.into_iter().find(|e| e.value == query.value);
         match found {
             Some(entry) => {
@@ -2753,21 +2848,23 @@ async fn update_whitelist_by_params(
                         }),
                     ));
                 }
-                let result = state
-                    .factories
-                    .email
-                    .env_factory
-                    .update_whitelist_entry(entry.id, req.is_active, req.direction)
-                    .await
-                    .map_err(|e| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: "Database error".to_string(),
-                                detail: Some(e.to_string()),
-                            }),
-                        )
-                    })?;
+                let result = update_whitelist_for(
+                    &state.factories.email.env_factory,
+                    &api_key,
+                    entry.id,
+                    req.is_active,
+                    req.direction,
+                )
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error: "Database error".to_string(),
+                            detail: Some(e.to_string()),
+                        }),
+                    )
+                })?;
                 match result {
                     Some(record) => {
                         info!(
@@ -2813,13 +2910,7 @@ async fn delete_whitelist(
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     if is_agent_scope(&api_key) || is_agent_admin_scope(&api_key) {
         // Agent/AA: can only delete own entries (AA via manager binding)
-        match state
-            .factories
-            .email
-            .env_factory
-            .get_whitelist_entry_by_id(id)
-            .await
-        {
+        match get_whitelist_for(&state.factories.email.env_factory, &api_key, id).await {
             Ok(Some(entry)) => {
                 // AA: verify manager binding via domain_addr_meta
                 if is_agent_admin_scope(&api_key) {
@@ -2904,11 +2995,7 @@ async fn delete_whitelist(
         }
     } else if is_system_admin_scope(&api_key) {
         // SystemAdmin: unrestricted access.
-        let existing = state
-            .factories
-            .email
-            .env_factory
-            .get_whitelist_entry_by_id(id)
+        let existing = get_whitelist_for(&state.factories.email.env_factory, &api_key, id)
             .await
             .map_err(|e| {
                 (
@@ -2955,11 +3042,7 @@ async fn delete_whitelist(
 
     // PA/SA cannot delete agent-category entries
     if is_platform_admin_scope(&api_key) || is_system_admin_scope(&api_key) {
-        let entry = state
-            .factories
-            .email
-            .env_factory
-            .get_whitelist_entry_by_id(id)
+        let entry = get_whitelist_for(&state.factories.email.env_factory, &api_key, id)
             .await
             .map_err(|e| {
                 (
@@ -2990,13 +3073,7 @@ async fn delete_whitelist(
         }
     }
 
-    match state
-        .factories
-        .email
-        .env_factory
-        .delete_whitelist_entry(id)
-        .await
-    {
+    match delete_whitelist_for(&state.factories.email.env_factory, &api_key, id).await {
         Ok(()) => {
             info!(
                 operation = "whitelist_deleted",
@@ -3038,7 +3115,12 @@ async fn get_agent_state(
         .email
         .env_factory
         .db
-        .agent_state_get(agent_addr, &key)
+        .agent_state_get(
+            agent_addr,
+            &key,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
     {
         Ok(Some((k, v))) => Ok(Json(serde_json::json!({"key": k, "value": v}))),
@@ -3079,7 +3161,13 @@ async fn put_agent_state(
         .email
         .env_factory
         .db
-        .agent_state_put(agent_addr, &key, &body.value)
+        .agent_state_put(
+            agent_addr,
+            &key,
+            &body.value,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
     {
         Ok(()) => Ok(Json(serde_json::json!({"success": true}))),
@@ -3112,7 +3200,12 @@ async fn delete_agent_state(
         .email
         .env_factory
         .db
-        .agent_state_delete(agent_addr, &key)
+        .agent_state_delete(
+            agent_addr,
+            &key,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
     {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
@@ -3153,7 +3246,12 @@ async fn put_contact_profile(
 
     // Get old profile for merge + old name cleanup
     let old_value = db
-        .agent_state_get(agent_addr, &format!("profile:{}", address))
+        .agent_state_get(
+            agent_addr,
+            &format!("profile:{}", address),
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
         .unwrap_or(None);
     let old_name: String = old_value
@@ -3174,7 +3272,13 @@ async fn put_contact_profile(
 
     // Write profile
     if let Err(e) = db
-        .agent_state_put(agent_addr, &format!("profile:{}", address), &final_profile)
+        .agent_state_put(
+            agent_addr,
+            &format!("profile:{}", address),
+            &final_profile,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
     {
         return Err((
@@ -3188,10 +3292,26 @@ async fn put_contact_profile(
 
     // Name index maintenance
     if !old_name.is_empty() && old_name.to_lowercase() != new_name.to_lowercase() {
-        remove_from_name_index(db, agent_addr, &old_name, &address).await;
+        remove_from_name_index(
+            db,
+            agent_addr,
+            &old_name,
+            &address,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
+        .await;
     }
     if !new_name.is_empty() {
-        add_to_name_index(db, agent_addr, &new_name, &address).await;
+        add_to_name_index(
+            db,
+            agent_addr,
+            &new_name,
+            &address,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
+        .await;
     }
 
     Ok(Json(serde_json::json!({"success": true})))
@@ -3223,7 +3343,12 @@ async fn get_contact_profile(
         })));
     }
     match db
-        .agent_state_get(agent_addr, &format!("profile:{}", address))
+        .agent_state_get(
+            agent_addr,
+            &format!("profile:{}", address),
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
     {
         Ok(Some((_, value))) => Ok(Json(
@@ -3315,7 +3440,15 @@ async fn get_contacts_by_name(
         let mut recipients_profile = serde_json::Map::new();
         let mut results = Vec::new();
         for (i, addr) in addresses.iter().enumerate() {
-            if let Some(profile) = fetch_contact_profile(db, agent_addr, addr).await {
+            if let Some(profile) = fetch_contact_profile(
+                db,
+                agent_addr,
+                addr,
+                api_key.owner_host_id.as_deref(),
+                api_key.mailbox_generation,
+            )
+            .await
+            {
                 if i == 0 {
                     sender_profile.insert(addr.clone(), serde_json::Value::String(profile.clone()));
                 } else {
@@ -3352,7 +3485,12 @@ async fn get_contacts_by_name(
     };
 
     let index_value = db
-        .agent_state_get(agent_addr, &format!("name:{}", name))
+        .agent_state_get(
+            agent_addr,
+            &format!("name:{}", name),
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
         .unwrap_or(None);
     let results = if let Some((_, idx)) = index_value {
@@ -3364,7 +3502,12 @@ async fn get_contacts_by_name(
         let mut out = Vec::new();
         for addr in &addresses {
             if let Ok(Some((_, profile))) = db
-                .agent_state_get(agent_addr, &format!("profile:{}", addr))
+                .agent_state_get(
+                    agent_addr,
+                    &format!("profile:{}", addr),
+                    api_key.owner_host_id.as_deref(),
+                    api_key.mailbox_generation,
+                )
                 .await
             {
                 out.push(serde_json::json!({"address": addr, "profile": profile}));
@@ -3381,17 +3524,33 @@ async fn get_contacts_by_name(
 /// Look up a stored contact profile for `addr` under the calling agent.
 /// Tries the persona-stripped base address first, then the literal
 /// full address (legacy entries stored with a persona prefix).
-async fn fetch_contact_profile(db: &Database, agent_addr: &str, addr: &str) -> Option<String> {
+async fn fetch_contact_profile(
+    db: &Database,
+    agent_addr: &str,
+    addr: &str,
+    owner_host_id: Option<&str>,
+    mailbox_generation: Option<i64>,
+) -> Option<String> {
     let (base, _persona) = crate::core::email::utils::strip_persona(addr);
     if let Ok(Some((_, v))) = db
-        .agent_state_get(agent_addr, &format!("profile:{}", base))
+        .agent_state_get(
+            agent_addr,
+            &format!("profile:{}", base),
+            owner_host_id,
+            mailbox_generation,
+        )
         .await
     {
         return Some(v);
     }
     if base != addr {
         if let Ok(Some((_, v))) = db
-            .agent_state_get(agent_addr, &format!("profile:{}", addr))
+            .agent_state_get(
+                agent_addr,
+                &format!("profile:{}", addr),
+                owner_host_id,
+                mailbox_generation,
+            )
             .await
         {
             return Some(v);
@@ -3402,9 +3561,19 @@ async fn fetch_contact_profile(db: &Database, agent_addr: &str, addr: &str) -> O
 
 // ── Name index helpers ────────────────────────────────────────────
 
-async fn remove_from_name_index(db: &Database, agent_addr: &str, name: &str, address: &str) {
+async fn remove_from_name_index(
+    db: &Database,
+    agent_addr: &str,
+    name: &str,
+    address: &str,
+    owner_host_id: Option<&str>,
+    mailbox_generation: Option<i64>,
+) {
     let key = format!("name:{}", name.to_lowercase());
-    if let Ok(Some((_, idx))) = db.agent_state_get(agent_addr, &key).await {
+    if let Ok(Some((_, idx))) = db
+        .agent_state_get(agent_addr, &key, owner_host_id, mailbox_generation)
+        .await
+    {
         let mut addrs: Vec<String> = serde_json::from_str::<serde_json::Value>(&idx)
             .ok()
             .and_then(|v| v.get("addresses").cloned())
@@ -3412,31 +3581,44 @@ async fn remove_from_name_index(db: &Database, agent_addr: &str, name: &str, add
             .unwrap_or_default();
         addrs.retain(|a| a != address);
         if addrs.is_empty() {
-            let _ = db.agent_state_delete(agent_addr, &key).await;
+            let _ = db
+                .agent_state_delete(agent_addr, &key, owner_host_id, mailbox_generation)
+                .await;
         } else {
             let _ = db
                 .agent_state_put(
                     agent_addr,
                     &key,
                     &serde_json::json!({"addresses": addrs}).to_string(),
+                    owner_host_id,
+                    mailbox_generation,
                 )
                 .await;
         }
     }
 }
 
-async fn add_to_name_index(db: &Database, agent_addr: &str, name: &str, address: &str) {
+async fn add_to_name_index(
+    db: &Database,
+    agent_addr: &str,
+    name: &str,
+    address: &str,
+    owner_host_id: Option<&str>,
+    mailbox_generation: Option<i64>,
+) {
     let key = format!("name:{}", name.to_lowercase());
-    let mut addrs: Vec<String> =
-        if let Ok(Some((_, idx))) = db.agent_state_get(agent_addr, &key).await {
-            serde_json::from_str::<serde_json::Value>(&idx)
-                .ok()
-                .and_then(|v| v.get("addresses").cloned())
-                .and_then(|a| serde_json::from_value::<Vec<String>>(a).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let mut addrs: Vec<String> = if let Ok(Some((_, idx))) = db
+        .agent_state_get(agent_addr, &key, owner_host_id, mailbox_generation)
+        .await
+    {
+        serde_json::from_str::<serde_json::Value>(&idx)
+            .ok()
+            .and_then(|v| v.get("addresses").cloned())
+            .and_then(|a| serde_json::from_value::<Vec<String>>(a).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if !addrs.contains(&address.to_string()) {
         addrs.push(address.to_string());
     }
@@ -3445,6 +3627,8 @@ async fn add_to_name_index(db: &Database, agent_addr: &str, name: &str, address:
             agent_addr,
             &key,
             &serde_json::json!({"addresses": addrs}).to_string(),
+            owner_host_id,
+            mailbox_generation,
         )
         .await;
 }
@@ -6755,6 +6939,8 @@ mod tests {
             scopes: vec!["agent".to_string()],
             category: "agent".to_string(),
             scheme: crate::core::authz::AuthScheme::Hmac,
+            owner_host_id: None,
+            mailbox_generation: None,
         };
         let err = crate::core::api::welcome::send_welcome(
             axum::extract::State(state),
@@ -9205,7 +9391,24 @@ mod workspace_binding_enforcement_tests {
             .to_string();
         let expected_host = authority.host_ref();
         let (_db, mut state, _rx, dir) = probe_fixture("address-authority").await;
-        state.factories = state.factories.with_host_authority(authority);
+        let identity = authority.service_identity().expect("test service identity");
+        let issuer = crate::core::profile::test_support::TestIssuer {
+            identity: identity.clone(),
+            service_id: identity.service_id.clone(),
+            method: identity
+                .issuer_verification_method
+                .clone()
+                .expect("test issuer method"),
+            issuer_did: identity.issuer_did.clone().expect("test issuer did:key"),
+        };
+        let reader = crate::core::profile::test_support::FakeChainReader::new();
+        crate::core::profile::test_support::install_current_issuer(&reader, &issuer);
+        let runtime =
+            crate::core::profile::test_support::runtime_with_fake((*_db).clone(), &issuer, reader);
+        state.factories = state
+            .factories
+            .with_host_authority(authority)
+            .with_profile_runtime(runtime);
         let request = axum::http::Request::builder()
             .method("GET")
             .uri("/api/v1/address-authority")
@@ -9941,6 +10144,364 @@ mod workspace_binding_enforcement_tests {
             .unwrap();
         let response = tower::ServiceExt::oneshot(router, request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mailbox_reset_requires_completed_old_cleanup_and_records_old_owner() {
+        let (db, mut state, _rx, dir) = probe_fixture("mailbox-reset-old-owner").await;
+        let issuer = crate::core::profile::test_support::test_issuer().await;
+        let reader = crate::core::profile::test_support::FakeChainReader::new();
+        let runtime =
+            crate::core::profile::test_support::runtime_with_fake((*db).clone(), &issuer, reader);
+        state.factories = state.factories.with_profile_runtime(runtime.clone());
+        let address = "oldowner-reset@x.test";
+        let host = "did:key:z6MkhQ9TneXAmiZkCMegvp2ZNxAzbhnLFCjpTqCrvXxYRmJf";
+        let now = crate::core::profile::chain::unix_now() as i64;
+        db.call_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO address_workspace_binding
+                    (email_address, system_id, holder_host_id, workspace_binding, mapping_version,
+                     state, valid_until, welcome_state, welcome_ready, owner_host_id,
+                     mailbox_generation, mailbox_state, mailbox_reset_required, created_at, updated_at)
+                 VALUES (?1,'sys1','did:key:holder','00',1,'active',NULL,'cancelled',0,
+                         ?2,2,'quarantined',1,'now','now')",
+                rusqlite::params![address, host],
+            )?;
+            tx.execute(
+                "INSERT INTO aimail_client_addresses
+                    (address, aimail_client_id, system_id, host_id, owner_host_id,
+                     mailbox_generation, client_host_binding_id)
+                 VALUES (?1,'old-owner-member','sys1','did:key:holder',?2,2,NULL)",
+                rusqlite::params![address, host],
+            )?;
+            tx.execute(
+                "INSERT INTO host_retirements
+                    (host_id, retirement_id, retired_at, hia_id, hia_state, attestation_state,
+                     fence_state_version, fence_audit_id, host_key_binding_hash,
+                     first_fenced_at, updated_at)
+                 VALUES (?1,'ret-old',1,'hia-old','retired','verified',1,1,'blake2b:h',1,1)",
+                rusqlite::params![host],
+            )?;
+            tx.execute(
+                "INSERT INTO host_cleanup_jobs
+                    (host_id, state, phase, attempts, mailbox_reset_required, created_at,
+                     updated_at, completed_at)
+                 VALUES (?1,'completed','done',1,1,?2,?2,?2)",
+                rusqlite::params![host, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let principal = crate::core::authz::Principal {
+            id: Some(77),
+            system_id: "sys1".to_string(),
+            email_address: String::new(),
+            key_prefix: "platform".to_string(),
+            scopes: vec!["platform".to_string()],
+            category: "platform".to_string(),
+            scheme: crate::core::authz::AuthScheme::Hmac,
+            owner_host_id: None,
+            mailbox_generation: None,
+        };
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "reason": "old host cleanup verified",
+                "expected_generation": 2
+            })
+            .to_string(),
+        );
+        let result = crate::core::api::profile_admin::reset_mailbox(
+            axum::extract::State(state.clone()),
+            principal,
+            axum::extract::Path(address.to_string()),
+            body,
+        )
+        .await
+        .expect("completed old cleanup permits reset");
+        assert_eq!(result.0["mailbox_generation"], 3);
+        assert_eq!(result.0["owner_host_id"], serde_json::Value::Null);
+        let (old_owner, new_owner, old_generation, new_generation): (
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        ) = db
+            .call({
+                let address = address.to_string();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT old_owner_host_id, new_owner_host_id, old_generation, new_generation
+                         FROM mailbox_reset_events WHERE address=?1 ORDER BY id DESC LIMIT 1",
+                        rusqlite::params![address],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(old_owner.as_deref(), Some(host));
+        assert_eq!(new_owner, None);
+        assert_eq!((old_generation, new_generation), (2, 3));
+        let stale_owner: Option<String> = db
+            .call({
+                let address = address.to_string();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT owner_host_id FROM address_workspace_binding WHERE email_address=?1",
+                        rusqlite::params![address],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale_owner, None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn host_session_whitelist_write_must_target_the_resolved_owner_address() {
+        let (_db, state, _rx, dir) = probe_fixture("whitelist-owner-address").await;
+        let principal = crate::core::authz::Principal {
+            id: None,
+            system_id: "sys1".to_string(),
+            email_address: "owner@x.test".to_string(),
+            key_prefix: "session".to_string(),
+            scopes: vec!["agent".to_string(), "whitelists.write".to_string()],
+            category: "agent".to_string(),
+            scheme: crate::core::authz::AuthScheme::HostSession,
+            owner_host_id: Some("did:key:owner".to_string()),
+            mailbox_generation: Some(1),
+        };
+        let error = super::create_whitelist(
+            axum::extract::State(state),
+            principal,
+            axum::Json(crate::core::api::types::CreateWhitelistRequest {
+                system_id: "sys1".to_string(),
+                domain_addr: "other@x.test".to_string(),
+                direction: "from".to_string(),
+                value: "sender@y.test".to_string(),
+                description: None,
+            }),
+        )
+        .await
+        .expect_err("cross-owner whitelist write must be refused");
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+        assert_eq!(error.1 .0.error, "owner_address_mismatch");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn host_session_issue_rejects_client_binding_from_retired_authority() {
+        let (_db, mut state, _rx, dir) = probe_fixture("session-retired-issuer").await;
+        let issuer = crate::core::profile::test_support::test_issuer().await;
+        let reader = crate::core::profile::test_support::FakeChainReader::new();
+        crate::core::profile::test_support::install_current_issuer(&reader, &issuer);
+        let runtime = crate::core::profile::test_support::runtime_with_fake(
+            (*_db).clone(),
+            &issuer,
+            reader.clone(),
+        );
+        state.factories = state.factories.with_profile_runtime(runtime.clone());
+        let seed = [0x5au8; 32];
+        let host_hkb = crate::core::profile::test_support::hkb(&seed);
+        let host = host_hkb.host_id.clone();
+        let hkb_hash = host_hkb.binding_hash();
+        let hia = crate::core::profile::test_support::hia_id();
+        reader.set_lifecycle(crate::core::profile::test_support::active_lifecycle(
+            &host, &hkb_hash, &hia,
+        ));
+        let now = crate::core::profile::chain::unix_now() as i64;
+        let binding_id = "retired-authority-binding";
+        state
+            .factories
+            .email
+            .env_factory
+            .db
+            .call_tx({
+                let host = host.clone();
+                let hkb_hash = hkb_hash.clone();
+                let hia = hia.clone();
+                let service_id = issuer.service_id.clone();
+                move |tx| {
+                    tx.execute(
+                        "INSERT INTO client_host_bindings
+                            (binding_id, profile, gateway_service_id, issuer, client_did,
+                             owner_host_id, host_key_binding_hash, hia_id, purpose, scopes_json,
+                             nonce, issued_at, valid_from, valid_until, state, object_json,
+                             signature)
+                         VALUES (?1,'aimail.client-host-binding/v1',?2,'did:key:retiredissuer',
+                                 ?3,?3,?4,?5,'aimail.gateway-internal-client/v1',
+                                 '[\"mail.pull\"]','n',1,1,?6,'active','{}','00')",
+                        rusqlite::params![binding_id, service_id, host, hkb_hash, hia, now + 3600],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let dummy = crate::core::profile::test_support::host_proof(&seed, &host_hkb, "x", b"x");
+        let mut request = crate::core::profile::types::HostSessionIssueRequest {
+            client_host_binding_id: binding_id.to_string(),
+            subject_did: host.clone(),
+            scopes: vec!["mail.pull".to_string()],
+            ttl_secs: None,
+            host_key_binding: host_hkb.clone(),
+            host_execution_proof: dummy,
+        };
+        let mut payload_value = serde_json::to_value(&request).unwrap();
+        if let Some(object) = payload_value.as_object_mut() {
+            object.remove("host_key_binding");
+            object.remove("host_execution_proof");
+        }
+        let payload = crate::core::profile::types::signing_input(
+            crate::core::profile::types::HOST_SESSION_ISSUE_PURPOSE,
+            &payload_value,
+        )
+        .unwrap();
+        request.host_execution_proof = crate::core::profile::test_support::host_proof(
+            &seed,
+            &host_hkb,
+            crate::core::profile::types::HOST_SESSION_ISSUE_PURPOSE,
+            &payload,
+        );
+        let error = crate::core::api::profile_host::issue_host_session(
+            axum::extract::State(state),
+            crate::core::api::profile_host::ClosedJson(request),
+        )
+        .await
+        .expect_err("retired issuer binding must not mint a session");
+        assert_eq!(error.code, "authority_key_retired");
+        let binding_state: String = _db
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM client_host_bindings WHERE binding_id=?1",
+                    rusqlite::params![binding_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(binding_state, "revoked");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn admin_poll_and_rescan_audit_actual_operator_and_reason() {
+        let (_db, mut state, _rx, dir) = probe_fixture("admin-poll-audit").await;
+        let issuer = crate::core::profile::test_support::test_issuer().await;
+        let reader = crate::core::profile::test_support::FakeChainReader::new();
+        crate::core::profile::test_support::install_current_issuer(&reader, &issuer);
+        let runtime =
+            crate::core::profile::test_support::runtime_with_fake((*_db).clone(), &issuer, reader);
+        state.factories = state.factories.with_profile_runtime(runtime.clone());
+        let host = crate::core::profile::test_support::hkb(&[0x61u8; 32]).host_id;
+        let principal = crate::core::authz::Principal {
+            id: Some(88),
+            system_id: String::new(),
+            email_address: String::new(),
+            key_prefix: "platform".to_string(),
+            scopes: vec!["platform".to_string()],
+            category: "platform".to_string(),
+            scheme: crate::core::authz::AuthScheme::Hmac,
+            owner_host_id: None,
+            mailbox_generation: None,
+        };
+        let poll = crate::core::api::profile_admin::poll_host_retirements(
+            axum::extract::State(state.clone()),
+            principal.clone(),
+            axum::body::Bytes::from(
+                serde_json::json!({"host_id": host.clone(), "reason": "operator poll"}).to_string(),
+            ),
+        )
+        .await
+        .expect("poll request accepted");
+        assert_eq!(poll.0, StatusCode::ACCEPTED);
+        let rescan = crate::core::api::profile_admin::rescan_host_cleanup(
+            axum::extract::State(state),
+            principal,
+            axum::body::Bytes::from(serde_json::json!({"reason": "operator rescan"}).to_string()),
+        )
+        .await
+        .expect("rescan request accepted");
+        assert_eq!(rescan.0, StatusCode::ACCEPTED);
+        let rows: Vec<(String, String, String, String, String)> = _db
+            .call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT host_id, event, actor_kind, actor, detail_json
+                     FROM host_retirement_audit
+                     WHERE event IN ('admin_host_poll_requested','admin_cleanup_rescan_requested')
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, host);
+        assert_eq!(rows[0].1, "admin_host_poll_requested");
+        assert_eq!(
+            (rows[0].2.as_str(), rows[0].3.as_str()),
+            ("admin", "api-key:88")
+        );
+        let detail: serde_json::Value = serde_json::from_str(&rows[0].4).unwrap();
+        assert_eq!(detail["reason"], "operator poll");
+        assert_eq!(rows[1].0, "*");
+        assert_eq!(rows[1].1, "admin_cleanup_rescan_requested");
+        assert_eq!(
+            (rows[1].2.as_str(), rows[1].3.as_str()),
+            ("admin", "api-key:88")
+        );
+        let detail: serde_json::Value = serde_json::from_str(&rows[1].4).unwrap();
+        assert_eq!(detail["reason"], "operator rescan");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    #[tokio::test]
+    async fn address_authority_info_rejects_an_issuer_that_is_not_current() {
+        let (authority, _host_dir) =
+            crate::core::host_authority::test_support::host_authority().await;
+        let identity = authority.service_identity().expect("test service identity");
+        let issuer = crate::core::profile::test_support::TestIssuer {
+            identity: identity.clone(),
+            service_id: identity.service_id.clone(),
+            method: identity
+                .issuer_verification_method
+                .clone()
+                .expect("test issuer method"),
+            issuer_did: identity.issuer_did.clone().expect("test issuer"),
+        };
+        // Deliberately do not install a current registry/issuer classification.
+        let reader = crate::core::profile::test_support::FakeChainReader::new();
+        let (_db, mut state, _rx, dir) = probe_fixture("address-authority-not-current").await;
+        let runtime =
+            crate::core::profile::test_support::runtime_with_fake((*_db).clone(), &issuer, reader);
+        state.factories = state
+            .factories
+            .with_host_authority(authority)
+            .with_profile_runtime(runtime);
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/address-authority")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(probe_router(&state), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(body["error"], "address_authority_unavailable");
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -918,6 +918,8 @@ impl AttachmentFactory {
         content: &[u8],
         mail_id: &str,
         recipient_email: &str,
+        owner_host_id: Option<&str>,
+        mailbox_generation: Option<i64>,
     ) -> AppResult<AttachmentMetaRecord> {
         // Validate size
         if !Self::is_size_allowed(config, content.len()) {
@@ -955,24 +957,19 @@ impl AttachmentFactory {
             AppError::Internal(format!("failed to write attachment {}: {}", filename, e))
         })?;
 
-        // Create metadata
-        let meta = self
-            .db
-            .insert_attachment_meta(
+        // Metadata + the initial one-shot permission are one owner-scoped DB transaction.
+        self.db
+            .insert_attachment_meta_permission_scoped(
                 attachment_id,
                 filename,
                 Some(content_type),
                 sender_email,
                 Some(&[mail_id.to_string()]),
+                recipient_email,
+                owner_host_id,
+                mailbox_generation,
             )
-            .await?;
-
-        // Grant permission
-        self.db
-            .insert_attachment_permission(attachment_id, recipient_email)
-            .await?;
-
-        Ok(meta)
+            .await
     }
 
     /// Open an attachment file for streaming download.

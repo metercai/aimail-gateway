@@ -487,7 +487,16 @@ fn verify_v2_required_schema(conn: &Connection) -> AppResult<()> {
         ("address_host_bindings", &["owner_host_id", "binding_kind"]),
         (
             "external_address_bindings",
-            &["owner_host_id", "revoked_at", "revoked_reason"],
+            &[
+                "binding_id",
+                "email_address",
+                "version",
+                "owner_host_id",
+                "email_binding_anchor_id",
+                "email_binding_vc_json",
+                "revoked_at",
+                "revoked_reason",
+            ],
         ),
         (
             "external_binding_applications",
@@ -522,9 +531,155 @@ fn verify_v2_required_schema(conn: &Connection) -> AppResult<()> {
             "attachment_permissions",
             &["owner_host_id", "mailbox_generation"],
         ),
+        ("attachments_meta", &["owner_host_id", "mailbox_generation"]),
         (
             "activation_codes",
             &["owner_host_id", "mailbox_generation", "revoked_at"],
+        ),
+        ("aimail_client_transfers", &["owner_host_id"]),
+        ("aimail_client_leaves", &["owner_host_id"]),
+        ("aimail_client_rebinds", &["owner_host_id"]),
+        (
+            "host_retirements",
+            &[
+                "host_id",
+                "retirement_id",
+                "retired_at",
+                "hia_id",
+                "hia_state",
+                "attestation_state",
+                "attestation_json",
+                "retirement_state_version",
+                "retirement_audit_id",
+                "fence_state_version",
+                "fence_audit_id",
+                "host_key_binding_hash",
+                "first_fenced_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "host_cleanup_jobs",
+            &[
+                "host_id",
+                "state",
+                "phase",
+                "attempts",
+                "next_attempt_at",
+                "lease_owner",
+                "lease_expires_at",
+                "last_error_code",
+                "last_error_detail",
+                "mailbox_reset_required",
+                "created_at",
+                "updated_at",
+                "completed_at",
+            ],
+        ),
+        (
+            "host_cleanup_actions",
+            &[
+                "action_key",
+                "host_id",
+                "kind",
+                "target",
+                "state",
+                "attempts",
+                "last_error_code",
+                "updated_at",
+            ],
+        ),
+        (
+            "host_retirement_audit",
+            &[
+                "id",
+                "host_id",
+                "event",
+                "actor_kind",
+                "actor",
+                "detail_json",
+                "created_at",
+            ],
+        ),
+        (
+            "client_host_bindings",
+            &[
+                "binding_id",
+                "profile",
+                "gateway_service_id",
+                "issuer",
+                "client_did",
+                "owner_host_id",
+                "host_key_binding_hash",
+                "hia_id",
+                "purpose",
+                "scopes_json",
+                "nonce",
+                "issued_at",
+                "valid_from",
+                "valid_until",
+                "state",
+                "revoked_at",
+                "revocation_reason",
+                "object_json",
+                "signature",
+            ],
+        ),
+        (
+            "host_sessions",
+            &[
+                "session_id",
+                "profile",
+                "gateway_service_id",
+                "issuer",
+                "subject_did",
+                "owner_host_id",
+                "client_host_binding_id",
+                "host_key_binding_hash",
+                "hia_id",
+                "scopes_json",
+                "parent_session_id",
+                "nonce",
+                "issued_at",
+                "expires_at",
+                "state",
+                "revoked_at",
+                "revocation_reason",
+                "object_json",
+                "signature",
+            ],
+        ),
+        (
+            "host_session_nonces",
+            &["subject_did", "nonce", "expires_at"],
+        ),
+        (
+            "host_proof_nonces",
+            &["host_id", "nonce", "purpose", "expires_at"],
+        ),
+        (
+            "email_binding_references",
+            &[
+                "anchor_id",
+                "address",
+                "owner_host_id",
+                "binding_kind",
+                "state",
+            ],
+        ),
+        (
+            "mailbox_reset_events",
+            &[
+                "id",
+                "address",
+                "old_generation",
+                "new_generation",
+                "old_owner_host_id",
+                "new_owner_host_id",
+                "actor",
+                "reason",
+                "created_at",
+            ],
         ),
     ];
     for (table, columns) in required_columns {
@@ -541,6 +696,87 @@ fn verify_v2_required_schema(conn: &Connection) -> AppResult<()> {
                     "Database schema v2 is missing required column `{table}.{column}`; rebuild the pre-release database"
                 )));
             }
+        }
+    }
+    // Frozen ownership constraints: Profile external bindings are always owner-bound. The
+    // membership row for a Profile-owned workspace is likewise never allowed to lose its owner.
+    let owner_not_null: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('external_address_bindings')
+             WHERE name='owner_host_id' AND \"notnull\"=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if owner_not_null != 1 {
+        return Err(crate::core::errors::AppError::Config(
+            "Database schema v2 requires external_address_bindings.owner_host_id NOT NULL".into(),
+        ));
+    }
+    for trigger in [
+        "trg_member_profile_owner_ins",
+        "trg_member_profile_owner_upd",
+    ] {
+        let present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name=?1",
+                params![trigger],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if present == 0 {
+            return Err(crate::core::errors::AppError::Config(format!(
+                "Database schema v2 is missing required Profile ownership trigger `{trigger}`; rebuild the pre-release database"
+            )));
+        }
+    }
+    let index_present: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_external_address_bindings_one_current'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if index_present == 0 {
+        return Err(crate::core::errors::AppError::Config(
+            "Database schema v2 is missing the single-active external binding index".into(),
+        ));
+    }
+    // Durable row invariants. A v2 database with owner-bound workspace/audit state but a
+    // different/missing owner or generation is corrupt and must fail closed on open.
+    let invariant_checks: &[(&str, &str)] = &[
+        (
+            "external address binding without owner",
+            "SELECT COUNT(*) FROM external_address_bindings WHERE owner_host_id IS NULL OR trim(owner_host_id)=''",
+        ),
+        (
+            "Profile mailbox generation/owner mismatch",
+            "SELECT COUNT(*) FROM aimail_client_addresses a
+             JOIN address_workspace_binding b ON b.email_address=lower(a.address)
+             WHERE b.owner_host_id IS NOT NULL
+               AND (a.owner_host_id IS NULL OR a.owner_host_id<>b.owner_host_id
+                    OR a.mailbox_generation<>b.mailbox_generation)",
+        ),
+        (
+            "cleanup job without retirement fence",
+            "SELECT COUNT(*) FROM host_cleanup_jobs j
+             LEFT JOIN host_retirements h ON h.host_id=j.host_id WHERE h.host_id IS NULL",
+        ),
+        (
+            "Profile session with missing owner",
+            "SELECT COUNT(*) FROM host_sessions WHERE owner_host_id IS NULL OR trim(owner_host_id)=''",
+        ),
+        (
+            "Profile client binding with missing owner",
+            "SELECT COUNT(*) FROM client_host_bindings WHERE owner_host_id IS NULL OR trim(owner_host_id)=''",
+        ),
+    ];
+    for (label, sql) in invariant_checks {
+        let count: i64 = conn.query_row(sql, [], |row| row.get(0)).unwrap_or(0);
+        if count != 0 {
+            return Err(crate::core::errors::AppError::Config(format!(
+                "Database schema v2 row invariant violated ({label}: {count} rows)"
+            )));
         }
     }
     Ok(())
@@ -665,7 +901,9 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         CREATE INDEX IF NOT EXISTS idx_external_binding_applications_email
             ON external_binding_applications(email_address);
         CREATE TABLE IF NOT EXISTS external_address_bindings (
-            email_address             TEXT PRIMARY KEY,
+            binding_id                TEXT PRIMARY KEY,
+            email_address             TEXT NOT NULL,
+            version                   INTEGER NOT NULL CHECK (version >= 1),
             name                      TEXT NOT NULL,
             host_id                   TEXT NOT NULL,
             host_key_binding_hash     TEXT NOT NULL,
@@ -680,12 +918,17 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             created_at                INTEGER NOT NULL,
             updated_at                INTEGER NOT NULL,
             unbound_at                INTEGER,
-            owner_host_id             TEXT,
+            owner_host_id             TEXT NOT NULL,
             revoked_at                INTEGER,
-            revoked_reason            TEXT
+            revoked_reason            TEXT,
+            UNIQUE(email_address, version)
         );
         CREATE INDEX IF NOT EXISTS idx_external_address_bindings_host
-            ON external_address_bindings(host_id, state);
+            ON external_address_bindings(email_address, state);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_external_address_bindings_one_current
+            ON external_address_bindings(email_address) WHERE state = 'active';
+        CREATE INDEX IF NOT EXISTS idx_external_address_bindings_owner
+            ON external_address_bindings(owner_host_id, state);
         -- The pre-v2 address↔anchor table is no longer part of the protocol. Drop it on open
         -- (direct switch; no data migration and no compatibility read path).
         DROP TABLE IF EXISTS address_anchor;
@@ -845,6 +1088,7 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             old_client_id TEXT NOT NULL,
             new_client_id TEXT NOT NULL,
             system_id TEXT NOT NULL,
+            owner_host_id TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
@@ -855,6 +1099,7 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             address TEXT NOT NULL,
             system_id TEXT NOT NULL,
             actor TEXT NOT NULL,
+            owner_host_id TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
@@ -866,6 +1111,7 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             system_ids TEXT NOT NULL,
             membership_hash TEXT NOT NULL,
             actor TEXT NOT NULL,
+            owner_host_id TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
@@ -1153,12 +1399,28 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
         BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
         CREATE TRIGGER IF NOT EXISTS trg_aw_owner_fence_upd
         BEFORE UPDATE ON address_workspace_binding
-        WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
+        WHEN NEW.owner_host_id IS NOT NULL
+          AND NOT (NEW.mailbox_state = 'quarantined' AND NEW.mailbox_reset_required = 1)
+          AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
         BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
         CREATE TRIGGER IF NOT EXISTS trg_member_owner_fence_ins
         BEFORE INSERT ON aimail_client_addresses
         WHEN NEW.owner_host_id IS NOT NULL AND EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
         BEGIN SELECT RAISE(ABORT, 'host_retired'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_member_profile_owner_ins
+        BEFORE INSERT ON aimail_client_addresses
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM address_workspace_binding b
+            WHERE lower(b.email_address)=lower(NEW.address) AND b.owner_host_id IS NOT NULL
+        )
+        BEGIN SELECT RAISE(ABORT, 'profile_owner_required'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_member_profile_owner_upd
+        BEFORE UPDATE ON aimail_client_addresses
+        WHEN NEW.owner_host_id IS NULL AND EXISTS (
+            SELECT 1 FROM address_workspace_binding b
+            WHERE lower(b.email_address)=lower(NEW.address) AND b.owner_host_id IS NOT NULL
+        )
+        BEGIN SELECT RAISE(ABORT, 'profile_owner_required'); END;
         CREATE TRIGGER IF NOT EXISTS trg_chb_owner_fence_ins
         BEFORE INSERT ON client_host_bindings
         WHEN EXISTS (SELECT 1 FROM host_retirements WHERE host_id = NEW.owner_host_id)
@@ -1644,6 +1906,9 @@ pub struct ExternalAddressBindingRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub unbound_at: Option<i64>,
+    pub binding_id: String,
+    pub version: i64,
+    pub owner_host_id: String,
 }
 
 /// Inputs for the one atomic final-confirm commit of an external address binding.
@@ -1885,6 +2150,9 @@ fn external_address_binding_row(
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         unbound_at: r.get(14)?,
+        binding_id: r.get(15)?,
+        version: r.get(16)?,
+        owner_host_id: r.get(17)?,
     })
 }
 
@@ -1898,7 +2166,8 @@ const EXTERNAL_ADDRESS_BINDING_COLUMNS: &str =
     "email_address, name, host_id, host_key_binding_hash, mail_signing_did, \
      key_agreement_public_key, \
      address_host_binding_hash, email_binding_anchor_id, email_binding_vc_json, \
-     valid_from, valid_until, state, created_at, updated_at, unbound_at";
+     valid_from, valid_until, state, created_at, updated_at, unbound_at, binding_id, version, \
+     owner_host_id";
 
 fn manager_transfer_row(r: &rusqlite::Row) -> rusqlite::Result<ManagerTransferRecord> {
     Ok(ManagerTransferRecord {
@@ -1996,6 +2265,131 @@ fn domain_addr_meta_row(r: &rusqlite::Row) -> rusqlite::Result<DomainAddrMetaRec
 
 // ── Agent state ──────────────────────
 
+/// Transactional PC guard: a Profile request must still match the current owner membership,
+/// mailbox generation, active workspace and unfenced Host at the moment of mutation. A legacy
+/// ownerless request must never touch rows that acquired an owner in the meantime.
+pub(crate) fn require_pc_scope_tx(
+    tx: &rusqlite::Transaction<'_>,
+    address: &str,
+    owner_host_id: Option<&str>,
+    generation: Option<i64>,
+) -> AppResult<()> {
+    let normalized = address.trim().to_ascii_lowercase();
+    match (owner_host_id, generation) {
+        (Some(owner), Some(generation)) => {
+            if owner.trim().is_empty() || generation < 1 {
+                return Err(crate::core::errors::AppError::Forbidden(
+                    "mailbox_scope_invalid".into(),
+                ));
+            }
+            let fenced: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM host_retirements WHERE host_id = ?1",
+                    params![owner],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if fenced.is_some() {
+                return Err(crate::core::errors::AppError::Conflict(
+                    "host_retired".into(),
+                ));
+            }
+            let row: Option<(Option<String>, i64, String, i64, String, i64)> = tx
+                .query_row(
+                    "SELECT a.owner_host_id, a.mailbox_generation, b.mailbox_state,
+                            b.mailbox_reset_required, b.state, b.mailbox_generation
+                     FROM aimail_client_addresses a
+                     JOIN address_workspace_binding b ON b.email_address = lower(a.address)
+                     WHERE lower(a.address) = ?1",
+                    params![normalized],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                row_owner,
+                row_generation,
+                mailbox_state,
+                reset_required,
+                state,
+                workspace_generation,
+            )) = row
+            else {
+                return Err(crate::core::errors::AppError::Conflict(
+                    "address_not_owned".into(),
+                ));
+            };
+            if row_owner.as_deref() != Some(owner)
+                || row_generation != generation
+                || workspace_generation != generation
+            {
+                return Err(crate::core::errors::AppError::Conflict(
+                    "mailbox_generation_conflict".into(),
+                ));
+            }
+            if state != "active" || mailbox_state != "active" || reset_required != 0 {
+                return Err(crate::core::errors::AppError::Conflict(
+                    "mailbox_quarantined".into(),
+                ));
+            }
+        }
+        (None, None) => {
+            let owner_bound: i64 = tx.query_row(
+                "SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM aimail_client_addresses WHERE lower(address)=?1 AND owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM address_workspace_binding WHERE lower(email_address)=?1 AND owner_host_id IS NOT NULL
+                 ) THEN 1 ELSE 0 END",
+                params![normalized],
+                |r| r.get(0),
+            )?;
+            if owner_bound != 0 {
+                return Err(crate::core::errors::AppError::Conflict(
+                    "legacy_ownerless_pc_data_present".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(crate::core::errors::AppError::Forbidden(
+                "mailbox_scope_invalid".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn require_owner_live_tx(
+    tx: &rusqlite::Transaction<'_>,
+    owner_host_id: Option<&str>,
+) -> AppResult<()> {
+    let Some(owner) = owner_host_id
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+    else {
+        return Ok(());
+    };
+    let fenced: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM host_retirements WHERE host_id = ?1",
+            params![owner],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if fenced.is_some() {
+        return Err(crate::core::errors::AppError::Conflict(
+            "host_retired".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn agent_state_row(r: &rusqlite::Row) -> rusqlite::Result<(String, String, String)> {
     Ok((
         r.get::<_, String>(0)?, // state_key
@@ -2009,19 +2403,29 @@ impl Database {
         &self,
         agent_addr: &str,
         state_key: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
     ) -> AppResult<Option<(String, String)>> {
         let (agent_addr, state_key) = (agent_addr.to_string(), state_key.to_string());
+        let (owner, generation) = (owner_host_id.map(str::to_string), generation);
         self.call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT state_key, state_value, updated_at FROM agent_state WHERE agent_addr = ?1 AND state_key = ?2"
+                "SELECT state_key, state_value, updated_at FROM agent_state
+                 WHERE agent_addr = ?1 AND state_key = ?2
+                   AND ((owner_host_id = ?3 AND mailbox_generation = ?4)
+                        OR (owner_host_id IS NULL AND ?3 IS NULL AND ?4 IS NULL))",
             )?;
-            let mut rows = stmt.query_map(params![agent_addr, state_key], agent_state_row)?;
+            let mut rows = stmt.query_map(
+                params![agent_addr, state_key, owner, generation],
+                agent_state_row,
+            )?;
             match rows.next() {
                 Some(Ok((key, value, _))) => Ok(Some((key, value))),
                 Some(Err(e)) => Err(e.into()),
                 None => Ok(None),
             }
-        }).await
+        })
+        .await
     }
 
     pub async fn agent_state_put(
@@ -2029,30 +2433,66 @@ impl Database {
         agent_addr: &str,
         state_key: &str,
         state_value: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
     ) -> AppResult<()> {
         let (agent_addr, state_key, state_value) = (
             agent_addr.to_string(),
             state_key.to_string(),
             state_value.to_string(),
         );
+        let owner = owner_host_id.map(str::to_string);
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO agent_state (agent_addr, state_key, state_value, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)
-                 ON CONFLICT(agent_addr, state_key) DO UPDATE SET state_value = excluded.state_value, updated_at = excluded.updated_at",
-                params![agent_addr, state_key, state_value, now],
+        self.call_tx(move |tx| {
+            require_pc_scope_tx(tx, &agent_addr, owner.as_deref(), generation)?;
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM agent_state WHERE agent_addr = ?1 AND state_key = ?2",
+                    params![agent_addr, state_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing_owner) = existing {
+                if existing_owner != owner {
+                    return Err(crate::core::errors::AppError::Conflict(
+                        "legacy_ownerless_pc_data_present".into(),
+                    ));
+                }
+            }
+            tx.execute(
+                "INSERT INTO agent_state
+                    (agent_addr, state_key, state_value, created_at, updated_at,
+                     owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
+                 ON CONFLICT(agent_addr, state_key) DO UPDATE SET
+                    state_value = excluded.state_value, updated_at = excluded.updated_at,
+                    owner_host_id = excluded.owner_host_id,
+                    mailbox_generation = excluded.mailbox_generation
+                 WHERE agent_state.owner_host_id IS ?5
+                   AND agent_state.mailbox_generation IS ?6",
+                params![agent_addr, state_key, state_value, now, owner, generation],
             )?;
             Ok(())
         }).await
     }
 
-    pub async fn agent_state_delete(&self, agent_addr: &str, state_key: &str) -> AppResult<()> {
+    pub async fn agent_state_delete(
+        &self,
+        agent_addr: &str,
+        state_key: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<()> {
         let (agent_addr, state_key) = (agent_addr.to_string(), state_key.to_string());
-        self.call(move |conn| {
-            conn.execute(
-                "DELETE FROM agent_state WHERE agent_addr = ?1 AND state_key = ?2",
-                params![agent_addr, state_key],
+        let owner = owner_host_id.map(str::to_string);
+        self.call_tx(move |tx| {
+            require_pc_scope_tx(tx, &agent_addr, owner.as_deref(), generation)?;
+            tx.execute(
+                "DELETE FROM agent_state
+                 WHERE agent_addr = ?1 AND state_key = ?2
+                   AND ((owner_host_id = ?3 AND mailbox_generation = ?4)
+                        OR (owner_host_id IS NULL AND ?3 IS NULL AND ?4 IS NULL))",
+                params![agent_addr, state_key, owner, generation],
             )?;
             Ok(())
         })
@@ -2629,24 +3069,157 @@ impl Database {
         let category = category.to_string();
         let description = description.map(String::from);
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.call(move |conn| {
-             conn.execute(
-                 // Recreate = overwrite: direction is a one-of-three choice
-                 // (to/from/all) per (system_id, domain_addr, value), so a
-                 // later create with a different direction replaces the
-                 // existing rule (last write wins). AUDIT-1 P2-7 originally
-                 // froze direction on conflict, but that made a second
-                 // direction un-persistable (4.3c: 'to' row existed, 'from'
-                 // create hit the conflict and silently kept 'to').
-                 "INSERT INTO whitelists (system_id, domain_addr, direction, value, description, is_active, created_at, category, api_key_id) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8) ON CONFLICT(system_id, domain_addr, value) DO UPDATE SET direction=excluded.direction, is_active=1, description=CASE WHEN excluded.description IS NOT NULL THEN excluded.description ELSE description END",
-                 params![system_id, domain_addr, direction, value, description, now, category, api_key_id],
-             )?;
-            let id = conn.last_insert_rowid();
+        self.call_tx(move |tx| {
+            let current_owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM aimail_client_addresses
+                     WHERE lower(address)=lower(?1) AND owner_host_id IS NOT NULL",
+                    params![domain_addr],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let (owner, generation): (Option<String>, Option<i64>) = if let Some(owner) = current_owner {
+                let generation: i64 = tx.query_row(
+                    "SELECT mailbox_generation FROM aimail_client_addresses
+                     WHERE lower(address)=lower(?1)",
+                    params![domain_addr],
+                    |r| r.get(0),
+                )?;
+                (Some(owner), Some(generation))
+            } else {
+                (None, None)
+            };
+            require_owner_live_tx(tx, owner.as_deref())?;
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM whitelists
+                     WHERE system_id = ?1 AND domain_addr = ?2 AND value = ?3",
+                    params![system_id, domain_addr, value],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing_owner) = existing {
+                if existing_owner != owner {
+                    return Err(crate::core::errors::AppError::Conflict(
+                        "legacy_ownerless_pc_data_present".into(),
+                    ));
+                }
+            }
+            tx.execute(
+                // Recreate = overwrite: direction is a one-of-three choice
+                // (to/from/all) per (system_id, domain_addr, value), so a
+                // later create with a different direction replaces the
+                // existing rule (last write wins). AUDIT-1 P2-7 originally
+                // froze direction on conflict, but that made a second
+                // direction un-persistable (4.3c: 'to' row existed, 'from'
+                // create hit the conflict and silently kept 'to').
+                "INSERT INTO whitelists
+                    (system_id, domain_addr, direction, value, description, is_active,
+                     created_at, category, api_key_id, owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(system_id, domain_addr, value) DO UPDATE SET
+                    direction=excluded.direction, is_active=1,
+                    description=CASE WHEN excluded.description IS NOT NULL THEN excluded.description ELSE description END,
+                    owner_host_id=excluded.owner_host_id,
+                    mailbox_generation=excluded.mailbox_generation",
+                params![system_id, domain_addr, direction, value, description, now, category, api_key_id, owner, generation],
+            )?;
+            let id: i64 = tx.query_row(
+                "SELECT id FROM whitelists WHERE system_id=?1 AND domain_addr=?2 AND value=?3",
+                params![system_id, domain_addr, value],
+                |r| r.get(0),
+            )?;
             Ok(WhitelistRecord {
                 id, system_id, domain_addr, direction, value, description, is_active: true, created_at: now,
                 category, api_key_id,
             })
         }).await
+    }
+
+    /// Create/replace a whitelist row bound to the request's pinned Profile owner generation.
+    /// The scope check, owner-conflict check and upsert happen in one immediate transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_whitelist_scoped(
+        &self,
+        system_id: &str,
+        domain_addr: &str,
+        direction: &str,
+        value: &str,
+        category: &str,
+        api_key_id: Option<i64>,
+        description: Option<&str>,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<WhitelistRecord> {
+        let (system_id, domain_addr, direction, value, category) = (
+            system_id.to_string(),
+            domain_addr.to_string(),
+            direction.to_string(),
+            value.to_string(),
+            category.to_string(),
+        );
+        let description = description.map(String::from);
+        let owner = owner_host_id.map(str::to_string);
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.call_tx(move |tx| {
+            require_pc_scope_tx(tx, &domain_addr, owner.as_deref(), generation)?;
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM whitelists
+                     WHERE system_id = ?1 AND domain_addr = ?2 AND value = ?3",
+                    params![system_id, domain_addr, value],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing_owner) = existing {
+                if existing_owner != owner {
+                    return Err(crate::core::errors::AppError::Conflict(
+                        "legacy_ownerless_pc_data_present".into(),
+                    ));
+                }
+            }
+            tx.execute(
+                "INSERT INTO whitelists
+                    (system_id, domain_addr, direction, value, description, is_active,
+                     created_at, category, api_key_id, owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(system_id, domain_addr, value) DO UPDATE SET
+                    direction=excluded.direction, is_active=1,
+                    description=CASE WHEN excluded.description IS NOT NULL THEN excluded.description ELSE description END,
+                    owner_host_id=excluded.owner_host_id,
+                    mailbox_generation=excluded.mailbox_generation",
+                params![
+                    system_id,
+                    domain_addr,
+                    direction,
+                    value,
+                    description,
+                    now,
+                    category,
+                    api_key_id,
+                    owner,
+                    generation
+                ],
+            )?;
+            let id: i64 = tx.query_row(
+                "SELECT id FROM whitelists WHERE system_id=?1 AND domain_addr=?2 AND value=?3",
+                params![system_id, domain_addr, value],
+                |r| r.get(0),
+            )?;
+            Ok(WhitelistRecord {
+                id,
+                system_id,
+                domain_addr,
+                direction,
+                value,
+                description,
+                is_active: true,
+                created_at: now,
+                category,
+                api_key_id,
+            })
+        })
+        .await
     }
 
     pub async fn get_whitelist(
@@ -2671,6 +3244,32 @@ impl Database {
     }
 
     /// Look up a whitelist entry by its primary key ID (used for cache invalidation on delete).
+    /// Scoped whitelist read for HostSession agent routes. Owner-bound requests see only
+    /// rows pinned to their owner+generation; ownerless legacy sees only NULL-owner rows.
+    pub async fn get_whitelist_by_id_scoped(
+        &self,
+        id: i64,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<Option<WhitelistRecord>> {
+        let owner = owner_host_id.map(str::to_string);
+        self.call(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, system_id, domain_addr, direction, value, description,
+                            is_active, created_at, category, api_key_id
+                     FROM whitelists WHERE id = ?1
+                       AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                            OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+                    params![id, owner, generation],
+                    whitelist_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
     pub async fn get_whitelist_by_id(&self, id: i64) -> AppResult<Option<WhitelistRecord>> {
         self.call(move |conn| {
             let row = conn.query_row(
@@ -2695,6 +3294,28 @@ impl Database {
         }).await
     }
 
+    pub async fn list_whitelists_scoped(
+        &self,
+        system_id: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<Vec<WhitelistRecord>> {
+        let system_id = system_id.to_string();
+        let owner = owner_host_id.map(str::to_string);
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, system_id, domain_addr, direction, value, description,
+                        is_active, created_at, category, api_key_id
+                 FROM whitelists WHERE system_id = ?1
+                   AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                        OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+            )?;
+            let rows = stmt.query_map(params![system_id, owner, generation], whitelist_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
     pub async fn update_whitelist(
         &self,
         id: i64,
@@ -2708,21 +3329,101 @@ impl Database {
             direction = ?direction,
             "Whitelist entry updated"
         );
-        self.call(move |conn| {
-            let current = conn.query_row(
+        self.call_tx(move |tx| {
+            let current = tx.query_row(
                 "SELECT id, system_id, domain_addr, direction, value, description, is_active, created_at, category, api_key_id FROM whitelists WHERE id = ?1",
                 params![id],
                 whitelist_row,
             ).optional()?;
             let mut record = match current { Some(r) => r, None => return Ok(None) };
+            let owner: Option<String> = tx.query_row(
+                "SELECT owner_host_id FROM whitelists WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            require_owner_live_tx(tx, owner.as_deref())?;
             if let Some(a) = is_active { record.is_active = a; }
             if let Some(ref d) = direction { record.direction = d.clone(); }
-            conn.execute(
+            tx.execute(
                 "UPDATE whitelists SET is_active = ?1, direction = COALESCE(?2, direction) WHERE id = ?3",
                 params![record.is_active as i32, direction, record.id],
             )?;
             Ok(Some(record))
         }).await
+    }
+
+    pub async fn update_whitelist_scoped(
+        &self,
+        id: i64,
+        is_active: Option<bool>,
+        direction: Option<String>,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<Option<WhitelistRecord>> {
+        let owner = owner_host_id.map(str::to_string);
+        self.call_tx(move |tx| {
+            let current = tx
+                .query_row(
+                    "SELECT id, system_id, domain_addr, direction, value, description,
+                            is_active, created_at, category, api_key_id
+                     FROM whitelists WHERE id = ?1
+                       AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                            OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+                    params![id, owner, generation],
+                    whitelist_row,
+                )
+                .optional()?;
+            let mut record = match current {
+                Some(r) => r,
+                None => return Ok(None),
+            };
+            require_pc_scope_tx(tx, &record.domain_addr, owner.as_deref(), generation)?;
+            if let Some(a) = is_active {
+                record.is_active = a;
+            }
+            if let Some(ref d) = direction {
+                record.direction = d.clone();
+            }
+            tx.execute(
+                "UPDATE whitelists SET is_active = ?1, direction = COALESCE(?2, direction)
+                 WHERE id = ?3",
+                params![record.is_active as i32, direction, record.id],
+            )?;
+            Ok(Some(record))
+        })
+        .await
+    }
+
+    pub async fn delete_whitelist_scoped(
+        &self,
+        id: i64,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<bool> {
+        let owner = owner_host_id.map(str::to_string);
+        self.call_tx(move |tx| {
+            let domain_addr: Option<String> = tx
+                .query_row(
+                    "SELECT domain_addr FROM whitelists WHERE id=?1
+                       AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                            OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+                    params![id, owner, generation],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(domain_addr) = domain_addr else {
+                return Ok(false);
+            };
+            require_pc_scope_tx(tx, &domain_addr, owner.as_deref(), generation)?;
+            let changed = tx.execute(
+                "DELETE FROM whitelists WHERE id = ?1
+                   AND ((owner_host_id = ?2 AND mailbox_generation = ?3)
+                        OR (owner_host_id IS NULL AND ?2 IS NULL AND ?3 IS NULL))",
+                params![id, owner, generation],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
     }
 
     pub async fn delete_whitelist(&self, id: i64) -> AppResult<()> {
@@ -2731,8 +3432,17 @@ impl Database {
             id = %id,
             "Whitelist entry deleted"
         );
-        self.call(move |conn| {
-            conn.execute("DELETE FROM whitelists WHERE id = ?1", params![id])?;
+        self.call_tx(move |tx| {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM whitelists WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            require_owner_live_tx(tx, owner.as_deref())?;
+            tx.execute("DELETE FROM whitelists WHERE id = ?1", params![id])?;
             Ok(())
         })
         .await
@@ -2746,8 +3456,18 @@ impl Database {
         value: &str,
     ) -> AppResult<()> {
         let (domain_addr, value) = (domain_addr.to_string(), value.to_string());
-        self.call(move |conn| {
-            conn.execute(
+        self.call_tx(move |tx| {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM whitelists
+                     WHERE domain_addr = ?1 AND value = ?2 LIMIT 1",
+                    params![domain_addr, value],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            require_owner_live_tx(tx, owner.as_deref())?;
+            tx.execute(
                 "DELETE FROM whitelists WHERE domain_addr = ?1 AND value = ?2",
                 params![domain_addr, value],
             )?;
@@ -2899,6 +3619,43 @@ impl Database {
         })
         .await
     }
+
+    pub async fn is_whitelisted_scoped(
+        &self,
+        system_id: &str,
+        domain_addr: &str,
+        value: &str,
+        direction: &str,
+        owner_host_id: Option<&str>,
+        generation: Option<i64>,
+    ) -> AppResult<bool> {
+        let system_id = system_id.to_string();
+        let domain_addr = domain_addr.to_string();
+        let value = value.to_string();
+        let direction = direction.to_string();
+        let owner = owner_host_id.map(str::to_string);
+        let cache = Arc::clone(&self.whitelist_cache);
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT value FROM whitelists
+                 WHERE system_id = ?1 AND domain_addr = ?2
+                   AND (direction = ?3 OR direction = 'all') AND is_active = 1
+                   AND ((owner_host_id = ?4 AND mailbox_generation = ?5)
+                        OR (owner_host_id IS NULL AND ?4 IS NULL AND ?5 IS NULL))",
+            )?;
+            let patterns: Vec<String> = stmt
+                .query_map(
+                    params![system_id, domain_addr, direction, owner, generation],
+                    |r| r.get(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            if patterns.is_empty() {
+                return Ok(false);
+            }
+            Ok(is_whitelisted_wildcard(&patterns, &value, cache.as_ref()))
+        })
+        .await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2992,8 +3749,10 @@ impl Database {
                     if previous_owner != id_for_write {
                         conn.execute(
                             "INSERT INTO aimail_client_transfers
-                             (address, old_client_id, new_client_id, system_id)
-                             VALUES (?1, ?2, ?3, ?4)",
+                             (address, old_client_id, new_client_id, system_id, owner_host_id)
+                             VALUES (?1, ?2, ?3, ?4,
+                                (SELECT owner_host_id FROM address_workspace_binding
+                                 WHERE lower(email_address)=lower(?1) LIMIT 1))",
                             params![addr, previous_owner, id_for_write, sid],
                         )?;
                     }
@@ -3101,8 +3860,15 @@ impl Database {
                 }
                 tx.execute(
                     "INSERT INTO aimail_client_rebinds
-                 (old_client_id, new_client_id, system_ids, membership_hash, actor)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (old_client_id, new_client_id, system_ids, membership_hash, actor,
+                  owner_host_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
+                    (SELECT owner_host_id FROM address_workspace_binding
+                     WHERE owner_host_id IS NOT NULL
+                       AND lower(email_address) IN (
+                           SELECT lower(address) FROM aimail_client_addresses
+                           WHERE aimail_client_id = ?2
+                       ) LIMIT 1))",
                     params![&old, &new, actual_systems.join(","), &expected_hash, &actor],
                 )?;
                 Ok(moved as u64)
@@ -3136,8 +3902,10 @@ impl Database {
                 if changed > 0 {
                     tx.execute(
                         "INSERT INTO aimail_client_leaves
-                         (aimail_client_id, address, system_id, actor)
-                         VALUES (?1, ?2, ?3, ?4)",
+                         (aimail_client_id, address, system_id, actor, owner_host_id)
+                         VALUES (?1, ?2, ?3, ?4,
+                            (SELECT owner_host_id FROM address_workspace_binding
+                             WHERE lower(email_address)=lower(?2) LIMIT 1))",
                         params![&client, &address, &system_id, &actor],
                     )?;
                 }
@@ -3346,8 +4114,17 @@ impl Database {
         let address = address.to_lowercase();
         let purpose = purpose.to_string();
         let anchor_id = anchor_id.to_string();
-        self.call(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.call_tx(move |tx| {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM did_bindings
+                     WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
+                    params![did, address, purpose],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            require_owner_live_tx(tx, owner.as_deref())?;
             let old_anchor: Option<String> = tx
                 .query_row(
                     "SELECT anchor_id FROM did_bindings
@@ -3382,7 +4159,6 @@ impl Database {
                     params![anchor_id],
                 )?;
             }
-            tx.commit()?;
             Ok(changed > 0)
         })
         .await
@@ -3397,8 +4173,17 @@ impl Database {
         let did = did.to_string();
         let address = address.to_lowercase();
         let purpose = purpose.to_string();
-        self.call(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.call_tx(move |tx| {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM did_bindings
+                     WHERE did = ?1 AND address = ?2 AND purpose = ?3 AND active = 1",
+                    params![did, address, purpose],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            require_owner_live_tx(tx, owner.as_deref())?;
             let changed = tx.execute(
                 "UPDATE did_bindings
                  SET active = 0, is_primary = 0, revoked_at = datetime('now')
@@ -3426,7 +4211,6 @@ impl Database {
                     )?;
                 }
             }
-            tx.commit()?;
             Ok(changed > 0)
         })
         .await
@@ -3622,8 +4406,17 @@ impl Database {
         let address = address.to_lowercase();
         let purpose = purpose.to_string();
         let anchor_id = anchor_id.to_string();
-        self.call(move |conn| {
-            conn.execute(
+        self.call_tx(move |tx| {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM aimail_client_addresses
+                     WHERE lower(address)=lower(?1) AND owner_host_id IS NOT NULL",
+                    params![address],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            require_owner_live_tx(tx, owner.as_deref())?;
+            tx.execute(
                 "INSERT INTO did_bindings (did, address, purpose, anchor_id, is_primary, active,
                                            owner_host_id, binding_kind)
                  VALUES (
@@ -3646,7 +4439,7 @@ impl Database {
             // Keep the retirement cleanup ledger in step with every internal EmailBinding
             // anchor. The DID row remains authoritative; this table lets cleanup enumerate
             // anchors by owner even after a DID rotates.
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO email_binding_references
                     (anchor_id, address, owner_host_id, binding_kind, vc_hash, valid_until,
                      state, revoked_at, created_at, updated_at)
@@ -3837,6 +4630,17 @@ impl Database {
         let now = now_rfc3339();
         let now_utc = chrono::Utc::now();
         self.call_tx(move |tx| {
+            require_owner_live_tx(tx, Some(&host_id))?;
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_host_id FROM address_workspace_binding
+                     WHERE email_address = ?1",
+                    params![email],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            require_owner_live_tx(tx, owner.as_deref())?;
             let workspace = tx
                 .query_row(
                     "SELECT email_address, system_id, holder_host_id, workspace_binding,
@@ -3931,6 +4735,111 @@ impl Database {
         .await
     }
 
+    /// Current owner+generation for one address, or None for a legacy ownerless mailbox.
+    pub async fn current_pc_scope(&self, address: &str) -> AppResult<Option<(String, i64)>> {
+        let address = address.trim().to_ascii_lowercase();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT owner_host_id, mailbox_generation FROM aimail_client_addresses
+                 WHERE lower(address) = ?1 AND owner_host_id IS NOT NULL",
+                params![address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Fail-closed probe for legacy PC authentication when the Profile runtime is absent.
+    /// This is deliberately a direct storage query: routing it through ProfileRuntime would
+    /// recreate the fail-open hole this guard exists to close.
+    pub async fn address_has_owner_bound_profile_state(&self, address: &str) -> AppResult<bool> {
+        let address = address.trim().to_ascii_lowercase();
+        self.call(move |conn| {
+            let found: i64 = conn.query_row(
+                "SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM aimail_client_addresses WHERE lower(address)=?1 AND owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM address_workspace_binding WHERE lower(email_address)=?1 AND owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM address_host_bindings WHERE lower(email_address)=?1 AND owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM external_address_bindings WHERE lower(email_address)=?1 AND owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM did_bindings WHERE lower(address)=?1 AND owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM activation_codes WHERE lower(email_address)=?1 AND owner_host_id IS NOT NULL
+                 ) THEN 1 ELSE 0 END",
+                params![address],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })
+        .await
+    }
+
+    pub async fn aimail_client_has_owner_bound_profile_state(
+        &self,
+        client_id: &str,
+    ) -> AppResult<bool> {
+        let client_id = client_id.to_string();
+        self.call(move |conn| {
+            let found: i64 = conn.query_row(
+                "SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM aimail_client_addresses
+                    WHERE aimail_client_id=?1 AND owner_host_id IS NOT NULL
+                 ) THEN 1 ELSE 0 END",
+                params![client_id],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })
+        .await
+    }
+
+    pub async fn api_key_has_owner_bound_profile_state(&self, id: i64) -> AppResult<bool> {
+        self.call(move |conn| {
+            let found: i64 = conn.query_row(
+                "SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM api_keys WHERE id=?1 AND owner_host_id IS NOT NULL
+                 ) THEN 1 ELSE 0 END",
+                params![id],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })
+        .await
+    }
+
+    /// True when any durable Profile-owned row or retirement fence exists. Startup must not
+    /// continue without a Profile runtime in that state.
+    pub async fn database_has_owner_bound_profile_state(&self) -> AppResult<bool> {
+        self.call(|conn| {
+            let found: i64 = conn.query_row(
+                "SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM host_retirements
+                    UNION SELECT 1 FROM address_workspace_binding WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM aimail_client_addresses WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM address_host_bindings WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM external_address_bindings WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM external_binding_applications WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM client_host_bindings WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM host_sessions WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM pending_deliveries WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM emails WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM did_bindings WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM email_binding_references WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM api_keys WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM activation_codes WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM whitelists WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM attachment_permissions WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM attachments_meta WHERE owner_host_id IS NOT NULL
+                    UNION SELECT 1 FROM agent_state WHERE owner_host_id IS NOT NULL
+                 ) THEN 1 ELSE 0 END",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })
+        .await
+    }
+
     /// Attribute an already-created system mail to the owning Host. The sender is the Gateway
     /// admin, so the generic trigger cannot infer ownership from the mailbox sender.
     pub async fn set_email_owner_host(
@@ -3941,8 +4850,9 @@ impl Database {
     ) -> AppResult<()> {
         let id = id.to_string();
         let owner = owner_host_id.to_string();
-        self.call(move |conn| {
-            conn.execute(
+        self.call_tx(move |tx| {
+            require_owner_live_tx(tx, Some(&owner))?;
+            tx.execute(
                 "UPDATE emails SET owner_host_id = ?2, mailbox_generation = ?3
                  WHERE id = ?1 AND owner_host_id IS NULL",
                 params![id, owner, mailbox_generation],
@@ -4022,8 +4932,9 @@ impl Database {
         &self,
         confirm: ExternalBindingApplicationConfirm,
     ) -> AppResult<bool> {
-        self.call(move |conn| {
-            let changed = conn.execute(
+        self.call_tx(move |tx| {
+            require_owner_live_tx(tx, Some(&confirm.host_id))?;
+            let changed = tx.execute(
                 "UPDATE external_binding_applications
                  SET state = 'awaiting_mail', challenge = NULL, host_confirmed_at = ?8,
                      host_id = ?3, owner_host_id = ?3, host_key_binding_hash = ?4,
@@ -4107,6 +5018,16 @@ impl Database {
             .and_then(|vc| did_sdk::vc_hash(&vc).ok())
             .map(|hash| format!("blake2b:{hash}"));
         self.call_tx(move |tx| {
+            let fenced: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM host_retirements WHERE host_id = ?1",
+                    params![commit.host_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if fenced.is_some() {
+                return Err(AppError::Conflict("host_retired".into()));
+            }
             let app = tx
                 .query_row(
                     &format!(
@@ -4150,7 +5071,8 @@ impl Database {
                 .query_row(
                     &format!(
                         "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
-                         FROM external_address_bindings WHERE email_address = ?1"
+                         FROM external_address_bindings WHERE email_address = ?1
+                         ORDER BY version DESC LIMIT 1"
                     ),
                     params![commit.email_address],
                     external_address_binding_row,
@@ -4232,56 +5154,46 @@ impl Database {
                 params![commit.email_address, now_text],
             )?;
 
-            if existing.is_some() {
-                tx.execute(
-                    "UPDATE external_address_bindings
-                     SET name = ?2, host_id = ?3, host_key_binding_hash = ?4,
-                         mail_signing_did = ?5, key_agreement_public_key = ?6,
-                         address_host_binding_hash = ?7, email_binding_anchor_id = ?8,
-                         email_binding_vc_json = ?9, valid_from = ?10, valid_until = ?11,
-                         state = 'active', updated_at = ?12, unbound_at = NULL,
-                         owner_host_id = ?3, revoked_at = NULL, revoked_reason = NULL
-                     WHERE email_address = ?1",
-                    params![
-                        commit.email_address,
-                        commit.name,
-                        commit.host_id,
-                        commit.host_key_binding_hash,
-                        commit.mail_signing_did,
-                        commit.key_agreement_public_key,
-                        commit.address_host_binding_hash,
-                        commit.email_binding_anchor_id,
-                        commit.email_binding_vc_json,
-                        commit.valid_from,
-                        commit.valid_until,
-                        commit.now,
-                    ],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO external_address_bindings
-                        (email_address, name, host_id, host_key_binding_hash, mail_signing_did,
-                         key_agreement_public_key, address_host_binding_hash,
-                         email_binding_anchor_id, email_binding_vc_json, valid_from,
-                         valid_until, state, created_at, updated_at, unbound_at, owner_host_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                             'active', ?12, ?12, NULL, ?3)",
-                    params![
-                        commit.email_address,
-                        commit.name,
-                        commit.host_id,
-                        commit.host_key_binding_hash,
-                        commit.mail_signing_did,
-                        commit.key_agreement_public_key,
-                        commit.address_host_binding_hash,
-                        commit.email_binding_anchor_id,
-                        commit.email_binding_vc_json,
-                        commit.valid_from,
-                        commit.valid_until,
-                        commit.now,
-                    ],
-                )?;
-            }
+            // History is append-only: retire the currently active generation, then insert the
+            // next version with its own immutable claims/anchor/VC bytes. Never mutate an old row.
+            tx.execute(
+                "UPDATE external_address_bindings
+                 SET state = 'revoked', revoked_at = ?2,
+                     revoked_reason = COALESCE(revoked_reason, 'superseded'),
+                     updated_at = ?2
+                 WHERE email_address = ?1 AND state = 'active'",
+                params![commit.email_address, commit.now],
+            )?;
+            let next_version = existing
+                .as_ref()
+                .map(|row| row.version + 1)
+                .unwrap_or(1);
+            let binding_id = format!("extbinding:{}:{}", commit.email_address, next_version);
+            tx.execute(
+                "INSERT INTO external_address_bindings
+                    (binding_id, email_address, version, name, host_id, host_key_binding_hash,
+                     mail_signing_did, key_agreement_public_key, address_host_binding_hash,
+                     email_binding_anchor_id, email_binding_vc_json, valid_from,
+                     valid_until, state, created_at, updated_at, unbound_at, owner_host_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                         ?13, 'active', ?14, ?14, NULL, ?5)",
+                params![
+                    binding_id,
+                    commit.email_address,
+                    next_version,
+                    commit.name,
+                    commit.host_id,
+                    commit.host_key_binding_hash,
+                    commit.mail_signing_did,
+                    commit.key_agreement_public_key,
+                    commit.address_host_binding_hash,
+                    commit.email_binding_anchor_id,
+                    commit.email_binding_vc_json,
+                    commit.valid_from,
+                    commit.valid_until,
+                    commit.now,
+                ],
+            )?;
 
             tx.execute(
                 "INSERT INTO address_host_bindings
@@ -4359,7 +5271,8 @@ impl Database {
             tx.query_row(
                 &format!(
                     "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
-                     FROM external_address_bindings WHERE email_address = ?1"
+                     FROM external_address_bindings WHERE email_address = ?1
+                     ORDER BY version DESC LIMIT 1"
                 ),
                 params![commit.email_address],
                 external_address_binding_row,
@@ -4379,7 +5292,8 @@ impl Database {
             conn.query_row(
                 &format!(
                     "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
-                     FROM external_address_bindings WHERE email_address = ?1"
+                     FROM external_address_bindings WHERE email_address = ?1
+                     ORDER BY version DESC LIMIT 1"
                 ),
                 params![email],
                 external_address_binding_row,
@@ -4404,11 +5318,13 @@ impl Database {
         let host_id = host_id.to_string();
         let host_key_binding_hash = host_key_binding_hash.to_string();
         self.call_tx(move |tx| {
+            require_owner_live_tx(tx, Some(&host_id))?;
             let row = tx
                 .query_row(
                     &format!(
                         "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
-                         FROM external_address_bindings WHERE email_address = ?1"
+                         FROM external_address_bindings WHERE email_address = ?1
+                         ORDER BY version DESC LIMIT 1"
                     ),
                     params![email],
                     external_address_binding_row,
@@ -4436,8 +5352,8 @@ impl Database {
             tx.execute(
                 "UPDATE external_address_bindings
                  SET state = 'unbound', unbound_at = ?2, updated_at = ?2
-                 WHERE email_address = ?1",
-                params![email, now],
+                 WHERE binding_id = ?1 AND state = 'active'",
+                params![row.binding_id, now],
             )?;
             tx.execute(
                 "UPDATE did_bindings
@@ -4448,7 +5364,8 @@ impl Database {
             tx.query_row(
                 &format!(
                     "SELECT {EXTERNAL_ADDRESS_BINDING_COLUMNS}
-                     FROM external_address_bindings WHERE email_address = ?1"
+                     FROM external_address_bindings WHERE email_address = ?1
+                     ORDER BY version DESC LIMIT 1"
                 ),
                 params![email],
                 external_address_binding_row,
@@ -4797,8 +5714,10 @@ impl Database {
                     if previous_owner != client {
                         tx.execute(
                             "INSERT INTO aimail_client_transfers
-                             (address, old_client_id, new_client_id, system_id)
-                             VALUES (?1, ?2, ?3, ?4)",
+                             (address, old_client_id, new_client_id, system_id, owner_host_id)
+                             VALUES (?1, ?2, ?3, ?4,
+                                (SELECT owner_host_id FROM address_workspace_binding
+                                 WHERE lower(email_address)=lower(?1) LIMIT 1))",
                             params![email, previous_owner, client, system_id],
                         )?;
                     }
@@ -6154,12 +7073,39 @@ impl Database {
         let em = email.to_string();
         let hdrs = headers_json.to_string();
         let pl = payload_json.to_string();
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO pending_deliveries (system_id, domain_addr, email, headers, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![sid, da, em, hdrs, pl],
+        self.call_tx(move |tx| {
+            let owner_generation: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT owner_host_id, mailbox_generation FROM aimail_client_addresses
+                     WHERE lower(address)=lower(?1) AND owner_host_id IS NOT NULL",
+                    params![em],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((owner, _)) = owner_generation.as_ref() {
+                let fenced: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM host_retirements WHERE host_id = ?1",
+                        params![owner],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if fenced.is_some() {
+                    return Err(crate::core::errors::AppError::Conflict(
+                        "host_retired".into(),
+                    ));
+                }
+            }
+            let (owner, generation) = owner_generation
+                .map(|(owner, generation)| (Some(owner), Some(generation)))
+                .unwrap_or((None, None));
+            tx.execute(
+                "INSERT INTO pending_deliveries
+                    (system_id, domain_addr, email, headers, payload, owner_host_id, mailbox_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, 1))",
+                params![sid, da, em, hdrs, pl, owner, generation],
             )?;
-            Ok(conn.last_insert_rowid())
+            Ok(tx.last_insert_rowid())
         }).await
     }
 
@@ -6190,7 +7136,7 @@ impl Database {
             let mut sql =
                 "SELECT id, system_id, domain_addr, email, headers, payload, status, created_at
                  FROM pending_deliveries
-                 WHERE system_id = ?1"
+                 WHERE system_id = ?1 AND cancelled_at IS NULL AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = pending_deliveries.owner_host_id))"
                     .to_string();
             if let Some(ref domains) = domain_filter {
                 if !domains.is_empty() {
@@ -6253,6 +7199,8 @@ impl Database {
                 "SELECT id, system_id, domain_addr, email, headers, payload, status, created_at
                  FROM pending_deliveries
                  WHERE system_id = ?1 AND email = ?2 AND status = 'pending'
+                   AND cancelled_at IS NULL
+                   AND (owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = pending_deliveries.owner_host_id))
                  ORDER BY id ASC LIMIT ?3",
             )?;
             let rows = stmt
@@ -6305,7 +7253,8 @@ impl Database {
                  JOIN address_workspace_binding b
                    ON b.email_address = lower(a.address)
                  WHERE a.aimail_client_id = ?1
-                   AND p.status = 'pending'
+                   AND p.status = 'pending' AND p.cancelled_at IS NULL
+                   AND (p.owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = p.owner_host_id))
                    AND a.host_id <> ''
                    AND b.state = 'active'
                    AND b.holder_host_id = a.host_id
@@ -6357,7 +7306,8 @@ impl Database {
                  JOIN address_workspace_binding b
                    ON b.email_address = lower(a.address)
                  WHERE a.aimail_client_id = ?1
-                   AND p.status = 'pending'
+                   AND p.status = 'pending' AND p.cancelled_at IS NULL
+                   AND (p.owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = p.owner_host_id))
                    AND a.host_id <> ''
                    AND b.state = 'active'
                    AND b.holder_host_id = a.host_id
@@ -6408,6 +7358,7 @@ impl Database {
                  WHERE a.owner_host_id = ?1 AND b.owner_host_id = ?1
                    AND p.owner_host_id = ?1
                    AND p.status = 'pending' AND p.cancelled_at IS NULL
+                   AND (p.owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = p.owner_host_id))
                    AND p.mailbox_generation = a.mailbox_generation
                    AND a.mailbox_generation = b.mailbox_generation
                    AND b.mailbox_state = 'active' AND b.mailbox_reset_required = 0
@@ -6461,6 +7412,7 @@ impl Database {
                  WHERE a.owner_host_id = ?1 AND b.owner_host_id = ?1
                    AND p.owner_host_id = ?1
                    AND p.status = 'pending' AND p.cancelled_at IS NULL
+                   AND (p.owner_host_id IS NULL OR NOT EXISTS (SELECT 1 FROM host_retirements h WHERE h.host_id = p.owner_host_id))
                    AND p.mailbox_generation = a.mailbox_generation
                    AND a.mailbox_generation = b.mailbox_generation
                    AND b.mailbox_state = 'active' AND b.mailbox_reset_required = 0
@@ -9110,5 +10062,337 @@ mod workspace_binding_tests {
             .unwrap();
         assert_eq!(events[0].event, "reissued");
         assert_eq!(events[0].anchor_id.as_deref(), Some("anchor-2"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_emails_and_pending_rows_are_invisible_to_all_delivery_selectors() {
+        let db = temp_db();
+        db.insert_email(
+            "e-cancelled",
+            "sys1",
+            "outbound",
+            "a@x.test",
+            "{\"to\":[\"b@y.test\"]}",
+            "subject",
+            "body",
+            None,
+            None,
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+        db.call_tx(|tx| {
+            tx.execute(
+                "UPDATE emails SET status='ready', send_count=9, max_attempts=1,
+                    cancelled_at=1, cancel_reason='host_retired' WHERE id='e-cancelled'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(db.claim_ready("e-cancelled").await.unwrap().is_none());
+        assert_eq!(db.count_pending_emails().await.unwrap(), 0);
+        assert!(db.get_pending_retry_emails(10).await.unwrap().is_empty());
+        assert!(db.get_overlimit_emails(10).await.unwrap().is_empty());
+
+        db.insert_email(
+            "e-rescue",
+            "sys1",
+            "outbound",
+            "a@x.test",
+            "{\"to\":[\"b@y.test\"]}",
+            "subject",
+            "body",
+            None,
+            None,
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+        db.call_tx(|tx| {
+            tx.execute("UPDATE emails SET cancelled_at=1 WHERE id='e-rescue'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        assert!(db
+            .get_stuck_readying_emails(&future, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!db.flip_readying_to_ready("e-rescue").await.unwrap());
+
+        let pending_id = db
+            .insert_pending_delivery("sys1", "x.test", "a@x.test", "{}", "{}")
+            .await
+            .unwrap();
+        db.call_tx(move |tx| {
+            tx.execute(
+                "UPDATE pending_deliveries SET cancelled_at=1 WHERE id=?1",
+                params![pending_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(db
+            .list_pending_deliveries("sys1", 10, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .list_pending_by_email("sys1", "a@x.test", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_pc_rows_are_owner_generation_scoped_and_fence_checked() {
+        let db = temp_db();
+        let address = "owner@x.test";
+        db.call_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO address_workspace_binding
+                    (email_address, system_id, holder_host_id, workspace_binding, mapping_version,
+                     state, valid_until, welcome_state, welcome_ready, owner_host_id,
+                     mailbox_generation, mailbox_state, mailbox_reset_required, created_at, updated_at)
+                 VALUES (?1, 'sys1', ?2, ?3, 1, 'active', NULL, 'sent', 1, ?4, 2, 'active', 0, 'now', 'now')",
+                params![address, HOST_A, "00".repeat(32), HOST_A],
+            )?;
+            tx.execute(
+                "INSERT INTO aimail_client_addresses
+                    (address, aimail_client_id, system_id, host_id, owner_host_id,
+                     mailbox_generation, client_host_binding_id)
+                 VALUES (?1, 'profile-owner-test', 'sys1', ?2, ?3, 2, NULL)",
+                params![address, HOST_A, HOST_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        db.agent_state_put(address, "k", "v", Some(HOST_A), Some(2))
+            .await
+            .unwrap();
+        assert!(db
+            .agent_state_get(address, "k", Some(HOST_A), Some(2))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(db
+            .agent_state_get(address, "k", Some(HOST_A), Some(1))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .agent_state_get(address, "k", None, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .agent_state_put(address, "k", "legacy", None, None)
+            .await
+            .is_err());
+
+        let whitelist = db
+            .insert_whitelist_scoped(
+                "sys1",
+                address,
+                "from",
+                "sender@y.test",
+                "agent",
+                None,
+                None,
+                Some(HOST_A),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        let (w_owner, w_generation): (Option<String>, Option<i64>) = db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT owner_host_id, mailbox_generation FROM whitelists WHERE id=?1",
+                    params![whitelist.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(w_owner.as_deref(), Some(HOST_A));
+        assert_eq!(w_generation, Some(2));
+
+        let inserted = db
+            .insert_email(
+                "e-owned",
+                "sys1",
+                "outbound",
+                address,
+                "{\"to\":[\"b@y.test\"]}",
+                "subject",
+                "body",
+                None,
+                None,
+                None,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted.id, "e-owned");
+        let (e_owner, e_generation): (Option<String>, Option<i64>) = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT owner_host_id, mailbox_generation FROM emails WHERE id='e-owned'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(e_owner.as_deref(), Some(HOST_A));
+        assert_eq!(e_generation, Some(2));
+
+        let attachment = db
+            .insert_attachment_meta_permission_scoped(
+                "att-owned",
+                "f.txt",
+                Some("text/plain"),
+                address,
+                None,
+                address,
+                Some(HOST_A),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attachment.id, "att-owned");
+        let (att_owner, att_generation): (Option<String>, Option<i64>) = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT owner_host_id, mailbox_generation FROM attachments_meta WHERE id='att-owned'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(att_owner.as_deref(), Some(HOST_A));
+        assert_eq!(att_generation, Some(2));
+
+        db.call_tx(|tx| {
+            tx.execute(
+                "INSERT INTO host_retirements
+                    (host_id, retirement_id, retired_at, hia_id, hia_state, attestation_state,
+                     retirement_state_version, retirement_audit_id, fence_state_version,
+                     fence_audit_id, host_key_binding_hash, first_fenced_at, updated_at)
+                 VALUES (?1, 'ret-1', 1, 'hia-1', 'retired', 'verified', 1, 1, 1, 1, 'blake2b:h', 1, 1)",
+                params![HOST_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(db.claim_ready("e-owned").await.unwrap().is_none());
+        assert_eq!(db.count_pending_emails().await.unwrap(), 0);
+        assert!(db
+            .agent_state_put(address, "k", "after-fence", Some(HOST_A), Some(2))
+            .await
+            .is_err());
+        assert!(db
+            .insert_whitelist_scoped(
+                "sys1",
+                address,
+                "from",
+                "late@y.test",
+                "agent",
+                None,
+                None,
+                Some(HOST_A),
+                Some(2),
+            )
+            .await
+            .is_err());
+        assert!(db
+            .insert_email(
+                "e-late",
+                "sys1",
+                "outbound",
+                address,
+                "{\"to\":[\"b@y.test\"]}",
+                "subject",
+                "body",
+                None,
+                None,
+                None,
+                3,
+            )
+            .await
+            .is_err());
+        assert!(db
+            .insert_pending_delivery("sys1", "x.test", address, "{}", "{}")
+            .await
+            .is_err());
+        assert!(db
+            .insert_attachment_meta_permission_scoped(
+                "att-late",
+                "f.txt",
+                Some("text/plain"),
+                address,
+                None,
+                address,
+                Some(HOST_A),
+                Some(2),
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn schema_v2_requires_ownership_triggers_and_rejects_ownerless_profile_membership() {
+        let db = temp_db();
+        db.call_tx(|tx| {
+            tx.execute(
+                "INSERT INTO address_workspace_binding
+                    (email_address, system_id, holder_host_id, workspace_binding, mapping_version,
+                     state, valid_until, welcome_state, welcome_ready, owner_host_id,
+                     mailbox_generation, mailbox_state, mailbox_reset_required, created_at, updated_at)
+                 VALUES ('guard@x.test','sys1','did:key:holder','00',1,'active',NULL,'sent',1,?1,1,'active',0,'now','now')",
+                params![HOST_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let rejected = db
+            .call_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO aimail_client_addresses
+                        (address, aimail_client_id, system_id, host_id, owner_host_id,
+                         mailbox_generation, client_host_binding_id)
+                     VALUES ('guard@x.test','client','sys1','did:key:holder',NULL,1,NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await;
+        assert!(
+            rejected.is_err(),
+            "Profile membership with NULL owner must be rejected"
+        );
+        db.call(|conn| {
+            conn.execute("DROP TRIGGER trg_member_profile_owner_ins", [])?;
+            assert!(verify_v2_required_schema(conn).is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

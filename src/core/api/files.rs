@@ -91,6 +91,8 @@ pub async fn upload_attachment(
             &data,
             "",
             &api_key.email_address,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
         )
         .await
     {
@@ -145,7 +147,18 @@ pub async fn download_attachment(
 ) -> Result<Response<Body>, (StatusCode, Json<ErrorResponse>)> {
     require_scope(&api_key, "agent")?;
 
-    let record = match state.factories.attachment.get_meta(&id).await {
+    let record = match state
+        .factories
+        .email
+        .env_factory
+        .db
+        .get_attachment_meta_scoped(
+            &id,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
+        .await
+    {
         Ok(Some(r)) => r,
         Ok(None) => {
             return Err((
@@ -167,18 +180,40 @@ pub async fn download_attachment(
         }
     };
 
-    // Check permission
+    // Check and consume permission inside one owner/generation/fence-checked transaction.
     match state
         .factories
-        .attachment
-        .consume_download(&id, &api_key.email_address)
+        .email
+        .env_factory
+        .db
+        .consume_download_scoped(
+            &id,
+            &api_key.email_address,
+            api_key.owner_host_id.as_deref(),
+            api_key.mailbox_generation,
+        )
         .await
     {
-        Ok(()) => {}
-        Err(e) => {
+        Ok(true) => {}
+        Ok(false) => {
             state.metrics.inc_attachment_unauthorized_access();
             return Err((
                 StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "Download not authorized".to_string(),
+                    detail: Some("permission is absent or mailbox scope no longer matches".into()),
+                }),
+            ));
+        }
+        Err(e) => {
+            state.metrics.inc_attachment_unauthorized_access();
+            let status = match e {
+                crate::core::errors::AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+                crate::core::errors::AppError::Conflict(_) => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return Err((
+                status,
                 Json(ErrorResponse {
                     error: "Download not authorized".to_string(),
                     detail: Some(e.to_string()),
