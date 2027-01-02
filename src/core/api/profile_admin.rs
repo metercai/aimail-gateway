@@ -716,11 +716,22 @@ struct MailboxRow {
     system_id: String,
     holder_host_id: String,
     owner_host_id: Option<String>,
+    quarantine_owner_host_id: Option<String>,
     mailbox_generation: i64,
     mailbox_state: String,
     mailbox_reset_required: bool,
     workspace_binding: String,
     _valid_until: Option<String>,
+}
+
+impl MailboxRow {
+    /// Effective retired/current owner used only for reset gating and cleanup-status display.
+    /// It never makes a quarantined mailbox current-owned: owner_host_id remains NULL.
+    fn reset_old_owner(&self) -> Option<&str> {
+        self.owner_host_id
+            .as_deref()
+            .or(self.quarantine_owner_host_id.as_deref())
+    }
 }
 
 async fn load_mailbox_row(
@@ -734,7 +745,7 @@ async fn load_mailbox_row(
             conn.query_row(
                 "SELECT email_address, system_id, holder_host_id, owner_host_id,
                         mailbox_generation, mailbox_state, mailbox_reset_required,
-                        workspace_binding, valid_until
+                        workspace_binding, valid_until, quarantine_owner_host_id
                  FROM address_workspace_binding WHERE lower(email_address) = lower(?1)",
                 params![address],
                 |r| {
@@ -743,6 +754,7 @@ async fn load_mailbox_row(
                         system_id: r.get(1)?,
                         holder_host_id: r.get(2)?,
                         owner_host_id: r.get(3)?,
+                        quarantine_owner_host_id: r.get(9)?,
                         mailbox_generation: r.get(4)?,
                         mailbox_state: r.get(5)?,
                         mailbox_reset_required: r.get::<_, i64>(6)? != 0,
@@ -786,6 +798,7 @@ fn mailbox_json(row: &MailboxRow, cleanup_state: &str) -> Value {
     json!({
         "address": row.email_address,
         "owner_host_id": row.owner_host_id,
+        "quarantine_owner_host_id": row.quarantine_owner_host_id,
         "holder_host_id": row.holder_host_id,
         "mailbox_generation": row.mailbox_generation,
         "mailbox_state": row.mailbox_state,
@@ -805,7 +818,7 @@ pub async fn get_mailbox_status(
     let row = load_mailbox_row(&profile, &address)
         .await?
         .ok_or_else(|| ProfileError::from_code("address_not_found"))?;
-    let cleanup = cleanup_state_for_owner(&profile, row.owner_host_id.as_deref()).await?;
+    let cleanup = cleanup_state_for_owner(&profile, row.reset_old_owner()).await?;
     Ok(Json(mailbox_json(&row, &cleanup)))
 }
 
@@ -965,8 +978,9 @@ pub async fn provision_mailbox(
                     }
                     tx.execute(
                         "UPDATE address_workspace_binding
-                         SET owner_host_id = ?2, mailbox_state = 'active',
-                             mailbox_reset_required = 0, updated_at = ?3
+                         SET owner_host_id = ?2, quarantine_owner_host_id = NULL,
+                             mailbox_state = 'active', mailbox_reset_required = 0,
+                             updated_at = ?3
                          WHERE lower(email_address) = lower(?1)",
                         params![address_tx, owner, now],
                     )?;
@@ -1028,7 +1042,7 @@ pub async fn provision_mailbox(
     let row = load_mailbox_row(&profile, &address)
         .await?
         .ok_or_else(|| ProfileError::from_code("address_not_found"))?;
-    let cleanup = cleanup_state_for_owner(&profile, row.owner_host_id.as_deref()).await?;
+    let cleanup = cleanup_state_for_owner(&profile, row.reset_old_owner()).await?;
     Ok((StatusCode::CREATED, Json(mailbox_json(&row, &cleanup))))
 }
 
@@ -1061,7 +1075,7 @@ pub async fn reset_mailbox(
     if row.mailbox_generation != request.expected_generation {
         return Err(ProfileError::from_code("mailbox_generation_conflict"));
     }
-    if let Some(old_owner) = row.owner_host_id.as_deref() {
+    if let Some(old_owner) = row.reset_old_owner() {
         let state = cleanup_state_for_owner(&profile, Some(old_owner)).await?;
         if state != "completed" {
             return Err(ProfileError::from_code("mailbox_cleanup_incomplete"));
@@ -1074,7 +1088,15 @@ pub async fn reset_mailbox(
     let now = crate::core::profile::chain::unix_now() as i64;
     let old_generation = row.mailbox_generation;
     let new_generation = old_generation + 1;
-    let old_owner = row.owner_host_id.clone();
+    let old_owner = row
+        .owner_host_id
+        .clone()
+        .or_else(|| row.quarantine_owner_host_id.clone());
+    let next_quarantine_owner = if request.new_owner_host_id.is_some() {
+        None
+    } else {
+        old_owner.clone()
+    };
     let new_owner = request.new_owner_host_id.clone();
     let system_id = row.system_id.clone();
     let holder = row.holder_host_id.clone();
@@ -1082,15 +1104,17 @@ pub async fn reset_mailbox(
     profile
         .db
         .call_tx(move |tx| {
-            let current: Option<(i64, i64, Option<String>)> = tx
+            let current: Option<(i64, i64, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT mailbox_generation, mailbox_reset_required, owner_host_id
+                    "SELECT mailbox_generation, mailbox_reset_required, owner_host_id,
+                            quarantine_owner_host_id
                      FROM address_workspace_binding WHERE lower(email_address) = lower(?1)",
                     params![address_tx],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((generation, reset_required, owner_now)) = current else {
+            let Some((generation, reset_required, owner_now, quarantine_owner_now)) = current
+            else {
                 return Err(crate::core::errors::AppError::NotFound(
                     "address_not_found".into(),
                 ));
@@ -1100,13 +1124,16 @@ pub async fn reset_mailbox(
                     "mailbox_generation_conflict".into(),
                 ));
             }
-            if owner_now != old_owner {
+            // §4.2 quarantine clears current ownership; the old Host lives in the dedicated
+            // pending-reset field. Compare the effective old owner, never treating the
+            // quarantined marker as current ownership.
+            let effective_old_now = owner_now.or(quarantine_owner_now);
+            if effective_old_now != old_owner {
                 return Err(crate::core::errors::AppError::Conflict(
                     "mailbox_generation_conflict".into(),
                 ));
             }
-            // Quarantine preserves owner_host_id precisely so reset can prove the old Host's
-            // cleanup completed. Recheck that gate inside this transaction, not only in the
+            // Recheck the old Host's completed cleanup inside this transaction, not only in the
             // handler precheck, so a concurrent cleanup/retry cannot be bypassed.
             if let Some(old_owner) = old_owner.as_deref() {
                 let cleanup_state: Option<(String, i64)> = tx
@@ -1185,7 +1212,8 @@ pub async fn reset_mailbox(
             let reset_required = if new_owner.is_some() { 0 } else { 1 };
             tx.execute(
                 "UPDATE address_workspace_binding
-                 SET owner_host_id = ?2, mailbox_generation = ?3, mailbox_state = ?4,
+                 SET owner_host_id = ?2, quarantine_owner_host_id = ?7,
+                     mailbox_generation = ?3, mailbox_state = ?4,
                      mailbox_reset_required = ?5, welcome_state = 'cancelled',
                      welcome_ready = 0, updated_at = ?6
                  WHERE lower(email_address) = lower(?1)",
@@ -1195,7 +1223,8 @@ pub async fn reset_mailbox(
                     new_generation,
                     new_state,
                     reset_required,
-                    now
+                    now,
+                    next_quarantine_owner
                 ],
             )?;
             if let Some(new_owner) = new_owner.as_deref() {
@@ -1257,7 +1286,7 @@ pub async fn reset_mailbox(
     let row = load_mailbox_row(&profile, &address)
         .await?
         .ok_or_else(|| ProfileError::from_code("address_not_found"))?;
-    let cleanup = cleanup_state_for_owner(&profile, row.owner_host_id.as_deref()).await?;
+    let cleanup = cleanup_state_for_owner(&profile, row.reset_old_owner()).await?;
     Ok(Json(mailbox_json(&row, &cleanup)))
 }
 

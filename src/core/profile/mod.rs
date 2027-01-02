@@ -759,15 +759,26 @@ mod tests {
         assert_eq!(job.0, "completed");
         assert_eq!(job.1, "done");
         db.call(move |conn| {
-            let (owner, holder_now, generation, state, reset): (Option<String>, String, i64, String, i64) =
-                conn.query_row(
-                    "SELECT owner_host_id, holder_host_id, mailbox_generation, mailbox_state,
-                            mailbox_reset_required
-                     FROM address_workspace_binding WHERE email_address='quarantine@x.test'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
-            assert_eq!(owner.as_deref(), Some(expected_owner.as_str()));
+            let (owner, quarantine_owner, holder_now, generation, state, reset): (
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                String,
+                i64,
+            ) = conn.query_row(
+                "SELECT owner_host_id, quarantine_owner_host_id, holder_host_id,
+                        mailbox_generation, mailbox_state, mailbox_reset_required
+                 FROM address_workspace_binding WHERE email_address='quarantine@x.test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
+            assert_eq!(owner, None, "04 §4.2 step 7 quarantine must clear current owner");
+            assert_eq!(
+                quarantine_owner.as_deref(),
+                Some(expected_owner.as_str()),
+                "old Host must be recoverable for the reset gate"
+            );
             assert_eq!(holder_now, holder);
             assert_eq!(generation, 2);
             assert_eq!(state, "quarantined");

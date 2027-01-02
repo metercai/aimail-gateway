@@ -10124,6 +10124,56 @@ mod workspace_binding_enforcement_tests {
     }
 
     #[tokio::test]
+    async fn every_frozen_manifest_method_is_mounted_on_the_actual_router() {
+        let (_db, state, _rx, dir) = probe_fixture("manifest-exact-methods").await;
+        // Mirror the production composition: create_router + activation merge + manifest guard.
+        let router = probe_router(&state).merge(
+            crate::core::api::activation::base_activation_router(state.clone()),
+        );
+        for spec in crate::core::api::route_manifest::ROUTES {
+            let path = fill_manifest_pattern(spec.pattern);
+            let request = axum::http::Request::builder()
+                .method(spec.method)
+                .uri(&path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(router.clone(), request)
+                .await
+                .unwrap();
+            let status = response.status();
+            assert_ne!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "manifest method is not mounted on the actual router: {} {}",
+                spec.method,
+                spec.pattern
+            );
+            if status == StatusCode::NOT_FOUND {
+                // A mounted handler may legitimately return 404 for the synthetic target.
+                // Axum's unmounted-route fallback has an empty body, whereas every Gateway
+                // handler error is the JSON ErrorResponse shape.
+                let content_type = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                assert!(
+                    content_type.starts_with("application/json") && !bytes.is_empty(),
+                    "manifest path is not mounted on the actual router: {} {} (framework 404)",
+                    spec.method,
+                    spec.pattern
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn unlisted_hook_route_is_default_denied_before_legacy_auth() {
         struct LeakHook;
         impl crate::core::strategy::RouterHook for LeakHook {
@@ -10163,9 +10213,10 @@ mod workspace_binding_enforcement_tests {
                 "INSERT INTO address_workspace_binding
                     (email_address, system_id, holder_host_id, workspace_binding, mapping_version,
                      state, valid_until, welcome_state, welcome_ready, owner_host_id,
-                     mailbox_generation, mailbox_state, mailbox_reset_required, created_at, updated_at)
+                     quarantine_owner_host_id, mailbox_generation, mailbox_state,
+                     mailbox_reset_required, created_at, updated_at)
                  VALUES (?1,'sys1','did:key:holder','00',1,'active',NULL,'cancelled',0,
-                         ?2,2,'quarantined',1,'now','now')",
+                         NULL,?2,2,'quarantined',1,'now','now')",
                 rusqlite::params![address, host],
             )?;
             tx.execute(
@@ -10187,7 +10238,7 @@ mod workspace_binding_enforcement_tests {
                 "INSERT INTO host_cleanup_jobs
                     (host_id, state, phase, attempts, mailbox_reset_required, created_at,
                      updated_at, completed_at)
-                 VALUES (?1,'completed','done',1,1,?2,?2,?2)",
+                 VALUES (?1,'blocked','mailbox_quarantine',1,1,?2,?2,NULL)",
                 rusqlite::params![host, now],
             )?;
             Ok(())
@@ -10205,23 +10256,49 @@ mod workspace_binding_enforcement_tests {
             owner_host_id: None,
             mailbox_generation: None,
         };
-        let body = axum::body::Bytes::from(
-            serde_json::json!({
-                "reason": "old host cleanup verified",
-                "expected_generation": 2
-            })
-            .to_string(),
-        );
+        let make_body = || {
+            axum::body::Bytes::from(
+                serde_json::json!({
+                    "reason": "old host cleanup verified",
+                    "expected_generation": 2
+                })
+                .to_string(),
+            )
+        };
+        let blocked = crate::core::api::profile_admin::reset_mailbox(
+            axum::extract::State(state.clone()),
+            principal.clone(),
+            axum::extract::Path(address.to_string()),
+            make_body(),
+        )
+        .await
+        .expect_err("reset gate must reject incomplete old cleanup");
+        assert_eq!(blocked.code, "mailbox_cleanup_incomplete");
+        db.call_tx({
+            let host = host.to_string();
+            move |tx| {
+                tx.execute(
+                    "UPDATE host_cleanup_jobs
+                     SET state='completed', phase='done', completed_at=?2
+                     WHERE host_id=?1",
+                    rusqlite::params![host, now],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
         let result = crate::core::api::profile_admin::reset_mailbox(
             axum::extract::State(state.clone()),
             principal,
             axum::extract::Path(address.to_string()),
-            body,
+            make_body(),
         )
         .await
         .expect("completed old cleanup permits reset");
         assert_eq!(result.0["mailbox_generation"], 3);
         assert_eq!(result.0["owner_host_id"], serde_json::Value::Null);
+        assert_eq!(result.0["quarantine_owner_host_id"], host);
         let (old_owner, new_owner, old_generation, new_generation): (
             Option<String>,
             Option<String>,
@@ -10244,20 +10321,22 @@ mod workspace_binding_enforcement_tests {
         assert_eq!(old_owner.as_deref(), Some(host));
         assert_eq!(new_owner, None);
         assert_eq!((old_generation, new_generation), (2, 3));
-        let stale_owner: Option<String> = db
+        let (stale_owner, pending_reset_owner): (Option<String>, Option<String>) = db
             .call({
                 let address = address.to_string();
                 move |conn| {
                     Ok(conn.query_row(
-                        "SELECT owner_host_id FROM address_workspace_binding WHERE email_address=?1",
+                        "SELECT owner_host_id, quarantine_owner_host_id
+                         FROM address_workspace_binding WHERE email_address=?1",
                         rusqlite::params![address],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )?)
                 }
             })
             .await
             .unwrap();
         assert_eq!(stale_owner, None);
+        assert_eq!(pending_reset_owner.as_deref(), Some(host));
         std::fs::remove_dir_all(dir).ok();
     }
 

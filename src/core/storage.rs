@@ -471,6 +471,7 @@ fn verify_v2_required_schema(conn: &Connection) -> AppResult<()> {
             "address_workspace_binding",
             &[
                 "owner_host_id",
+                "quarantine_owner_host_id",
                 "mailbox_generation",
                 "mailbox_state",
                 "mailbox_reset_required",
@@ -758,6 +759,13 @@ fn verify_v2_required_schema(conn: &Connection) -> AppResult<()> {
                     OR a.mailbox_generation<>b.mailbox_generation)",
         ),
         (
+            "quarantined mailbox must have NULL current owner and a pending-reset old owner",
+            "SELECT COUNT(*) FROM address_workspace_binding
+             WHERE mailbox_state='quarantined'
+               AND (owner_host_id IS NOT NULL OR quarantine_owner_host_id IS NULL
+                    OR mailbox_reset_required <> 1)",
+        ),
+        (
             "cleanup job without retirement fence",
             "SELECT COUNT(*) FROM host_cleanup_jobs j
              LEFT JOIN host_retirements h ON h.host_id=j.host_id WHERE h.host_id IS NULL",
@@ -837,9 +845,11 @@ fn run_migrations(conn: &Connection) -> AppResult<()> {
             welcome_ready      INTEGER NOT NULL DEFAULT 0 CHECK (welcome_ready IN (0, 1)),
             -- Lease for a claimed `sending` welcome, so a crash/restart can reclaim it.
             welcome_lease_until TEXT,
-            -- Frozen 04 §8.3 owner/generation mailbox model. owner_host_id is NULL only for
-            -- legacy ownerless service accounts; holder_host_id remains the Gateway holder.
+            -- Frozen 04 §8.3 owner/generation mailbox model. owner_host_id is NULL for
+            -- legacy ownerless service accounts and after §4.2 quarantine; the retired Host
+            -- that must complete cleanup before reset is recorded separately.
             owner_host_id       TEXT,
+            quarantine_owner_host_id TEXT,
             mailbox_generation  INTEGER NOT NULL DEFAULT 1 CHECK (mailbox_generation >= 1),
             mailbox_state       TEXT NOT NULL DEFAULT 'active'
                                 CHECK (mailbox_state IN ('unassigned','active','quarantined')),

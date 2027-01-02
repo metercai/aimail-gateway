@@ -16,7 +16,7 @@ struct CleanupJob {
     state: String,
     phase: String,
     attempts: i64,
-    _mailbox_reset_required: bool,
+    mailbox_reset_required: bool,
 }
 
 impl ProfileRuntime {
@@ -73,7 +73,7 @@ impl ProfileRuntime {
                             state: r.get(1)?,
                             phase: r.get(2)?,
                             attempts: r.get(3)?,
-                            _mailbox_reset_required: r.get::<_, i64>(4)? != 0,
+                            mailbox_reset_required: r.get::<_, i64>(4)? != 0,
                         })
                     },
                 )
@@ -914,7 +914,8 @@ impl ProfileRuntime {
             .call_tx(move |tx| {
                 let quarantined = tx.execute(
                     "UPDATE address_workspace_binding
-                     SET mailbox_state = 'quarantined',
+                     SET quarantine_owner_host_id = COALESCE(quarantine_owner_host_id, owner_host_id),
+                         owner_host_id = NULL, mailbox_state = 'quarantined',
                          mailbox_reset_required = 1, welcome_state = 'cancelled',
                          welcome_ready = 0, updated_at = ?2
                      WHERE owner_host_id = ?1",
@@ -934,23 +935,26 @@ impl ProfileRuntime {
     }
 
     async fn cleanup_final_sweep(&self, host_id: &str) -> Result<(), ProfileError> {
-        // The mailbox leaf must be verified quarantine/required, not merely absent from the
-        // active-asset query. The owner is intentionally retained until an admin reset records
-        // the old owner in the reset event.
+        // §4.2 step 7: quarantine must have cleared owner_host_id while preserving the old Host
+        // in quarantine_owner_host_id. Final sweep verifies both the cleared owner and the
+        // pending-reset marker/flag rather than treating a retained owner as current.
         let host_for_leaf = host_id.to_string();
-        let leaf: (i64, i64) = self
+        let leaf: (i64, i64, i64) = self
             .db
             .call(move |conn| {
                 conn.query_row(
                     "SELECT
                         (SELECT COUNT(*) FROM address_workspace_binding
-                         WHERE owner_host_id = ?1
-                           AND (mailbox_state <> 'quarantined' OR mailbox_reset_required <> 1)),
+                         WHERE owner_host_id = ?1),
                         (SELECT COUNT(*) FROM address_workspace_binding
-                         WHERE owner_host_id = ?1 AND mailbox_state = 'quarantined'
-                           AND mailbox_reset_required = 1)",
+                         WHERE quarantine_owner_host_id = ?1
+                           AND NOT (owner_host_id IS NULL AND mailbox_state = 'quarantined'
+                                    AND mailbox_reset_required = 1)),
+                        (SELECT COUNT(*) FROM address_workspace_binding
+                         WHERE quarantine_owner_host_id = ?1 AND owner_host_id IS NULL
+                           AND mailbox_state = 'quarantined' AND mailbox_reset_required = 1)",
                     params![host_for_leaf],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(Into::into)
             })
@@ -958,7 +962,16 @@ impl ProfileRuntime {
             .map_err(|e| ProfileError::from_code("internal_error").with_detail(e.to_string()))?;
         if leaf.0 > 0 {
             return Err(ProfileError::from_code("host_cleanup_blocked")
-                .with_detail("final sweep finds a non-quarantined mailbox leaf"));
+                .with_detail("final sweep finds a retained mailbox owner"));
+        }
+        if leaf.1 > 0 {
+            return Err(ProfileError::from_code("host_cleanup_blocked")
+                .with_detail("final sweep finds an invalid quarantine leaf"));
+        }
+        let job = self.get_cleanup_job(host_id).await?;
+        if job.as_ref().is_some_and(|job| job.mailbox_reset_required) && leaf.2 == 0 {
+            return Err(ProfileError::from_code("host_cleanup_blocked")
+                .with_detail("final sweep expects a quarantined pending-reset mailbox"));
         }
         if self.has_active_owner_assets(host_id).await? {
             return Err(ProfileError::from_code("host_cleanup_blocked")
